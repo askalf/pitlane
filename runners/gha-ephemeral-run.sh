@@ -60,11 +60,28 @@ if [ -n "$hook" ] && [ -x "$hook" ] && [ ! -L "$hook" ]; then export ACTIONS_RUN
 
 # A root row's job runs as root on the host, so its runner first runs pitlane-build-guard.sh as the
 # job-started hook, which stops the job unless runners.build-allow lists its workflow on that branch.
-# A job account's row never gets it. With no guard on the host a root row's job runs unchecked, so
-# the host-scripts deploy that installs the guard can always run.
+# With no guard on the host a root row's job runs unchecked, so the host-scripts deploy that installs
+# the guard can always run. A job account's row gets the guard only when its drop-in carries the one
+# job it may run (PITLANE_ROW_ALLOW_FILE: a build-lane row, whose job account reads a key file, so a
+# job that asked only for `self-hosted` must not run its steps there). With no guard on the host such
+# a row starts no listener: its registration, minted already, stays offline, and Restart=always tries
+# again at its next cycle.
 guard="${PITLANE_BUILD_GUARD:-/opt/askalf/pitlane-build-guard.sh}"
-if [ "$(id -u)" != 0 ]; then unset ACTIONS_RUNNER_HOOK_JOB_STARTED
-elif [ -x "$guard" ] && [ ! -L "$guard" ]; then export ACTIONS_RUNNER_HOOK_JOB_STARTED="$guard"
+# Whether this account reads the key file is its own groups', as the system gives them to this
+# process, not the drop-in's: an account in the key file's group whose row names no rule starts no
+# listener, and neither does one whose groups cannot be read.
+key_group="${PITLANE_KEY_GROUP:-gha-buildlane}"
+if [ "$(id -u)" != 0 ] && [ -z "${PITLANE_ROW_ALLOW_FILE+x}" ]; then
+  my_groups=$(id -Gn) || fail "this account's groups could not be read, so whether it reads the build lane's key file is not known: it starts no listener"
+  case " $my_groups " in
+    *" $key_group "*) fail "this account is in $key_group, which reads the build lane's key file, and its row names no workflow rule: it starts no listener" ;;
+  esac
+fi
+if [ "$(id -u)" != 0 ] && [ -z "${PITLANE_ROW_ALLOW_FILE+x}" ]; then unset ACTIONS_RUNNER_HOOK_JOB_STARTED
+elif [ -x "$guard" ] && [ ! -L "$guard" ]; then
+  export ACTIONS_RUNNER_HOOK_JOB_STARTED="$guard"
+  if [ "$(id -u)" != 0 ]; then unset PITLANE_BUILD_BOOTSTRAP; fi
+elif [ "$(id -u)" != 0 ]; then fail "no build guard at $guard: this row runs only its one workflow, so it starts no listener without it"
 else unset ACTIONS_RUNNER_HOOK_JOB_STARTED; log "no build guard at $guard: this root row runs its job unchecked"; fi
 
 log "registered for one job (labels $labels)"

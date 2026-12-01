@@ -89,6 +89,37 @@ test('a second run changes nothing it already wrote: the same files say nothing,
   assert.equal(readFileSync(at(root, 'etc/askalf/gha-repo.env'), 'utf8'), 'GH_REPO_RUNNER_TOKEN=x\n', 'a token file once written is never touched');
 });
 
+test('a config file is replaced whole: a read while install.sh writes it finds the old file or the new one, never a part', { skip: POSIX_MODES ? false : 'bash and its stand-ins' }, () => {
+  const root = staged();
+  const cfg = staged();
+  cpSync(MINIMAL, cfg, { recursive: true });
+  assert.equal(run(['install', '--root', posix(root), '--config', posix(cfg)]).code, 0);
+  const list = at(root, 'etc/askalf/runners.isolated');
+  const before = readFileSync(list, 'utf8');
+  const after = `${before}${'# a comment line, so the new list is longer than the part a reader would see\n'.repeat(40)}`;
+  writeFileSync(join(cfg, 'runners.isolated'), after);
+  // install as a stand-in: for the list, the file it is given holds only a part of the new list when
+  // the list's path is read, as gha-runners-apply.sh would read it at that moment; then the real
+  // install runs.
+  const bin = staged();
+  const reads = join(bin, 'reads');
+  const realInstall = spawnSync('sh', ['-c', 'command -v install'], { encoding: 'utf8' }).stdout.trim();
+  writeFileSync(join(bin, 'install'), `#!/usr/bin/env bash
+if [ "$1" != -d ] && [ "\${@: -2:1}" = '${posix(join(cfg, 'runners.isolated'))}' ]; then
+  head -c 64 -- "\${@: -2:1}" > "\${@: -1}"
+  cat -- '${posix(list)}' > '${posix(reads)}'
+fi
+exec '${realInstall}' "$@"
+`, { mode: 0o755 });
+  const r = spawnSync('bash', [posix(SCRIPT), 'install', '--root', posix(root), '--config', posix(cfg)], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.ok(existsSync(reads), 'the stand-in saw the list written');
+  assert.equal(readFileSync(reads, 'utf8'), before, 'read while the new list was written: the old list, whole');
+  assert.equal(readFileSync(list, 'utf8'), after, 'and the new list, whole, once install.sh is done');
+  assert.deepEqual(readdirSync(at(root, 'etc/askalf')).filter((f) => f.startsWith('.')), [], 'no temporary file left beside it');
+  assert.equal((statSync(list).mode & 0o777).toString(8), '640');
+});
+
 test('without --config it upgrades code and units only, keeping the config on the host; with no config there it refuses', () => {
   const empty = staged();
   const none = run(['install', '--root', posix(empty)]);

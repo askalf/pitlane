@@ -46,7 +46,7 @@ case "$CMD" in check|install) ;; -h|--help|help) usage ;; *) echo "install.sh: u
 NODE_MIN=22
 # Every command a runner script, the dispatcher or apply calls on the host (jq, openssl and flock:
 # gha-app-token.sh, which mints the runner App's tokens).
-TOOLS=(gh curl jq openssl flock tar sha256sum base64 runuser useradd install awk systemctl systemd-analyze)
+TOOLS=(gh curl jq openssl flock tar sha256sum base64 runuser useradd install awk systemctl systemd-analyze systemd-run getent id)
 
 PROBLEMS=0
 ok()   { printf '  ok    %s\n' "$*"; }
@@ -107,6 +107,10 @@ pitlane-supervisor-detect.mjs        /opt/askalf/pitlane-supervisor-detect.mjs  
 pitlane-supervisor-heal.mjs          /opt/askalf/pitlane-supervisor-heal.mjs          644
 pitlane-slices.mjs                   /opt/askalf/pitlane-slices.mjs                   644
 pitlane-public.mjs                   /opt/askalf/pitlane-public.mjs                   644
+pitlane-runas.sh                     /opt/askalf/pitlane-runas                        755
+pitlane-runas.mjs                    /opt/askalf/pitlane-runas.mjs                    644
+pitlane-review.sh                    /opt/askalf/pitlane-review                       755
+pitlane-review.mjs                   /opt/askalf/pitlane-review.mjs                   644
 RUNNER_VERSION                       /etc/askalf/gha-runner-version                   640
 gha.slice                            /etc/systemd/system/gha.slice                    644
 gha-read.slice                       /etc/systemd/system/gha-read.slice               644
@@ -121,6 +125,10 @@ gha-ephemeral-build@.service         /etc/systemd/system/gha-ephemeral-build@.se
 gha-ondemand.service                 /etc/systemd/system/gha-ondemand.service         644
 pitlane-supervisor.service           /etc/systemd/system/pitlane-supervisor.service   644
 pitlane-public.service               /etc/systemd/system/pitlane-public.service       644
+pitlane-runas.socket                 /etc/systemd/system/pitlane-runas.socket         644
+pitlane-runas@.service               /etc/systemd/system/pitlane-runas@.service       644
+pitlane-review.socket                /etc/systemd/system/pitlane-review.socket        644
+pitlane-review@.service              /etc/systemd/system/pitlane-review@.service      644
 '
 # <file in --config DIR> <destination>; all root:root 640 (they name repositories and accounts).
 CONFIG_FILES='
@@ -134,15 +142,20 @@ pitlane-build.env    /etc/askalf/pitlane-build.env
 
 CHANGED=0
 # put <source> <destination> <mode>: install it when it differs; say which of new, changed, same.
+# The new file is written whole beside the destination, its owner and mode set, and then renamed over
+# it: a reader sees the old file or the new one, never a part. gha-runners-apply.sh reads the lists
+# under a lock of its own that this does not take, and a list read short would take rows' isolation away.
 put() {
-  local src="$1" dst="$ROOT$2" mode="$3" what
+  local src="$1" dst="$ROOT$2" mode="$3" what tmp
   if [ ! -e "$dst" ]; then what=new
   elif cmp -s "$src" "$dst"; then what=same
   else what=changed; fi
   if [ "$what" != same ]; then
     install -d -m 755 "$(dirname "$dst")"
-    if [ -n "$ROOT" ]; then install -m "$mode" "$src" "$dst"
-    else install -m "$mode" -o root -g root "$src" "$dst"; fi
+    tmp=$(mktemp -p "$(dirname "$dst")" ".$(basename "$dst").XXXXXX") || { echo "install.sh: could not make a temporary file beside $2" >&2; exit 1; }
+    if [ -n "$ROOT" ]; then install -m "$mode" "$src" "$tmp" || { rm -f -- "$tmp"; echo "install.sh: could not write $2" >&2; exit 1; }
+    else install -m "$mode" -o root -g root "$src" "$tmp" || { rm -f -- "$tmp"; echo "install.sh: could not write $2" >&2; exit 1; }; fi
+    mv -fT -- "$tmp" "$dst" || { rm -f -- "$tmp"; echo "install.sh: could not put $2 in place" >&2; exit 1; }
     CHANGED=$((CHANGED + 1))
   fi
   [ "$what" = same ] || printf '  %-8s %s\n' "$what" "$2"

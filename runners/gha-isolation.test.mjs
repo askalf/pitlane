@@ -18,6 +18,7 @@ const fn = (re) => {
   return m[0];
 };
 const PIECES = [
+  fn(/^isolated_text\(\) \{[\s\S]*?^\}$/m),
   fn(/^is_isolated\(\) \{[\s\S]*?^\}$/m),
   fn(/^isolated_groups\(\) \{[\s\S]*?^\}$/m),
   fn(/^isolated_account\(\) \{[\s\S]*?^\}$/m),
@@ -25,6 +26,12 @@ const PIECES = [
   fn(/^isolated_dropin\(\) \{[\s\S]*?^\}$/m),
   fn(/^running_uid\(\) \{[\s\S]*?^\}$/m),
   fn(/^moves_now\(\) \{[\s\S]*?^\}$/m),
+  fn(/^write_dropin\(\) \{[\s\S]*?^\}$/m),
+  fn(/^isolated_runas\(\) \{[\s\S]*?^\}$/m),
+  fn(/^isolated_review\(\) \{[\s\S]*?^\}$/m),
+  fn(/^write_rule\(\) \{[\s\S]*?^\}$/m),
+  fn(/^drop_rule\(\) \{[\s\S]*?^\}$/m),
+  fn(/^isolated_keyrow\(\) \{[\s\S]*?^\}$/m),
   fn(/^isolate_row\(\) \{[\s\S]*?^\}$/m),
 ].join('\n');
 
@@ -39,6 +46,9 @@ function run({ mode, list, row = 'pitlane-exec-e1', existing = [], groups = [], 
   const unitDir = join(dir, 'units'); mkdirSync(unitDir, { recursive: true });
   const bin = join(dir, 'bin'); mkdirSync(bin, { recursive: true });
   const seen = join(dir, 'seen.txt'); rmSync(seen, { force: true });
+  // A command neither PIECES nor the stubs give: bash would read it as false in an `if` and the test
+  // could pass while a branch is skipped, so each one is noted and fails the run.
+  const missing = join(dir, 'missing.txt'); rmSync(missing, { force: true });
   const sh = (p) => p.split('\\').join('/');
   const stub = (name, body) => writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
   stub('useradd', `echo "useradd $*" >> '${sh(seen)}'`);
@@ -58,8 +68,9 @@ case " ${existing.join(' ')} " in *" $1 "*) exit 0 ;; *) exit 1 ;; esac`);
   const unit = `gha-ephemeral-first-party@${row}.service`;
   if (priorDropin !== null) { mkdirSync(join(unitDir, `${unit}.d`)); writeFileSync(join(unitDir, `${unit}.d`, '20-isolated.conf'), priorDropin); }
   const driver = [
-    `UNIT_DIR='${sh(unitDir)}'; ISOLATED_FILE='${sh(iso)}'; ISO_DROPIN=20-isolated.conf; TOOLCACHE='${sh(dir)}/toolcache'`,
+    `UNIT_DIR='${sh(unitDir)}'; ISOLATED_FILE='${sh(iso)}'; ISO_DROPIN=20-isolated.conf; TOOLCACHE='${sh(dir)}/toolcache'; BUILDLANE_RULES='${sh(dir)}/rules'`,
     'log() { printf "%s\n" "$*"; }',
+    `command_not_found_handle() { echo "$1" >> '${sh(missing)}'; return 127; }`,
     PIECES,
     'changed=0; to_restart=()',
     `isolate_row ${mode} '${row}' '${unit}' gha-exec '${instDir ? sh(join(dir, 'inst')) : `/srv/gha/${row}`}'`,
@@ -67,6 +78,7 @@ case " ${existing.join(' ')} " in *" $1 "*) exit 0 ;; *) exit 1 ;; esac`);
   ].join('\n');
   if (instDir) mkdirSync(join(dir, 'inst'), { recursive: true });
   const r = spawnSync('bash', ['-c', driver], { env: { ...process.env, PATH: `${sh(bin)}:${process.env.PATH}` }, encoding: 'utf8' });
+  assert.ok(!existsSync(missing), `isolate_row ran a command that is not there: ${existsSync(missing) ? readFileSync(missing, 'utf8') : ''}`);
   const dropin = join(unitDir, `${unit}.d`, '20-isolated.conf');
   return { dir, out: r.stdout.trim().split('\n'), err: r.stderr, dropin: existsSync(dropin) ? readFileSync(dropin, 'utf8') : null, seen: existsSync(seen) ? readFileSync(seen, 'utf8') : '' };
 }
@@ -271,12 +283,12 @@ test('the mint step delivers the row file by rename from the root-only staging d
  * `guard` is the build guard ('exec', 'plain': not executable, 'link': a symlink to an executable one,
  * 'none': no file) and `uid` what the stub id prints: 0 is a root row.
  */
-function runStep(rowFor, { hook = 'none', guard = 'none', uid = 1000, env = {} } = {}) {
+function runStep(rowFor, { hook = 'none', guard = 'none', uid = 1000, groups = 'gha-exec', env = {} } = {}) {
   const pool = mkdtempSync(join(tmpdir(), 'run-')).split(sep).join('/');
   const dir = `${pool}/r1`;
   mkdirSync(join(dir, 'bin'), { recursive: true });
   writeFileSync(join(dir, 'bin', 'Runner.Listener'), '#!/bin/sh\n', { mode: 0o755 });
-  writeFileSync(join(dir, 'run.sh'), '#!/bin/sh\necho "RUNNER $*"\necho "HOOK=${ACTIONS_RUNNER_HOOK_JOB_COMPLETED-unset}"\necho "STARTED=${ACTIONS_RUNNER_HOOK_JOB_STARTED-unset}"\n', { mode: 0o755 });
+  writeFileSync(join(dir, 'run.sh'), '#!/bin/sh\necho "RUNNER $*"\necho "HOOK=${ACTIONS_RUNNER_HOOK_JOB_COMPLETED-unset}"\necho "STARTED=${ACTIONS_RUNNER_HOOK_JOB_STARTED-unset}"\necho "ALLOW=${PITLANE_BUILD_ALLOW-unset}"\necho "BOOTSTRAP=${PITLANE_BUILD_BOOTSTRAP-unset}"\n', { mode: 0o755 });
   const hookPath = `${pool}/hook.sh`;
   if (hook === 'exec') writeFileSync(hookPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   const guardPath = `${pool}/guard.sh`;
@@ -297,7 +309,8 @@ function runStep(rowFor, { hook = 'none', guard = 'none', uid = 1000, env = {} }
   const stubs = join(pool, 'stubs');
   mkdirSync(stubs);
   writeFileSync(join(stubs, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-  writeFileSync(join(stubs, 'id'), `#!/bin/sh\necho ${uid}\n`, { mode: 0o755 });
+  // id -Gn: the process's groups (groups === null: they cannot be read); id -u: its uid.
+  writeFileSync(join(stubs, 'id'), `#!/bin/sh\nif [ "$1" = -Gn ]; then ${groups === null ? 'exit 1' : `echo '${groups}'; exit 0`}; fi\necho ${uid}\n`, { mode: 0o755 });
   const r = spawnSync('bash', [join(HERE, 'gha-ephemeral-run.sh'), 'r1'], {
     env: {
       ...process.env, PATH: `${pool}/stubs:${process.env.PATH}`, GHA_POOL_ROOT: pool, GHA_MANIFEST: join(pool, 'no-such-manifest'),
@@ -371,6 +384,21 @@ test('a root row points the runner at the build guard as its job-started hook; a
   assert.equal(user.status, 0, user.text);
   assert.ok(user.text.includes('STARTED=unset\n'), user.text);
   assert.doesNotMatch(user.text, /unchecked/);
+});
+
+test('a build-lane row (its drop-in names the file with the one job it runs) runs the build guard, and starts no listener without it', () => {
+  const env = { PITLANE_ROW_ALLOW_FILE: '/srv/rules/app-build-e1', PITLANE_BUILD_BOOTSTRAP: 'example-org/ops main deploy.yml' };
+  const r = runStep((dir) => `${dir} app-buildlane\n`, { guard: 'exec', uid: 1000, env });
+  assert.equal(r.status, 0, r.text);
+  assert.ok(r.text.includes(`STARTED=${r.guardPath}\n`), r.text);
+  assert.ok(r.text.includes('BOOTSTRAP=unset\n'), 'and no bootstrap deploy runs there');
+  for (const guard of ['none', 'plain', 'link']) {
+    const n = runStep((dir) => `${dir} app-buildlane\n`, { guard, uid: 1000, env });
+    if (!n) continue;   // no symlink right on this box
+    assert.notEqual(n.status, 0, `${guard}: it does not register`);
+    assert.doesNotMatch(n.text, /RUNNER --jitconfig/, guard);
+    assert.match(n.text, /no build guard at .*: this row runs only its one workflow, so it starts no listener without it/, guard);
+  }
 });
 
 test('a root row with no executable guard, or a symlinked one, runs its job unchecked and says so', () => {
@@ -611,4 +639,26 @@ test('the box state no job may list or read (docs/isolation.md, Host state files
   for (const f of ['pitlane-supervisor.service', 'gha-ondemand.service']) {
     assert.match(unit(f), /^Environment=PITLANE_READ_GID=1001$/m, `${f} gives the dashboard's group read`);
   }
+});
+
+test('an account in the key file\'s group, as its own groups say, starts no listener without a row rule, whatever its drop-in made of it', () => {
+  for (const groups of ['gha-buildlane', 'gx-app-e1 gha-buildlane gha-runas']) {
+    const r = runStep((dir) => `${dir} app-exec\n`, { guard: 'exec', uid: 1000, groups });
+    assert.notEqual(r.status, 0, `${groups}: it does not start`);
+    assert.doesNotMatch(r.text, /RUNNER --jitconfig/, groups);
+    assert.match(r.text, /this account is in gha-buildlane, which reads the build lane's key file, and its row names no workflow rule: it starts no listener/, groups);
+  }
+  const unread = runStep((dir) => `${dir} app-exec\n`, { guard: 'exec', uid: 1000, groups: null });
+  assert.notEqual(unread.status, 0);
+  assert.match(unread.text, /this account's groups could not be read/);
+  // In the group with its rule: the guard runs. Not in it: the listener starts with no guard.
+  const ruled = runStep((dir) => `${dir} app-buildlane\n`, { guard: 'exec', uid: 1000, groups: 'gha-buildlane', env: { PITLANE_ROW_ALLOW_FILE: '/srv/rules/app-build-e1' } });
+  assert.equal(ruled.status, 0, ruled.text);
+  assert.ok(ruled.text.includes(`STARTED=${ruled.guardPath}\n`), ruled.text);
+  const plain = runStep((dir) => `${dir} app-exec\n`, { guard: 'exec', uid: 1000, groups: 'gx-app-e1 gha-fix gha-buildlane-old' });
+  assert.equal(plain.status, 0, plain.text);
+  assert.ok(plain.text.includes('STARTED=unset\n'), plain.text);
+  // Root's groups are not asked: a root row is guarded by its list.
+  const rootRow = runStep((dir) => `${dir} app-exec\n`, { guard: 'exec', uid: 0, groups: 'root gha-buildlane' });
+  assert.equal(rootRow.status, 0, rootRow.text);
 });

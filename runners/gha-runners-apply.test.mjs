@@ -167,7 +167,7 @@ test('instance_dir_group is the isolated account when the row is listed and the 
   const dir = mkdtempSync(join(tmpdir(), 'isodir-'));
   const listed = join(dir, 'runners.isolated').replace(/\\/g, '/');
   writeFileSync(listed, '# isolated rows\nci-exec-e1\npool-e12 groups=none\n');
-  const pieces = [fn(/^is_isolated\(\) \{[\s\S]*?^\}$/m), fn(/^isolated_account\(\) \{[\s\S]*?^\}$/m), fn(/^instance_dir_group\(\) \{[\s\S]*?^\}$/m)].join('\n');
+  const pieces = [fn(/^isolated_text\(\) \{[\s\S]*?^\}$/m), fn(/^is_isolated\(\) \{[\s\S]*?^\}$/m), fn(/^isolated_account\(\) \{[\s\S]*?^\}$/m), fn(/^instance_dir_group\(\) \{[\s\S]*?^\}$/m)].join('\n');
   const driver = `${pieces}\nISOLATED_FILE='${listed}'\nid() { [ "$1" = gx-ci-exec-e1 ]; }\nfor r in ci-exec-e1 pool-e12 dario-exec-e1; do printf '%s=%s\\n' "$r" "$(instance_dir_group "$r" gha-exec)"; done\n`;
   const r = spawnSync('bash', ['-c', driver], { encoding: 'utf8' });
   assert.deepEqual(r.stdout.trim().split('\n'), ['ci-exec-e1=gx-ci-exec-e1', 'pool-e12=gha-exec', 'dario-exec-e1=gha-exec'], r.stderr);

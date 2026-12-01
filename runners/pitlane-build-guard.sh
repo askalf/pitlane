@@ -21,6 +21,13 @@ allow="${PITLANE_BUILD_ALLOW:-/etc/askalf/runners.build-allow}"
 bootstrap="${PITLANE_BUILD_BOOTSTRAP:-}"
 shape='^[A-Za-z0-9-]+/[A-Za-z0-9._-]+ [A-Za-z0-9._/-]+ [A-Za-z0-9._-]+\.ya?ml$'
 [[ "$bootstrap" =~ $shape ]] || bootstrap=''
+# A job account's row that reads a key file (a build-lane row, docs/run-accounts.md) has the one job
+# it runs in a file of its own, `<owner/repo> <branch> <file>` on one line, named by its drop-in: set,
+# it alone decides, and neither the list nor a bootstrap deploy is read. A file that is missing, a
+# symlink or unreadable, or a line of another shape, names no job, and every job stops.
+# The file is read only once the job's event has been checked (below).
+row_mode='' row_line=''
+if [ -n "${PITLANE_ROW_ALLOW_FILE+x}" ]; then row_mode=1; bootstrap=''; fi
 worker="${PITLANE_RUNNER_WORKER:-Runner.Worker}"
 row="${RUNNER_NAME:-}"
 [[ "$row" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || row='?'
@@ -45,10 +52,21 @@ stop() {
   done
   # No worker among this hook's parents: kill the row's unit, listener and all. GitHub then fails the
   # job as a lost runner, and Restart=always brings the row's next cycle up.
+  local cg=''
   { while IFS= read -r line; do
-      case "$line" in 0::/*) unit="${line##*/}" ;; esac
+      case "$line" in 0::/*) cg="${line#0::}"; unit="${line##*/}" ;; esac
     done <"${PITLANE_CGROUP:-/proc/self/cgroup}"; } 2>/dev/null
   [[ "$unit" =~ ^gha-ephemeral-build@[A-Za-z0-9._-]+\.service$ ]] && systemctl kill --signal=SIGKILL -- "$unit" 2>/dev/null
+  # A row's own job account cannot ask systemd to kill its unit, but it may kill every process of
+  # its own unit's control group: the worker and the listener included, so no step of the job runs.
+  if [ -n "$row_mode" ] && [[ "$cg" =~ ^/[A-Za-z0-9._@/-]+\.service$ ]]; then
+    local procs="${PITLANE_CGROUP_ROOT:-/sys/fs/cgroup}$cg/cgroup.procs" p
+    if [ -r "$procs" ]; then
+      while IFS= read -r p; do
+        [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" != "$$" ] && kill -KILL "$p" 2>/dev/null
+      done <"$procs"
+    fi
+  fi
   exit 1
 }
 
@@ -58,10 +76,21 @@ ref="${GITHUB_REF:-}"
 wref="${GITHUB_WORKFLOW_REF:-}"
 
 [[ "$event" =~ ^[a-z_]+$ ]] || stop "GITHUB_EVENT_NAME is not an event name"
-case "$event" in
-  push | schedule | workflow_dispatch) ;;
-  *) stop "a $event job never runs on this runner: only push, schedule and workflow_dispatch jobs do" ;;
-esac
+# A row with a rule of its own runs the build lane's one job, which the lane dispatches: that event,
+# and no other, runs there. Only then is its rule read.
+if [ -n "$row_mode" ]; then
+  [ "$event" = workflow_dispatch ] || stop "a $event job never runs on this runner: only its build lane's workflow_dispatch job does"
+  row_file="$PITLANE_ROW_ALLOW_FILE"
+  if [ -n "$row_file" ] && [ -f "$row_file" ] && [ ! -L "$row_file" ]; then
+    { IFS= read -r row_line || true; } 2>/dev/null <"$row_file" || row_line=''
+  fi
+  [[ "$row_line" =~ $shape ]] || row_line=''
+else
+  case "$event" in
+    push | schedule | workflow_dispatch) ;;
+    *) stop "a $event job never runs on this runner: only push, schedule and workflow_dispatch jobs do" ;;
+  esac
+fi
 [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || stop "GITHUB_REPOSITORY is not a repository name"
 [[ "$ref" =~ ^refs/heads/([A-Za-z0-9._/-]+)$ ]] || stop "GITHUB_REF is not a branch"
 branch="${BASH_REMATCH[1]}"
@@ -81,7 +110,9 @@ fi
 # A line is `<owner/repo> <branch> <file>`; # starts a comment. A line with a CR or a fourth field
 # matches no job, so a damaged list refuses jobs, never lets one through.
 listed='' missing=''
-if [ -f "$allow" ] && [ ! -L "$allow" ]; then
+if [ -n "$row_mode" ]; then
+  [ -n "$row_line" ] && [ "$row_line" = "$repo $branch $file" ] && listed=1
+elif [ -f "$allow" ] && [ ! -L "$allow" ]; then
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%%#*}"
     [[ "$line" =~ ^[[:blank:]]*([^[:space:]]+)[[:blank:]]+([^[:space:]]+)[[:blank:]]+([^[:space:]]+)[[:blank:]]*$ ]] || continue
