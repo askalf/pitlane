@@ -51,7 +51,7 @@ Once a tick (60 s from one tick's start to the next, whatever the tick took; `to
 | systemd (`show` for every row unit) | active state, result, restart count, time in state |
 | cgroup procs | whether a `Runner.Worker` is alive in the unit, and since when |
 | `/srv/gha/<row>/.pinned` and `RUNNER_VERSION` | runner version on disk vs pinned |
-| GitHub `repos/<r>/actions/runners`, one per repository, conditional (ETag) | each registration: status, busy, version |
+| GitHub `repos/<r>/actions/runners` (`orgs/<o>/actions/runners` for an org row), one per repository, conditional (ETag), with the runner App's token for that scope (the mint step's ask, so its cache answers), else `GITHUB_TOKEN` from the token file; a scope with neither is not checked, said once in the journal | each registration: status, busy, version |
 | GitHub `repos/<r>/actions/runs?status=in_progress`, shared with the dispatcher's cache | the job a worker holds and its age |
 | `df` | disk use |
 | `cpu.stat`, `cpu.pressure`, `memory.pressure`, `memory.events`, `memory.current` of `gha.slice` and its three tiers | per 15-minute window: share of CPU periods throttled, share of time tasks stalled on CPU and on memory, memory cap hits, OOM kills, memory used against its limit |

@@ -140,7 +140,71 @@ test('isolated: a known row once, never root, a group name, and an account usera
   assert.ok(problemsWith(i, swap(longName, 'pool-e2          groups=none account=pool-e2')).some((p) => /account pool-e2 is not a gx- account name/.test(p)));
   assert.ok(problemsWith(i, swap(longName, 'pool-e2          groups=none account=gx-pool-e1')).some((p) => /account gx-pool-e1 is also pool-e1's/.test(p)));
   assert.ok(problemsWith(i, swap(longName, 'pool-e2          groups=Bad!')).some((p) => /groups=Bad! is not a group name/.test(p)));
-  assert.ok(problemsWith(i, swap(longName, 'pool-e2          group=none')).some((p) => /group=none is not groups= or account=/.test(p)));
+  assert.ok(problemsWith(i, swap(longName, 'pool-e2          group=none')).some((p) => /group=none is not groups=, account=, runas or review/.test(p)));
+});
+
+test('isolated: runas on a build-lane row of one repository in its own directory, and on no other', () => {
+  const i = 'runners.isolated';
+  const m = 'runners.manifest';
+  const at = (name) => rows(EXAMPLES[i]).find((r) => r.words[0] === name).n;
+  const runas = swap('app-exec-e1      groups=none', 'app-exec-e1      groups=none runas');
+  // app-exec-e1 as a build-lane row (its label <repo>-buildlane), optionally with its directory elsewhere.
+  const asBuild = (dir = '/srv/gha/app-exec-e1') => EXAMPLES[m].replace(/^(app-exec-e1\s+\S+\s+\S+\s+\S+\s+)\S+(\s+)(\S+)/m, (_, head, sp, labels) => `${head}${dir}${sp}${labels.replace(/app-exec\b/, 'app-buildlane')}`);
+  assert.notEqual(asBuild(), EXAMPLES[m]);
+  const withRunas = (manifest) => configProblems({ ...EXAMPLES, [m]: manifest, [i]: runas(EXAMPLES[i]) });
+  assert.deepEqual(withRunas(asBuild()), []);
+  assert.ok(withRunas(EXAMPLES[m]).some((p) => p.startsWith(`${i}:${at('app-exec-e1')}: app-exec-e1: runas is for a build-lane row`)), 'not a build-lane row');
+  assertOne(problemsWith(i, swap('pool-e1          groups=none', 'pool-e1          groups=none runas')), `${i}:${at('pool-e1')}`, /pool-e1: runas (needs a repo: row|is for a build-lane row)/);
+  const problems = withRunas(asBuild('/opt/gha/app-exec-e1'));
+  assert.ok(problems.some((p) => p.startsWith(`${i}:${at('app-exec-e1')}: app-exec-e1: runas needs the row's own directory, /srv/gha/app-exec-e1`)), problems.join('\n'));
+});
+
+test('isolated: account= once on a row', () => {
+  const i = 'runners.isolated';
+  const at = rows(EXAMPLES[i]).find((r) => r.words[0] === 'pool-e2').n;
+  assertOne(problemsWith(i, swap('pool-e2          groups=none', 'pool-e2          groups=none account=gx-pool-a account=gx-pool-b')), `${i}:${at}`, /pool-e2: account= is given twice/);
+});
+
+test('isolated: runas on an ephemeral row only', () => {
+  const i = 'runners.isolated';
+  const m = 'runners.manifest';
+  const at = rows(EXAMPLES[i]).find((r) => r.words[0] === 'app-exec-e1').n;
+  // app-exec-e1 as an adopt build-lane row in its own directory: the mode is all runas finds wrong.
+  const adopted = EXAMPLES[m].replace(/^(app-exec-e1\s+\S+\s+\S+\s+\S+\s+\S+\s+)(\S+)(\s+)ephemeral$/m, (_, head, labels, sp) => `${head}${labels.replace(/app-exec\b/, 'app-buildlane')}${sp}adopt`);
+  assert.notEqual(adopted, EXAMPLES[m]);
+  const runas = swap('app-exec-e1      groups=none', 'app-exec-e1      groups=none runas');
+  assertOne(configProblems({ ...EXAMPLES, [m]: adopted, [i]: runas(EXAMPLES[i]) }), `${i}:${at}`, /app-exec-e1: runas is for an ephemeral row/);
+});
+
+test('isolated: runas on a repo: row only', () => {
+  const i = 'runners.isolated';
+  const at = rows(EXAMPLES[i]).find((r) => r.words[0] === 'pool-e1').n;
+  assertOne(problemsWith(i, swap('pool-e1          groups=none', 'pool-e1          groups=none runas')), `${i}:${at}`, /pool-e1: runas needs a repo: row, whose workspace is one repository's/);
+});
+
+test('isolated: review on an ephemeral row of one repository in its own directory, and on no build-lane row', () => {
+  const i = 'runners.isolated';
+  const m = 'runners.manifest';
+  const at = (name) => rows(EXAMPLES[i]).find((r) => r.words[0] === name).n;
+  const review = (words) => swap('app-exec-e1      groups=none', `app-exec-e1      groups=none ${words}`);
+  // app-exec-e1 is an ephemeral repo: row in /srv/gha/app-exec-e1, as a fix row is.
+  assert.deepEqual(problemsWith(i, review('review')), []);
+  assertOne(problemsWith(i, swap('pool-e1          groups=none', 'pool-e1          groups=none review')), `${i}:${at('pool-e1')}`, /pool-e1: review needs a repo: row, of one repository/);
+  const withReview = (manifest, words = 'review') => configProblems({ ...EXAMPLES, [m]: manifest, [i]: review(words)(EXAMPLES[i]) });
+  // A build-lane row, by its label or by runas, holds no fix.
+  const asBuild = EXAMPLES[m].replace(/^(app-exec-e1\s+\S+\s+\S+\s+\S+\s+\S+\s+)(\S+)/m, (_, head, labels) => `${head}${labels.replace(/app-exec\b/, 'app-buildlane')}`);
+  assert.notEqual(asBuild, EXAMPLES[m]);
+  assert.ok(withReview(asBuild).some((p) => p.startsWith(`${i}:${at('app-exec-e1')}: app-exec-e1: review is not for a build-lane row, which holds no fix`)), 'labelled a build-lane row');
+  assert.ok(withReview(asBuild, 'runas review').some((p) => /app-exec-e1: review is not for a build-lane row/.test(p)), 'labelled a build-lane row, with runas too');
+  // runas alone makes no build-lane row for the review door (runas itself has rules of its own).
+  assert.ok(!withReview(EXAMPLES[m], 'runas review').some((p) => /review is not for a build-lane row/.test(p)), 'runas on a row that is no build-lane row');
+  const inKeyGroup = configProblems({ ...EXAMPLES, [i]: swap('app-exec-e1      groups=none', 'app-exec-e1      groups=gha-buildlane review')(EXAMPLES[i]) });
+  assert.ok(inKeyGroup.some((p) => p.startsWith(`${i}:${at('app-exec-e1')}: app-exec-e1: review is not for a build-lane row, which holds no fix`)), 'in the build lane\'s key file group');
+  const elsewhere = EXAMPLES[m].replace(/^(app-exec-e1\s+\S+\s+\S+\s+\S+\s+)\S+/m, (_, head) => `${head}/opt/gha/app-exec-e1`);
+  assert.ok(withReview(elsewhere).some((p) => p.startsWith(`${i}:${at('app-exec-e1')}: app-exec-e1: review needs the row's own directory, /srv/gha/app-exec-e1`)), 'its own directory');
+  const persistent = EXAMPLES[m].replace(/^(app-exec-e1\s.*\s)ephemeral$/m, '$1persistent');
+  assert.notEqual(persistent, EXAMPLES[m]);
+  assert.ok(withReview(persistent).some((p) => /app-exec-e1: review is for an ephemeral row/.test(p)), 'an ephemeral row');
 });
 
 test('isolated: an exec row on the tier account leaves its group, and a lane row keeps exactly its lane\'s', () => {

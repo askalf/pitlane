@@ -142,8 +142,10 @@ const isPool = (row) => Boolean(row?.pool);
  * The pool rows that may serve a job: those of its repository's owner, for a job one of the
  * repository's plain exec rows covers. A job no row of the repository runs is not the pool's to
  * guess at, and a lane's jobs (label <repo>-fix for the fix lane, <repo>-review for the review
- * lane) stay on that lane's rows: those are the only rows in the group that reads the lane's key
- * (docs/isolation.md, Key files), so a pool job, which may come from any repository, never can.
+ * lane, <repo>-buildlane for the build lane) stay on that lane's rows: those are the only rows in
+ * the group that reads the lane's key (docs/isolation.md, Key files), so a pool job, which may come
+ * from any repository, never can. A build-lane row also has the run account its commands need
+ * (docs/run-accounts.md), which a pool row does not.
  * A Dependabot job (label <repo>-deps) stays on its row the other way round: it runs a new
  * dependency's code, and a pool row goes on to serve other repositories' jobs, secrets included.
  * A job that asks for a label ending -solo runs only on the rows that carry that label, never the
@@ -151,7 +153,7 @@ const isPool = (row) => Boolean(row?.pool);
  * and its own rows decide how many can. A row carrying a -solo label still serves its other labels'
  * jobs, and those still reach the pool.
  */
-const LANE_LABEL = /-(fix|review|deps)$/;
+const LANE_LABEL = /-(fix|review|deps|buildlane)$/;
 const SOLO_LABEL = /-solo$/;
 const poolFor = (rows, job) => {
   if (job.labels.some((l) => SOLO_LABEL.test(String(l).toLowerCase()))) return [];

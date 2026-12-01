@@ -5,6 +5,8 @@
 - [example-minimal.md](example-minimal.md): the smallest working set, one repository and one row.
 - [method.md](method.md): how every published number is measured, and how to check it.
 - [isolation.md](isolation.md): what each row can and cannot see, and what is still shared.
+- [run-accounts.md](run-accounts.md): a second account per row for commands a model chooses, and the
+  sockets the runner hands them to.
 
 ## How it runs
 

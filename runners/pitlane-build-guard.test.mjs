@@ -1,7 +1,7 @@
 // node --test runners/pitlane-build-guard.test.mjs
 // The root rows' job-started hook in bash with stub logger, systemctl and sleep on PATH: it kills only a stub parent.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
@@ -40,7 +40,7 @@ function job({ repo = 'askalf/app', branch = 'main', file = 'web-deploy.yml', ev
  * for is a name no process has, so a refusal never reaches the Runner.Worker of a CI job running this test.
  * Returns the outcome, the output and what the stubs saw, or null when the box cannot make a symlink.
  */
-function guard(vars, { list = LIST, bootstrap = BOOTSTRAP, cgroup = '0::/system.slice/ssh.service', parent = false, row = 'app-build-e1' } = {}) {
+function guard(vars, { list = LIST, bootstrap = BOOTSTRAP, cgroup = '0::/system.slice/ssh.service', parent = false, row = 'app-build-e1', rule, ruleMode = 0o640, inUnit = false, unitPids = [] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'guard-')).split(sep).join('/');
   mkdirSync(`${dir}/bin`);
   for (const name of ['logger', 'systemctl', 'sleep']) writeFileSync(`${dir}/bin/${name}`, `#!/bin/sh\necho "$*" >> '${dir}/${name}.calls'\n`, { mode: 0o755 });
@@ -60,9 +60,27 @@ function guard(vars, { list = LIST, bootstrap = BOOTSTRAP, cgroup = '0::/system.
     RUNNER_NAME: row,
   });
   if (bootstrap !== null) env.PITLANE_BUILD_BOOTSTRAP = bootstrap;
+  if (rule !== undefined) {
+    env.PITLANE_ROW_ALLOW_FILE = `${dir}/rule`;
+    if (rule === 'link') {
+      writeFileSync(`${dir}/real-rule`, 'askalf/app main web-deploy.yml\n');
+      try { symlinkSync(`${dir}/real-rule`, `${dir}/rule`); } catch { rmSync(dir, { recursive: true, force: true }); return null; }
+    } else if (rule !== 'missing') {
+      writeFileSync(`${dir}/rule`, rule, { mode: ruleMode });
+    }
+  }
   for (const [k, v] of Object.entries(vars)) if (v === undefined) delete env[k]; else env[k] = v;
   let r;
-  if (parent) {
+  if (inUnit) {
+    // The job's process that runs the hook, in the row's unit (its pid in the stand-in cgroup.procs),
+    // and the step it would run after the hook.
+    const procs = `${dir}/cg${cgroup.slice(3)}/cgroup.procs`;
+    mkdirSync(dirname(procs), { recursive: true });
+    env.PITLANE_CGROUP_ROOT = `${dir}/cg`;
+    writeFileSync(procs, unitPids.map((p) => `${p}\n`).join(''));
+    writeFileSync(`${dir}/pl-job-step`, `#!/bin/bash\necho $$ >> '${procs}'\nbash -e "$1"\necho step-ran\n`, { mode: 0o755 });
+    r = spawnSync(`${dir}/pl-job-step`, [GUARD], { env, encoding: 'utf8' });
+  } else if (parent) {
     // A shebang script's process name is the script's file name, as Runner.Worker's is its binary's.
     writeFileSync(`${dir}/pl-test-worker`, '#!/bin/bash\nbash -e "$1"\necho "guard-exit=$?"\n', { mode: 0o755 });
     r = spawnSync(`${dir}/pl-test-worker`, [GUARD], { env, encoding: 'utf8' });
@@ -97,6 +115,8 @@ function assertRefused(r, reason, what = String(reason)) {
 }
 
 const notListed = (repo, file, branch) => `${repo} ${file} on ${branch} is not on this runner's list`;
+/** A job of the build lane's own event, a workflow dispatch. */
+const rd = (o = {}) => job({ event: 'workflow_dispatch', ...o });
 const notEvent = (event) => `a ${event} job never runs on this runner: only push, schedule and workflow_dispatch jobs do`;
 
 test('a listed workflow runs on its branch for a dispatch, a schedule or a push', () => {
@@ -280,6 +300,60 @@ test('a listed job leaves the worker running', linux, () => {
   const r = guard(job(), { parent: true });
   assert.equal(r.status, 0, r.text);
   assert.match(r.text, /^guard-exit=0$/m);
+});
+
+test('a rule row runs its build lane\'s workflow_dispatch job alone: a push, a schedule or any other event is refused', () => {
+  const RULE = 'askalf/app main web-deploy.yml\n';
+  for (const event of ['push', 'schedule', 'repository_dispatch', 'pull_request', 'pull_request_target', 'workflow_run']) {
+    assertRefused(guard(job({ event }), { rule: RULE }), `a ${event} job never runs on this runner: only its build lane's workflow_dispatch job does`, event);
+  }
+});
+
+test('a row whose drop-in names its rule file runs that file\'s one job alone: the list and the bootstrap deploy are not read', () => {
+  const RULE = 'askalf/app main web-deploy.yml\n';
+  assertRan(guard(rd(), { list: null, rule: RULE }), "askalf/app web-deploy.yml on main (workflow_dispatch) is on this runner's list", 'its job, with no list at all');
+  assertRefused(guard(rd({ file: 'other.yml' }), { list: 'askalf/app main other.yml\n', rule: RULE }), notListed('askalf/app', 'other.yml', 'main'), 'a job the list names');
+  const [brepo, bbranch, bfile] = BOOTSTRAP.split(' ');
+  assertRefused(guard(rd({ repo: brepo, branch: bbranch, file: bfile }), { rule: RULE }), notListed(brepo, bfile, bbranch), 'the bootstrap deploy');
+});
+
+test('a rule file that is missing, empty, a symlink or unreadable, or a line of another shape, lets no job run', () => {
+  const refused = notListed('askalf/app', 'web-deploy.yml', 'main');
+  for (const rule of ['missing', 'link', '', 'askalf/app main\n', 'askalf/app main web-deploy.yml extra\n', 'askalf/app main web-deploy.sh\n', 'askalf/app main web-deploy.yml\r\n']) {
+    const r = guard(rd(), { rule });
+    if (!r) continue;   // no symlink right on this box
+    assertRefused(r, refused, `a rule ${JSON.stringify(rule)}`);
+  }
+  assertRefused(guard({ ...rd(), PITLANE_ROW_ALLOW_FILE: '' }), refused, 'a rule file named as empty');
+  if (process.getuid?.() !== 0) assertRefused(guard(rd(), { rule: 'askalf/app main web-deploy.yml\n', ruleMode: 0o000 }), refused, 'an unreadable rule');
+});
+
+test('with no worker among its parents, a refusal on a rule row kills every process of its own unit: the listener and the rest, and the job\'s, so no step after the hook runs', linux, async () => {
+  const unit = 'gha-ephemeral-first-party@app-build-e1.service';
+  // Two other processes of the unit (a listener, a child of the job), and the job's own after them.
+  const others = [spawn('/bin/sleep', ['30'], { stdio: 'ignore' }), spawn('/bin/sleep', ['30'], { stdio: 'ignore' })];
+  const ended = others.map((c) => new Promise((resolve) => c.on('exit', (code, signal) => resolve(signal))));
+  let r;
+  try {
+    r = guard(rd({ file: 'evil.yml' }), { rule: 'askalf/app main web-deploy.yml\n', cgroup: `0::/gha.slice/${unit}`, inUnit: true, unitPids: others.map((c) => c.pid) });
+    const signals = await Promise.all(ended.map((e) => Promise.race([e, new Promise((resolve) => setTimeout(() => resolve('alive'), 3000))])));
+    assert.deepEqual(signals, ['SIGKILL', 'SIGKILL'], 'every other process of the unit was killed');
+  } finally {
+    for (const c of others) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
+  }
+  assert.equal(r.signal, 'SIGKILL', `the process that ran the hook was killed: ${r.text}`);
+  assert.doesNotMatch(r.text, /step-ran/, 'no step ran after the hook');
+  assert.ok(r.text.startsWith(`::error title=pitlane build guard::${notListed('askalf/app', 'evil.yml', 'main')}\n`), r.text);
+  assert.equal(r.systemctl, '', 'no systemd call: a job account cannot make one');
+  assert.equal(r.sleep, '5\n', 'after the wait');
+  // A listed job: the process goes on to its step.
+  const ok = guard(rd(), { rule: 'askalf/app main web-deploy.yml\n', cgroup: `0::/gha.slice/${unit}`, inUnit: true });
+  assert.equal(ok.signal, null, ok.text);
+  assert.match(ok.text, /^step-ran$/m);
+  // A root build row (no rule file) does not kill its unit's processes itself: systemd does that.
+  const rootRow = guard(rd({ file: 'evil.yml' }), { cgroup: `0::/gha.slice/${unit}`, inUnit: true });
+  assert.equal(rootRow.signal, null, rootRow.text);
+  assert.match(rootRow.text, /^step-ran$/m);
 });
 
 test('the example list: three fields a line, no CR, no line twice, and each runs', () => {

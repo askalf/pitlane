@@ -490,6 +490,20 @@ pool-e1 pool:askalf exec gha-exec /srv/gha/pool-e1 self-hosted,Linux,X64,pool ep
   assert.deepEqual(plan(rows, {}, [{ id: 9, repo: 'askalf/app', labels: ['self-hosted', 'app-deps'] }], { now: 0, idleMs: 10 * MIN }).start, ['app-deps-e1']);
 });
 
+test('a build-lane job stays on its own row, which has the lane\'s key and the run account: it waits for that row, never the pool', () => {
+  const rows = managedRows(`
+app-exec-e1 repo:askalf/app exec gha-exec /srv/gha/app-exec-e1 self-hosted,Linux,X64,app-exec ephemeral
+app-buildlane-e1 repo:askalf/app exec gha-exec /srv/gha/app-buildlane-e1 self-hosted,Linux,X64,app-buildlane ephemeral
+pool-e1 pool:askalf exec gha-exec /srv/gha/pool-e1 self-hosted,Linux,X64,pool ephemeral
+`);
+  const allBusy = { 'app-exec-e1': busy, 'app-buildlane-e1': busy };
+  const one = (labels) => plan(rows, allBusy, [{ id: 9, repo: 'askalf/app', labels }], { now: 0, idleMs: 10 * MIN });
+  assert.deepEqual(one(['self-hosted', 'app-exec']).start, ['pool-e1'], 'the repository\'s plain jobs still reach the pool');
+  assert.deepEqual(one(['self-hosted', 'app-buildlane']), { start: [], park: [], room: [], held: 0, queue: [] });
+  assert.deepEqual(kickPlan(rows, allBusy, { id: 9, repo: 'askalf/app', labels: ['self-hosted', 'app-buildlane'] }), { queue: false, start: null, take: null });
+  assert.deepEqual(plan(rows, {}, [{ id: 9, repo: 'askalf/app', labels: ['self-hosted', 'app-buildlane'] }], { now: 0, idleMs: 10 * MIN }).start, ['app-buildlane-e1']);
+});
+
 test('a -solo job runs only on the rows that carry its label, never the pool; the row\'s other jobs still reach the pool', () => {
   const rows = managedRows(`
 app-exec-e1 repo:askalf/app exec gha-exec /srv/gha/app-exec-e1 self-hosted,Linux,X64,app-exec,app-solo ephemeral

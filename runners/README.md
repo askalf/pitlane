@@ -21,7 +21,7 @@ as the way runners come to exist.
 | `gha-ephemeral-redline@.service` | `/etc/systemd/system/` | the same cycle for the Redline runners (`gha-redline`, `gha-read.slice`, one per repository) |
 | `gha-ephemeral-first-party@.service` | `/etc/systemd/system/` | the same cycle for our own repositories' exec rows (`gha-exec`, `gha-exec.slice`, one per repository) |
 | `gha-ephemeral-build@.service` | `/etc/systemd/system/` | the same cycle as root for the build tier (`gha-build.slice`): the deploys of our own stack, replacing the adopted root runners (`docs/ops-tier.md`) |
-| `gha-app-token.sh` | `/opt/askalf/` | prints an installation token of the runner GitHub App for an account (cached in `/run`, root-only); the mint step and gha-ondemand use it and fall back to their token files without it |
+| `gha-app-token.sh` | `/opt/askalf/` | prints an installation token of the runner GitHub App for an account (cached in `/run`, root-only); the mint step, gha-ondemand, the supervisor and `apply` use it and fall back to their token files without it |
 | `gha-ephemeral-mint.sh` | `/opt/askalf/` | root step of an ephemeral cycle: reads the token, mints one JIT config into the instance dir; for a pool row, first claims the job the dispatcher queued and registers for its repository |
 | `gha-ephemeral-run.sh` | `/opt/askalf/` | user step of an ephemeral cycle: wipe, read the row file the mint step left, consume the JIT config, take one job, exit |
 | `pitlane-job-summary.sh` | `/opt/askalf/` | the job-completed hook `gha-ephemeral-run.sh` points the runner at: one line on the job's run page with its queue wait and the last 24 h (`docs/showcase.md`) |
@@ -102,7 +102,8 @@ step the same way, as `.row`, so the manifest and the other host files the deplo
   `/etc/askalf/redline.env`, which holds only Redline's own dario key and model, no GitHub token:
   the verdict is posted by a trusted process outside the runner from a verified artifact), and
   `gha-exec` under `gha-ephemeral-first-party@.service` (our own repositories' PR code and the
-  first-party fix lane, whose rows alone are in `gha-fix` and read `/etc/askalf/fix-exec.env`), and `root`
+  first-party fix lane, whose rows alone are in `gha-fix` and read `/etc/askalf/fix-exec.env`, and the
+  build lane, whose rows alone are in `gha-buildlane` and read the build lane's key file), and `root`
   under `gha-ephemeral-build@.service` (the build tier's deploys; root because they drive the
   docker socket and the host's own files, see `docs/ops-tier.md`). gha-oss and
   gha-exec both execute code, but never each other's: gha-oss runs strangers' test suites.
@@ -122,7 +123,8 @@ step the same way, as `.row`, so the manifest and the other host files the deplo
   `/etc/askalf/gha-app.<owner>.env` (`GHA_APP_ID=<id>`) and `/etc/askalf/gha-app.<owner>.pem`
   (its private key), both root:root 600, when both are present; else the runner App in
   `/etc/askalf/gha-app.env` and `gha-app.pem`, which belongs to the User account. The mint step,
-  `apply`'s access check and gha-ondemand name only the owner, so none of them changes. A private
+  `apply` (its access check and `status`), gha-ondemand and the supervisor name only the owner, so
+  none of them changes. A private
   App installs only on its owner, so an org gets a private App owned by the org. Until its two
   files are on the host every org row mints with `GH_ORG_RUNNER_TOKEN` (journal:
   `token GH_ORG_RUNNER_TOKEN`). To set one up:

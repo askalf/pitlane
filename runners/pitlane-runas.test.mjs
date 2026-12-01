@@ -1,0 +1,731 @@
+// node --test runners/pitlane-runas.test.mjs
+// The run account broker (pitlane-runas.mjs: client, broker, the command unit's first process) and the
+// run accounts gha-runners-apply.sh keeps for it (docs/run-accounts.md). systemd-run is replaced by a
+// stand-in script and the host's view by a stand-in object, so no test needs root or starts a unit;
+// apply's functions run in bash against a temporary directory with stand-in commands.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createConnection, createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  ARGV_VAR, BASE_ENV, CLIENT_FAILED, FrameReader, MAX_FRAME, MAX_REQUEST, NOT_STARTED, admit, broker, clientArgs, commandUnit,
+  cpuShape, cwdProblem, exitCode, frame, inUnit, innerArgv, innerExit, instancePeer, parseRequest, request, runClient, showUnit, showValues,
+  systemdRunArgs, unitFree, isolatedAccount, parseIsolated, parseManifest, rowFromLists, runnerUnitOf,
+} from './pitlane-runas.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+/** `s` as a regular expression that matches it and nothing else. */
+const reEscape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const SELF = join(HERE, 'pitlane-runas.mjs');
+const posixOnly = { skip: process.platform === 'win32' ? 'unix sockets and sh' : false };
+const ROW = 'app-buildlane-e1';
+const ACCT = `gx-${ROW}`;
+const RUN = `gr-${ROW}`;
+const UNIT = `gha-ephemeral-first-party@${ROW}.service`;
+const LABELS = 'self-hosted,Linux,X64,app-buildlane';
+/** The deployed lists as install.sh puts them: the row listed with runas, and a fix row beside it. */
+const LISTS = {
+  isolated: `# isolated rows\n${ROW} groups=gha-buildlane runas   # the build lane\napp-fix-e1 groups=gha-fix\n`,
+  manifest: `# name scope tier user dir labels mode\n${ROW}  repo:example-org/app  exec  gha-exec  /srv/gha/${ROW}  ${LABELS}  ephemeral\n`
+    + `app-fix-e1 repo:example-org/app exec gha-exec /srv/gha/app-fix-e1 self-hosted,app-fix ephemeral\n`,
+};
+const ROWOF = { row: ROW, account: ACCT, repo: 'app', runAs: RUN, workspace: `/srv/gha/${ROW}/_work/app/app`, cache: `/var/lib/gha/toolcache/${ROW}` };
+const WS = `/srv/gha/${ROW}/_work/app/app`;
+const INSTANCE = '3-4242-1960';
+/** The runner unit's control group, as systemd reports it. */
+const CG = `/gha.slice/gha-exec.slice/${UNIT}`;
+
+// ---------- the wire ----------
+
+test('frames: type, length and payload survive any split, and a bad frame stops the reader', () => {
+  const bytes = Buffer.concat([frame('o', 'out'), frame('e', Buffer.from([0, 1, 2])), frame('x', '{"code":3}')]);
+  for (let cut = 0; cut <= bytes.length; cut++) {
+    const r = new FrameReader();
+    const got = [...r.push(bytes.subarray(0, cut)), ...r.push(bytes.subarray(cut))];
+    assert.deepEqual(got.map((f) => [f.type, f.payload.toString('hex')]), [['o', '6f7574'], ['e', '000102'], ['x', Buffer.from('{"code":3}').toString('hex')]]);
+  }
+  assert.throws(() => new FrameReader().push(Buffer.from('q\0\0\0\0')), /no known type/);
+  const big = Buffer.alloc(5); big.write('o', 0, 'latin1'); big.writeUInt32BE(MAX_FRAME + 1, 1);
+  assert.throws(() => new FrameReader().push(big), /size limit/);
+  assert.throws(() => frame('z', ''), /no frame type/);
+});
+
+test('a request is one JSON line: argv of strings and an absolute cwd, at most 64 KiB', () => {
+  assert.deepEqual(parseRequest(request(['id', '-u'], '/w').trim()), { argv: ['id', '-u'], cwd: '/w' });
+  for (const [line, why] of [
+    ['nope', /not JSON/], ['{"v":2,"argv":["id"],"cwd":"/"}', /version 1/], ['null', /version 1/],
+    ['{"v":1,"argv":[],"cwd":"/"}', /non-empty/], ['{"v":1,"argv":["id",3],"cwd":"/"}', /non-empty/],
+    ['{"v":1,"argv":[""],"cwd":"/"}', /empty command/], [JSON.stringify({ v: 1, argv: ['a\0b'], cwd: '/' }), /NUL/],
+    ['{"v":1,"argv":["id"],"cwd":"w"}', /absolute/], ['{"v":1,"argv":["id"]}', /absolute/],
+    [JSON.stringify({ v: 1, argv: ['x'.repeat(MAX_REQUEST)], cwd: '/' }), /size limit/],
+  ]) assert.throws(() => parseRequest(line), why, line.slice(0, 60));
+});
+
+test('exit codes: the command\'s own, and 125 for anything that is no status; the client\'s arguments', () => {
+  assert.equal(exitCode({ code: 0 }), 0);
+  assert.equal(exitCode({ code: 143 }), 143);
+  for (const s of [null, {}, { code: -1 }, { code: 256 }, { code: 1.5 }, { signal: 'SIGTERM' }, { error: 'x' }]) assert.equal(exitCode(s), CLIENT_FAILED);
+  assert.equal(exitCode({ code: 125 }), 125, 'a command may exit 125 itself');
+  assert.deepEqual(clientArgs(['--', 'id', '-u']), { net: false, argv: ['id', '-u'] });
+  assert.deepEqual(clientArgs(['--net', '--', 'npm', 'ci']), { net: true, argv: ['npm', 'ci'] });
+  assert.deepEqual(clientArgs(['--', 'x', '--net']), { net: false, argv: ['x', '--net'] });
+  for (const bad of [[], ['id'], ['--'], ['--net'], ['--net', 'id'], ['-n', '--', 'id']]) assert.throws(() => clientArgs(bad), /usage/);
+});
+
+// ---------- the broker's checks ----------
+
+test('the peer comes from the connection unit\'s name, which systemd builds from the connection; nothing else is a name', () => {
+  assert.deepEqual(instancePeer(INSTANCE), { pid: 4242, uid: 1960 });
+  for (const bad of ['', '12-3456', '12-3456-1970x', 'a-b-c', '12-3456-1970-1', '12-3456-', '1-2-12345678901']) assert.throws(() => instancePeer(bad), /no peer/, bad);
+  assert.ok(inUnit(`0::${CG}\n`, CG));
+  assert.ok(inUnit(`0::${CG}/sub\n`, CG));
+  assert.ok(!inUnit(`0::/gha.slice/gha-exec.slice/gha-ephemeral-first-party@other-e1.service\n`, CG));
+  assert.ok(!inUnit(`0::${CG}x\n`, CG));
+  assert.ok(!inUnit(`0::/user.slice/user-1960.slice/delegated/${UNIT}\n`, CG), 'a cgroup of the unit\'s name elsewhere is not the unit');
+  assert.ok(!inUnit(`0::/gha.slice/${UNIT}\n`, CG), 'nor one of the name in another slice');
+  assert.ok(!inUnit('', CG));
+  assert.ok(!inUnit(`0::${CG}\n`, ''), 'no control group from systemd, no match');
+});
+
+test('a row comes from the deployed lists, read as apply reads them, and only a listed build-lane row of one repository in its own directory', () => {
+  assert.deepEqual(rowFromLists(LISTS, ACCT), ROWOF);
+  assert.deepEqual(parseIsolated('a x  # c\n\n  # only a comment\nb\n'), [{ row: 'a', words: ['x'] }, { row: 'b', words: [] }]);
+  assert.equal(isolatedAccount({ row: 'r', words: ['account=gx-other'] }), 'gx-other');
+  assert.equal(isolatedAccount({ row: 'r', words: [] }), 'gx-r');
+  assert.equal(isolatedAccount({ row: 'r', words: ['account='] }), null, 'an empty account= is not the default');
+  assert.equal(isolatedAccount({ row: 'r', words: ['account=gx-a', 'account=gx-b'] }), null);
+  assert.throws(() => parseManifest('a b c\n'), /seven fields/, 'a line cut short admits nobody');
+  const iso = (line) => ({ ...LISTS, isolated: line });
+  const man = (line) => ({ ...LISTS, manifest: line });
+  const m = (over) => { const f = { name: ROW, scope: 'repo:example-org/app', tier: 'exec', user: 'gha-exec', dir: `/srv/gha/${ROW}`, labels: LABELS, mode: 'ephemeral', ...over }; return `${f.name} ${f.scope} ${f.tier} ${f.user} ${f.dir} ${f.labels} ${f.mode}\n`; };
+  for (const [why, lists, account, re] of [
+    ['not a gx- account', LISTS, 'gha-exec', /only a row's runner account/],
+    ['no listed row has the account', LISTS, 'gx-other-e1', /not the account of exactly one listed row/],
+    ['two listed rows have it', iso(`${ROW} runas\nother-e1 account=${ACCT} runas\n`), ACCT, /exactly one listed row/],
+    ['listed without runas', iso(`${ROW} groups=gha-buildlane\n`), ACCT, /not listed with runas/],
+    ['runas only in a comment', iso(`${ROW} groups=gha-buildlane # runas\n`), ACCT, /not listed with runas/],
+    ['not in the manifest', man(m({ name: 'other-e1' })), ACCT, /not exactly one row of the manifest/],
+    ['twice in the manifest', man(m({}) + m({})), ACCT, /not exactly one row/],
+    ['a malformed manifest line', man(`${m({})}broken line\n`), ACCT, /seven fields/],
+    ['not ephemeral', man(m({ mode: 'managed' })), ACCT, /not an ephemeral row/],
+    ['a pool row', man(m({ scope: 'pool:askalf' })), ACCT, /not a repo: row/],
+    ['an org row', man(m({ scope: 'org:askalf' })), ACCT, /not a repo: row/],
+    ['a repository no path can carry', man(m({ scope: 'repo:askalf/..' })), ACCT, /not a repo: row/],
+    ['another lane', man(m({ labels: 'self-hosted,app-fix' })), ACCT, /not app's build-lane row/],
+    ['another repository\'s build label', man(m({ labels: 'self-hosted,other-buildlane' })), ACCT, /not app's build-lane row/],
+    ['an empty account=', iso(`${ROW} account= runas\n`), ACCT, /names no single account/],
+    ['two account= words', iso(`${ROW} account=${ACCT} account=gx-other runas\n`), ACCT, /names no single account/],
+    ['a directory elsewhere', man(m({ dir: `/opt/gha/${ROW}` })), ACCT, /not in its own directory/],
+  ]) assert.throws(() => rowFromLists(lists, account), re, why);
+  const other = rowFromLists({ isolated: `${ROW} account=gx-app-b runas\n`, manifest: m({}) }, 'gx-app-b');
+  assert.equal(other.runAs, 'gr-app-b', 'an account= row\'s run account follows its account');
+});
+
+test('the runner unit comes from the peer\'s own cgroup: the row\'s ephemeral instance and no other', () => {
+  assert.equal(runnerUnitOf(`0::${CG}\n`, ROW), UNIT);
+  assert.equal(runnerUnitOf(`0::${CG}/sub\n`, ROW), UNIT);
+  assert.equal(runnerUnitOf(`0::/gha.slice/gha-ephemeral@${ROW}.service\n`, ROW), `gha-ephemeral@${ROW}.service`);
+  for (const cg of [`0::/gha.slice/gha-ephemeral-first-party@other-e1.service\n`, `0::/gha.slice/evil@${ROW}.service\n`, `0::/gha.slice/gha-ephemeral-first-party@${ROW}xservice\n`, '', '1:name=x:/y\n']) {
+    assert.equal(runnerUnitOf(cg, ROW), null, cg);
+  }
+  // A row's name is matched as it is written: a dot in it is a dot, not any character.
+  assert.equal(runnerUnitOf('0::/gha.slice/gha-ephemeral-read@a.b-e1.service\n', 'a.b-e1'), 'gha-ephemeral-read@a.b-e1.service');
+  assert.equal(runnerUnitOf('0::/gha.slice/gha-ephemeral-read@aXb-e1.service\n', 'a.b-e1'), null);
+  assert.equal(runnerUnitOf('0::/gha.slice/gha-ephemeral-Read@a.b-e1.service\n', 'a.b-e1'), null, 'the tier part is lower-case letters');
+});
+
+test('a working directory must be a plain path inside the workspace', () => {
+  assert.equal(cwdProblem(WS, WS), null);
+  assert.equal(cwdProblem(`${WS}/work`, WS), null);
+  for (const [cwd, why] of [[`${WS}/../x`, /plain/], [`${WS}/./work`, /plain/], [`${WS}//work`, /plain/], [`${WS}/work/`, /plain/], [`${WS} x`, /plain/],
+    [`${WS}%n`, /plain/], [`${WS}:/x`, /plain/], [`${WS}/${'a'.repeat(5000)}`, /plain/], [`${WS}x`, /outside/], ['/srv/gha', /outside/], ['/', /outside/], ['relative', /plain/]]) {
+    assert.match(String(cwdProblem(cwd, WS)), why, cwd.slice(0, 80));
+  }
+});
+
+test('the runner\'s CPU shape is read from systemd and checked', () => {
+  assert.deepEqual(cpuShape(showValues('CPUAffinity=4-7\nCPUWeight=[not set]\n')), { affinity: '4-7', weight: null });
+  assert.deepEqual(cpuShape(showValues('CPUAffinity=0 2 4-5\nCPUWeight=50\n')), { affinity: '0 2 4-5', weight: 50 });
+  assert.deepEqual(cpuShape(showValues('CPUAffinity=\nCPUWeight=\n')), { affinity: '', weight: null });
+  assert.deepEqual(cpuShape({}), { affinity: '', weight: null });
+  assert.throws(() => cpuShape(showValues('CPUAffinity=4;rm\n')), /CPU window/);
+  assert.throws(() => cpuShape(showValues('CPUAffinity=\nCPUWeight=20000\n')), /CPU weight/);
+});
+
+test('systemd\'s answer about a unit: not-found with status 0 or 4 is an answer; any other failure, or a text without what was asked, is not', () => {
+  const answer = (status, stdout) => () => ({ status, stdout });
+  const props = ['LoadState', 'ActiveState'];
+  assert.deepEqual(showUnit('u.service', props, answer(0, 'LoadState=not-found\nActiveState=inactive\n')), { LoadState: 'not-found', ActiveState: 'inactive' });
+  assert.equal(showUnit('u.service', props, answer(4, 'LoadState=not-found\nActiveState=inactive\n')).LoadState, 'not-found', 'status 4, no such unit');
+  assert.equal(showUnit('u.service', props, answer(4, 'LoadState=not-found\n')).LoadState, 'not-found');
+  for (const [status, stdout] of [[4, ''], [4, 'LoadState=loaded\nActiveState=active\n'], [1, 'LoadState=not-found\nActiveState=inactive\n'], [null, ''], [0, 'ActiveState=active\n'], [0, '']]) {
+    assert.throws(() => showUnit('u.service', props, answer(status, stdout)), /could not say the state of u\.service/, `${status} ${JSON.stringify(stdout)}`);
+  }
+  let asked;
+  showUnit('u.service', ['A', 'B'], (cmd, args) => { asked = [cmd, args]; return { status: 0, stdout: 'A=1\nB=\n' }; });
+  assert.deepEqual(asked, ['/usr/bin/systemctl', ['show', '-p', 'A', '-p', 'B', 'u.service']]);
+  assert.equal(showValues('ControlGroup=/a=b\n').ControlGroup, '/a=b', 'a value keeps its own =');
+});
+
+test('systemd-run gets the fixed properties, the row\'s paths, the runner\'s CPU shape and the argv in base64; nothing else from the request', () => {
+  const row = rowFromLists(LISTS, ACCT);
+  const args = systemdRunArgs(row, { affinity: '4-7', weight: 50 }, `${WS}/work`, ['sh', '-c', 'echo %n ${HOME} $x'], `pitlane-runas@${INSTANCE}.service`);
+  const props = args.filter((a) => a.startsWith('--property=')).map((a) => a.slice(11));
+  for (const want of [`--unit=${commandUnit(ACCT)}`, `--uid=${RUN}`, `--gid=${RUN}`, '--pipe', '--wait', '--collect', '--quiet', '--service-type=exec', '--expand-environment=no',
+    '--slice=gha-exec.slice', `--working-directory=${WS}/work`]) assert.ok(args.includes(want), want);
+  for (const want of ['NoNewPrivileges=yes', 'CapabilityBoundingSet=', 'PrivateNetwork=yes', 'PrivateTmp=yes', 'ProtectSystem=strict', 'ProtectHome=yes', 'ProtectProc=invisible',
+    'RestrictNamespaces=yes', 'TemporaryFileSystem=/run:ro /srv/gha:ro /var/lib/gha:ro /etc/askalf:ro', `BindPaths=${WS}`, `BindReadOnlyPaths=${WS}/work/.git`,
+    `BindReadOnlyPaths=/var/lib/gha/toolcache/${ROW}`, 'KillMode=control-group', 'KillSignal=SIGKILL', 'TasksMax=1024', 'LimitCORE=0', 'CPUAffinity=4-7', 'CPUWeight=50',
+    `BindsTo=pitlane-runas@${INSTANCE}.service`, `After=pitlane-runas@${INSTANCE}.service`, `AssertPathExists=!/run/pitlane-runas-revoked/${ACCT}`]) assert.ok(props.includes(want), want);
+  assert.ok(!props.some((p) => p.startsWith('BindReadOnlyPaths=-')), 'every bind source must be there: none is optional');
+  const env = args.find((a) => a.startsWith(`--setenv=${ARGV_VAR}=`)).split('=').slice(2).join('=');
+  assert.deepEqual(JSON.parse(Buffer.from(env, 'base64').toString()), ['sh', '-c', 'echo %n ${HOME} $x']);
+  assert.deepEqual(args.slice(args.indexOf('--')), ['--', '/usr/bin/node', '--disable-sigusr1', '/opt/askalf/pitlane-runas.mjs', '--inner']);
+  assert.ok(!args.join(' ').includes('echo %n'), 'argv never appears unencoded');
+  const none = systemdRunArgs(row, { affinity: '', weight: null }, WS, ['true'], `pitlane-runas@${INSTANCE}.service`);
+  assert.ok(!none.some((a) => /CPUAffinity|CPUWeight/.test(a)));
+});
+
+/** A stand-in host: every check passes unless one is changed. */
+const fakeHost = (over = {}) => ({
+  nameOf: (uid) => (uid === 1960 ? ACCT : uid === 1970 ? RUN : uid === 0 ? 'root' : null),
+  lists: () => LISTS,
+  runnerOf: (u) => (u === UNIT ? { ActiveState: 'active', ControlGroup: CG, CPUAffinity: '4-7', CPUWeight: '[not set]' } : { ActiveState: 'inactive', ControlGroup: '' }),
+  cgroupOf: (pid) => (pid === 4242 ? `0::${CG}\n` : ''),
+  idOf: (n) => (n === RUN ? { uid: 1970, gid: 1970, groups: [1970] } : null),
+  unitState: () => ({ load: 'not-found', active: 'inactive' }),
+  sleep: async () => {},
+  groupOf: (n) => (n === RUN ? 1970 : n === 'gha-buildlane' ? 27 : null),
+  ...over,
+});
+
+test('admission: a gx- account with a row file, a process of its running runner, and a run account as apply checked it', () => {
+  const ok = admit(INSTANCE, fakeHost());
+  assert.equal(ok.row.workspace, WS);
+  assert.deepEqual(ok.cpu, { affinity: '4-7', weight: null });
+  for (const [why, instance, host, re] of [
+    ['a name with no peer', 'x', fakeHost(), /no peer/],
+    ['the run account itself', '3-4242-1970', fakeHost(), /only a row's runner account/],
+    ['root', '3-4242-0', fakeHost(), /only a row's runner account/],
+    ['an unknown uid', '3-4242-4000', fakeHost(), /only a row's runner account/],
+    ['lists that cannot be read', INSTANCE, fakeHost({ lists: () => { throw new Error('the runner lists cannot be read (EACCES)'); } }), /lists cannot be read/],
+    ['a row taken off runas', INSTANCE, fakeHost({ lists: () => ({ ...LISTS, isolated: `${ROW} groups=gha-buildlane\n` }) }), /not listed with runas/],
+    ['a row of another lane', INSTANCE, fakeHost({ lists: () => ({ ...LISTS, manifest: LISTS.manifest.replace(LABELS, 'self-hosted,app-fix') }) }), /not app's build-lane row/],
+    ['a peer in no runner of the row', INSTANCE, fakeHost({ cgroupOf: () => '0::/gha.slice/gha-exec.slice/gha-ephemeral-first-party@app-fix-e1.service\n' }), /only a process of the row's runner/],
+    ['a runner that is not running', INSTANCE, fakeHost({ runnerOf: () => ({ ActiveState: 'deactivating', ControlGroup: CG }) }), /runner is not running/],
+    ['a runner systemd cannot say', INSTANCE, fakeHost({ runnerOf: () => { throw new Error(`systemd could not say the state of ${UNIT}`); } }), /could not say/],
+    ['a cgroup of the runner\'s name outside it', INSTANCE, fakeHost({ cgroupOf: () => `0::/user.slice/user-1960.slice/d/${UNIT}\n` }), /only a process of the row's runner/],
+    ['a process outside the runner (a login as the row account)', INSTANCE, fakeHost({ cgroupOf: () => '0::/user.slice/user-0.slice/session-1.scope\n' }), /only a process of the row's runner/],
+    ['a peer that is gone', INSTANCE, fakeHost({ cgroupOf: () => '' }), /only a process of the row's runner/],
+    ['a run account that is gone', INSTANCE, fakeHost({ idOf: () => null }), /run account does not exist/],
+    ['a run account that is root', INSTANCE, fakeHost({ idOf: () => ({ uid: 0, gid: 1970, groups: [1970] }) }), /root or the runner's own/],
+    ['a run account in another group', INSTANCE, fakeHost({ idOf: () => ({ uid: 1970, gid: 1970, groups: [1970, 27] }) }), /group besides its own/],
+    ['a run account whose one group is a key file\'s', INSTANCE, fakeHost({ idOf: () => ({ uid: 1970, gid: 27, groups: [27] }) }), /group is not its own/],
+    ['a run account whose own group is gone', INSTANCE, fakeHost({ groupOf: () => null }), /group is not its own/],
+    ['a run account with the peer\'s uid', INSTANCE, fakeHost({ idOf: () => ({ uid: 1960, gid: 1970, groups: [1970] }) }), /root or the runner's own/],
+    ['a runner CPU shape that is not one', INSTANCE, fakeHost({ runnerOf: () => ({ ActiveState: 'active', ControlGroup: CG, CPUAffinity: 'x' }) }), /CPU window/],
+  ]) assert.throws(() => admit(instance, host), re, why);
+});
+
+test('the row\'s command unit: gone is free, one stopping or not yet unloaded is waited for, a running one is refused at once', async () => {
+  const states = (list) => { let i = 0; return { ...fakeHost(), unitState: () => list[Math.min(i++, list.length - 1)] } };
+  assert.equal(await unitFree('u', states([{ load: 'not-found', active: 'inactive' }])), null);
+  assert.equal(await unitFree('u', states([{ load: 'loaded', active: 'deactivating' }, { load: 'loaded', active: 'inactive' }, { load: 'not-found', active: 'inactive' }])), null);
+  assert.match(await unitFree('u', states([{ load: 'loaded', active: 'active' }])), /still running/);
+  assert.match(await unitFree('u', states([{ load: 'loaded', active: 'activating' }])), /still running/);
+  assert.match(await unitFree('u', states([{ load: 'loaded', active: 'failed' }]), 300), /still loaded/);
+});
+
+// ---------- the broker on a connection ----------
+
+/**
+ * A broker on a unix socket in a temporary directory, with a stand-in systemd-run: a script that logs
+ * its argv, then runs `script`.
+ */
+async function brokerOn({ admitted = admit(INSTANCE, fakeHost()), host = fakeHost(), script = 'printf out; printf err >&2; exit 3', requestMs = 5000 } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'runas-broker-'));
+  const path = join(dir, 'b.sock');
+  const fake = join(dir, 'systemd-run');
+  writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$@" > '${join(dir, 'argv')}'\n${script}\n`, { mode: 0o755 });
+  const state = { left: 0 };
+  const server = createServer((sock) => broker(sock, { admitted, brokerUnit: `pitlane-runas@${INSTANCE}.service`, host, systemdRun: fake, requestMs, leave: () => { state.left++; } }));
+  await new Promise((r) => server.listen(path, r));
+  return { path, dir, state, argv: () => readFileSync(join(dir, 'argv'), 'utf8').split('\n').filter(Boolean), close: () => new Promise((r) => server.close(r)) };
+}
+
+/** The client against `path`, collecting what it writes. */
+async function client(path, argv, cwd) {
+  const out = []; const err = [];
+  const sink = (list) => Object.assign(new EventEmitter(), { write: (b) => { list.push(Buffer.from(b)); return true; } });
+  const code = await runClient({ path, argv, cwd, out: sink(out), err: sink(err) });
+  return { code, out: Buffer.concat(out).toString('utf8'), err: Buffer.concat(err).toString('utf8') };
+}
+
+test('a command\'s output comes back framed and its status is systemd-run\'s exit code', posixOnly, async () => {
+  const b = await brokerOn();
+  try {
+    const r = await client(b.path, ['npm', 'test'], `${WS}/work`);
+    assert.deepEqual(r, { code: 3, out: 'out', err: 'err' });
+    const argv = b.argv();
+    assert.ok(argv.includes(`--unit=${commandUnit(ACCT)}`) && argv.includes(`--working-directory=${WS}/work`) && argv.includes('--property=PrivateNetwork=yes'));
+    assert.deepEqual(JSON.parse(Buffer.from(argv.find((a) => a.startsWith(`--setenv=${ARGV_VAR}=`)).split('=').slice(2).join('='), 'base64').toString()), ['npm', 'test']);
+  } finally { await b.close(); }
+});
+
+test('output shaped like a status frame is output; a megabyte arrives whole', posixOnly, async () => {
+  const forged = frame('x', '{"code":0}').toString('base64');
+  const b = await brokerOn({ script: `printf '%s' '${forged}' | base64 -d; head -c 1048576 /dev/zero | tr '\\0' a; exit 7` });
+  try {
+    const r = await client(b.path, ['true'], WS);
+    assert.equal(r.code, 7);
+    assert.equal(r.out.length, frame('x', '{"code":0}').length + 1048576);
+  } finally { await b.close(); }
+});
+
+test('the broker refuses before running anything: a refused admission, a bad request, a cwd outside, a row whose command still runs', posixOnly, async () => {
+  for (const [why, opts, argv, cwd, re] of [
+    ['refused admission', { admitted: { error: 'gx-x has no run account (no row file)' } }, ['true'], WS, /no row file/],
+    ['empty argv', {}, [''], WS, /empty command/],
+    ['cwd outside', {}, ['true'], '/etc', /outside the row's workspace/],
+    ['cwd with ..', {}, ['true'], `${WS}/../../x`, /plain absolute path/],
+    ['a command still running', { host: fakeHost({ unitState: () => ({ load: 'loaded', active: 'active' }) }) }, ['true'], WS, /still running/],
+    ['systemd cannot say', { host: fakeHost({ unitState: () => { throw new Error('systemd could not say the state of the row\'s command unit'); } }) }, ['true'], WS, /could not say/],
+  ]) {
+    const b = await brokerOn(opts);
+    try {
+      const r = await client(b.path, argv, cwd);
+      assert.equal(r.code, CLIENT_FAILED, why);
+      assert.match(r.err, re, why);
+      assert.ok(!existsSync(join(b.dir, 'argv')), `${why}: systemd-run never ran`);
+    } finally { await b.close(); }
+  }
+});
+
+test('a connection that sends no request is answered and closed; one that goes away ends the broker', posixOnly, async () => {
+  const b = await brokerOn({ requestMs: 200 });
+  try {
+    const frames = await new Promise((resolve) => {
+      const c = createConnection(b.path); const r = new FrameReader(); const got = [];
+      c.on('data', (d) => got.push(...r.push(d)));
+      c.on('close', () => resolve(got));
+    });
+    assert.deepEqual(frames.map((f) => f.type), ['x']);
+    assert.match(frames[0].payload.toString(), /no request came in time/);
+    assert.ok(!existsSync(join(b.dir, 'argv')));
+  } finally { await b.close(); }
+  const s = await brokerOn({ script: 'sleep 30' });
+  try {
+    await new Promise((resolve) => {
+      const c = createConnection(s.path, () => c.write(request(['true'], WS)));
+      setTimeout(() => { c.destroy(); resolve(); }, 300);
+    });
+    for (let i = 0; i < 50 && !s.state.left; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(s.state.left, 1, 'the broker leaves, and the command unit, bound to it, goes too');
+  } finally { await s.close(); }
+});
+
+test('systemd-run killed by a signal is no status', posixOnly, async () => {
+  const b = await brokerOn({ script: 'kill -TERM $$' });
+  try {
+    const r = await client(b.path, ['true'], WS);
+    assert.equal(r.code, CLIENT_FAILED);
+    assert.match(r.err, /systemd-run did not finish/);
+  } finally { await b.close(); }
+});
+
+// ---------- the client ----------
+
+test('the client resumes only when every destination it waits on has drained', () => {
+  let paused = 0; let resumed = 0;
+  const sock = Object.assign(new EventEmitter(), { write: () => true, pause: () => { paused++; }, resume: () => { resumed++; }, destroy: () => {} });
+  const slow = () => Object.assign(new EventEmitter(), { write: () => false });
+  const out = slow(); const err = slow();
+  runClient({ path: 'x', argv: ['true'], cwd: '/', out, err, connect: () => sock });
+  sock.emit('data', Buffer.concat([frame('o', 'a'), frame('e', 'b'), frame('o', 'c')]));
+  assert.equal(paused, 2);
+  out.emit('drain');
+  assert.equal(resumed, 0, 'stderr is still behind');
+  err.emit('drain');
+  assert.equal(resumed, 1);
+});
+
+test('no broker, or one that ends without a status, is a failure of the client', posixOnly, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runas-none-'));
+  const none = await client(join(dir, 'none.sock'), ['true'], '/');
+  assert.equal(none.code, CLIENT_FAILED);
+  assert.match(none.err, /cannot reach the broker \(ENOENT\)/);
+  const path = join(dir, 'mute.sock');
+  const server = createServer((sock) => { sock.resume(); sock.write(frame('o', 'half')); sock.end(); });
+  await new Promise((r) => server.listen(path, r));
+  try {
+    const r = await client(path, ['true'], '/');
+    assert.equal(r.code, CLIENT_FAILED);
+    assert.equal(r.out, 'half');
+    assert.match(r.err, /ended without a status/);
+  } finally { await new Promise((r) => server.close(r)); }
+});
+
+test('the client executable holds slow readers\' output back and loses none of it before it exits', posixOnly, async () => {
+  // The client asks from where it runs, so the row's workspace is a real directory here.
+  const ws = mkdtempSync(join(tmpdir(), 'runas-ws-'));
+  const admitted = { row: { ...rowFromLists(LISTS, ACCT), workspace: ws }, cpu: { affinity: '', weight: null } };
+  const b = await brokerOn({ admitted, script: 'head -c 4194304 /dev/zero | tr \'\\0\' b; head -c 65536 /dev/zero | tr \'\\0\' e >&2; exit 6' });
+  try {
+    const c = spawn(process.execPath, [SELF, '--', 'true'], { cwd: ws, env: { ...process.env, PITLANE_RUNAS_SOCKET: b.path }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let got = 0; let gotErr = 0;
+    c.stdout.on('data', (d) => { got += d.length; if (got % (256 * 1024) < d.length) { c.stdout.pause(); setTimeout(() => c.stdout.resume(), 20); } });
+    c.stderr.on('data', (d) => { gotErr += d.length; c.stderr.pause(); setTimeout(() => c.stderr.resume(), 5); });
+    const code = await new Promise((r) => c.on('close', (x) => r(x)));
+    assert.equal(code, 6);
+    assert.equal(got, 4194304);
+    assert.equal(gotErr, 65536);
+  } finally { await b.close(); }
+});
+
+// ---------- the command unit's first process ----------
+
+test('the first process reads argv from its variable and nothing else, and exits as the command did', posixOnly, () => {
+  const enc = (argv) => Buffer.from(JSON.stringify(argv)).toString('base64');
+  assert.deepEqual(innerArgv({ [ARGV_VAR]: enc(['id', '-u']) }), ['id', '-u']);
+  for (const env of [{}, { [ARGV_VAR]: '' }, { [ARGV_VAR]: 'not base64!' }, { [ARGV_VAR]: enc([]) }, { [ARGV_VAR]: enc(['']) }, { [ARGV_VAR]: enc(['a\0']) }, { [ARGV_VAR]: enc({ a: 1 }) }]) {
+    assert.throws(() => innerArgv(env), new RegExp(ARGV_VAR), JSON.stringify(env));
+  }
+  assert.equal(innerExit(3, null), 3);
+  assert.equal(innerExit(null, 'SIGKILL'), 137);
+  assert.equal(innerExit(null, null), CLIENT_FAILED);
+  const run = (argv) => spawnSync(process.execPath, [SELF, '--inner'], { env: { ...process.env, RUNAS_TEST_SECRET: 'not-for-the-command', ...(argv ? { [ARGV_VAR]: enc(argv) } : {}) }, encoding: 'utf8' });
+  const env = run(['sh', '-c', 'env | sort; exit 4']);
+  assert.equal(env.status, 4);
+  const names = env.stdout.split('\n').filter((l) => /^[A-Z_]+=/.test(l)).map((l) => l.split('=')[0]).filter((k) => !['PWD', 'SHLVL', '_', 'OLDPWD'].includes(k));
+  assert.deepEqual(names.sort(), Object.keys(BASE_ENV).sort(), 'only the fixed environment: not the broker\'s variable, not the parent\'s');
+  assert.equal(run(['sh', '-c', 'kill -TERM $$']).status, 143);
+  assert.equal(run(['no-such-command-here']).status, NOT_STARTED);
+  assert.equal(run(null).status, CLIENT_FAILED);
+});
+
+// ---------- the units and the row files apply keeps ----------
+
+test('the broker\'s socket and service: one socket for gha-runas, root per connection, the peer and its own unit named, small limits', () => {
+  const sock = readFileSync(join(HERE, 'pitlane-runas.socket'), 'utf8');
+  for (const k of ['ListenStream=/run/pitlane-runas/broker.sock', 'SocketUser=root', 'SocketGroup=gha-runas', 'SocketMode=0660', 'Accept=yes']) assert.ok(sock.split('\n').includes(k), k);
+  const svc = readFileSync(join(HERE, 'pitlane-runas@.service'), 'utf8');
+  for (const k of ['User=root', 'StandardInput=socket', 'StandardOutput=journal', 'ExecStart=/usr/bin/node /opt/askalf/pitlane-runas.mjs --broker %i %n', 'NoNewPrivileges=yes',
+    'CapabilityBoundingSet=', 'ProtectSystem=strict', 'PrivateNetwork=yes', 'RestrictAddressFamilies=AF_UNIX', 'CollectMode=inactive-or-failed', 'TasksMax=32', 'MemoryMax=256M']) {
+    assert.ok(svc.split('\n').includes(k), k);
+  }
+});
+
+const SCRIPT = readFileSync(join(HERE, 'gha-runners-apply.sh'), 'utf8');
+// A function of the script: a one-line one, or one whose body ends at a line that is just `}`.
+const fn = (name) => {
+  const m = new RegExp(`^${name}\\(\\) \\{ .*\\}(\\s+#.*)?$`, 'm').exec(SCRIPT) ?? new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}$`, 'm').exec(SCRIPT);
+  assert.ok(m, `not found: ${name}`);
+  return m[0];
+};
+const PIECES = ['log', 'die', 'drop_rule', 'scope_kind', 'scope_target', 'is_isolated', 'isolated_account', 'isolated_groups', 'isolated_account_rows', 'isolated_dropin', 'running_uid', 'moves_now',
+  'write_dropin', 'write_rule', 'isolated_keyrow', 'rule_line', 'rules_sweep', 'isolated_text', 'isolate_row', 'isolated_runas', 'isolated_review', 'review_rows', 'review_door', 'runas_account', 'runas_is_ready', 'runas_rows', 'runas_accounts', 'reconcile']
+  .map((n) => (n === 'log' ? "log() { printf '%s\\n' \"$*\"; }" : fn(n))).join('\n');
+
+/**
+ * A temporary host for apply's functions, with stand-ins for id, useradd, groupadd, getent, chown,
+ * install, systemd-analyze, node and systemctl. id: accounts in root/users exist (root/uids "<name>
+ * <uid>", else 2000; gid 1000; root/groups adds a group; root/pgroups "<name> <group>" names another
+ * primary group). systemctl keeps units in root/systemd-units ("<unit> <state>"): list-units lists
+ * them, stop removes one unless root/stuck names it, show says its state, is-active reads it;
+ * enable records the unit in root/enabled (and with --now makes it active), is-enabled reads that;
+ * root/listfail makes list-units fail.
+ */
+function host(isolated, { nodeOk = true } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'runas-host-'));
+  const units = join(root, 'units'); mkdirSync(units);
+  const bin = join(root, 'bin'); mkdirSync(bin);
+  const calls = join(root, 'calls');
+  const state = join(root, 'systemd-units');
+  for (const f of [calls, state, join(root, 'enabled')]) writeFileSync(f, '');
+  writeFileSync(join(root, 'isolated'), isolated);
+  for (const u of ['pitlane-runas.socket', 'pitlane-runas@.service']) writeFileSync(join(units, u), '# unit\n');
+  writeFileSync(join(root, 'broker.mjs'), '// broker\n');
+  writeFileSync(join(root, 'client'), '#!/bin/sh\n', { mode: 0o755 });
+  const logs = (name) => `#!/usr/bin/env bash\nprintf '${name} %s\\n' "$*" >> '${calls}'\n`;
+  writeFileSync(join(bin, 'id'), `#!/usr/bin/env bash\nu="\${@: -1}"\ngrep -qx -- "$u" '${root}/users' 2>/dev/null || exit 1\ncase "$1" in\n  -u) uid=$(grep -- "^$u " '${root}/uids' 2>/dev/null | cut -d' ' -f2); echo "\${uid:-2000}" ;;\n  -g) echo 1000 ;;\n  -gn) pg=$(grep -- "^$u " '${root}/pgroups' 2>/dev/null | cut -d' ' -f2); echo "\${pg:-$u}" ;;\n  -G) extra=$(grep -- "^$u " '${root}/groups' 2>/dev/null | cut -d' ' -f2); echo "1000\${extra:+ $extra}" ;;\nesac\nexit 0\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'useradd'), `${logs('useradd')}printf '%s\\n' "\${@: -1}" >> '${root}/users'\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'chown'), logs('chown'), { mode: 0o755 });
+  writeFileSync(join(bin, 'install'), `${logs('install')}[ "$1" = -d ] && mkdir -p -- "\${@: -1}"\nexit 0\n`, { mode: 0o755 });
+  // getent: passwd lists root/users (root/pwfail fails it); a group is found once groupadd made it.
+  writeFileSync(join(bin, 'getent'), `${logs('getent')}if [ "$1" = group ]; then grep -qx -- "$2" '${root}/groupsdb' 2>/dev/null; exit $?; fi\n[ "$1 $#" = "passwd 1" ] || exit 2\n[ -e '${root}/pwfail' ] && exit 1\nwhile read -r u; do printf '%s:x:2000:1000::/:/usr/sbin/nologin\\n' "$u"; done < '${root}/users' 2>/dev/null\nexit 0\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'groupadd'), `${logs('groupadd')}printf '%s\\n' "\${@: -1}" >> '${root}/groupsdb'\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'systemd-analyze'), `${logs('systemd-analyze')}exit 0\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'node'), `#!/usr/bin/env bash\n[ "$1" = --disable-sigusr1 ] && exit ${nodeOk ? 0 : 9}\nexit 1\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'systemctl'), `${logs('systemctl')}units='${state}'
+case "$1" in
+  list-units) [ -e '${root}/listfail' ] && exit 1; pat="\${@: -1}"; while read -r u st; do [[ $u == $pat ]] && printf '%s loaded %s running x\\n' "$u" "$st"; done < "$units"; exit 0 ;;
+  stop) u="\${@: -1}"; a=\${u#pitlane-run-}; a=\${a%.service}; [ -e '${root}/revoked/'"$a" ] || printf 'stop-without-mark %s\\n' "$u" >> '${calls}'; grep -qxF -- "$u" '${root}/stuck' 2>/dev/null && exit 1; grep -v -- "^$u " "$units" > "$units.n"; mv -f "$units.n" "$units"; exit 0 ;;
+  show) u="\${@: -1}"; if [ "$2 $3 $4" = "-p ActiveState --value" ]; then st=$(awk -v u="$u" '$1 == u { print $2 }' "$units"); [ -n "$st" ] || exit 4; echo "$st"; else echo 0; fi; exit 0 ;;
+  is-active) u="\${@: -1}"; awk -v u="$u" '$1 == u && $2 == "active" { f = 1 } END { exit !f }' "$units"; exit $? ;;
+  is-enabled) grep -qxF -- "\${@: -1}" '${root}/enabled'; exit $? ;;
+  enable) u="\${@: -1}"; printf '%s\\n' "$u" >> '${root}/enabled'; [ "$2" = --now ] && printf '%s active\\n' "$u" >> "$units"; exit 0 ;;
+esac
+exit 0
+`, { mode: 0o755 });
+  const sh = (body) => spawnSync('bash', ['-c', `set -uo pipefail\nUNIT_DIR='${units}'; ISOLATED_FILE='${root}/isolated'; POOL_ROOT=/srv/gha; TOOLCACHE='${root}/toolcache'\n`
+    + `RUNAS_BROKER='${root}/broker.mjs'; RUNAS_CLIENT='${root}/client'; RUNAS_NODE='${bin}/node'; RUNAS_GROUP=gha-runas; ISO_DROPIN=20-isolated.conf; RUNAS_REVOKED='${root}/revoked'; BUILDLANE_GROUP=gha-buildlane; BUILDLANE_WORKFLOW='main build.yml'; BUILDLANE_RULES='${root}/rules'; APPLY_LOCK_DIR='${root}/lockdir'; APPLY_LOCK_WAIT=5; RESTART_PENDING='${root}/lockdir/restart'\n`
+    + `require_slices() { :; }; rows() { :; }\n`
+    + `changed=0; to_restart=(); runas_ready=()\n${PIECES}\n${body}`],
+  { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: 'utf8' });
+  return {
+    root, units, sh, callLog: () => readFileSync(calls, 'utf8'),
+    setUnits: (list) => writeFileSync(state, list.map((u) => `${u} active\n`).join('')),
+    unitsLeft: () => readFileSync(state, 'utf8').split('\n').filter(Boolean).map((l) => l.split(' ')[0]),
+    write: (name, text) => writeFileSync(join(root, name), text),
+  };
+}
+const step = (mode) => `runas_accounts ${mode}; echo rc=$?`;
+
+test('apply makes each listed row\'s run account and starts the broker\'s socket; a second apply changes nothing', posixOnly, () => {
+  const h = host(`${ROW} groups=gha-buildlane runas\nother-e1 groups=none\n`);
+  h.write('users', `${ACCT}\n`); h.write('uids', `${ACCT} 1960\n`);
+  const plan = h.sh(step('plan'));
+  assert.match(plan.stdout, new RegExp(`USER {4}${RUN}, ${ROW}'s run account[\\s\\S]*LISTEN {2}pitlane-runas\\.socket[\\s\\S]*rc=0`));
+  assert.doesNotMatch(h.callLog(), /useradd|systemctl enable/, 'plan makes nothing');
+  const r = h.sh(step('apply'));
+  assert.match(r.stdout, /rc=0/);
+  assert.match(h.callLog(), new RegExp(`useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin ${RUN}`));
+  assert.match(h.callLog(), /systemctl enable --now pitlane-runas\.socket/);
+  const calls = h.callLog().split('\n');
+  assert.ok(calls.indexOf('groupadd --system gha-runas') >= 0 && calls.indexOf('groupadd --system gha-runas') < calls.indexOf('systemctl enable --now pitlane-runas.socket'), 'on a clean host the socket\'s group comes first');
+  assert.doesNotMatch(h.callLog(), /useradd .*gr-other-e1/, 'a row without runas gets none');
+  const again = h.sh(step('apply'));
+  assert.match(again.stdout, /^rc=0$/m);
+  assert.doesNotMatch(again.stdout, /USER|LISTEN|ERR/);
+  // Nothing listed: no socket is started.
+  const none = host(`${ROW} groups=gha-buildlane\n`);
+  assert.doesNotMatch(none.sh(step('apply')).stdout, /LISTEN/);
+});
+
+test('apply reports a run account or a broker the broker would refuse, and fails', posixOnly, () => {
+  const listed = `${ROW} groups=gha-buildlane runas\n`;
+  const ready = (h) => { h.write('users', `${ACCT}\n${RUN}\n`); h.write('uids', `${ACCT} 1960\n`); return h; };
+  for (const [why, make, re] of [
+    ['a group besides its own', () => { const h = ready(host(listed)); h.write('groups', `${RUN} 27\n`); return h; }, /has a group besides its own/],
+    ['one group, but a key file\'s', () => { const h = ready(host(listed)); h.write('pgroups', `${RUN} gha-buildlane\n`); return h; }, /has a group besides its own/],
+    ['root', () => { const h = ready(host(listed)); h.write('uids', `${ACCT} 1960\n${RUN} 0\n`); return h; }, /is root or the row's own account/],
+    ['the row\'s own uid', () => { const h = ready(host(listed)); h.write('uids', `${ACCT} 1960\n${RUN} 1960\n`); return h; }, /is root or the row's own account/],
+    ['an account= that is not gx-', () => ready(host(`${ROW} account=gha-exec runas\n`)), /empty, doubled or not a gx- account/],
+    ['node without --disable-sigusr1', () => ready(host(listed, { nodeOk: false })), /does not take --disable-sigusr1/],
+  ]) {
+    const r = make().sh(step('apply'));
+    assert.match(r.stdout, re, why);
+    assert.match(r.stdout, /ERR[\s\S]*rc=1/, why);
+  }
+  const h = ready(host(listed));
+  assert.match(h.sh(`RUNAS_CLIENT=/nowhere; ${step('apply')}`).stdout, /broker is not installed[\s\S]*rc=1/, 'no client shim to run');
+  assert.doesNotMatch(h.callLog(), /systemctl enable/, 'no socket without the broker');
+});
+
+test('apply stops what an account no longer listed still runs, from systemd\'s own list, and fails while one is left; an unreadable list stops nothing', posixOnly, () => {
+  const h = host(`${ROW} groups=gha-buildlane runas\n`);
+  h.write('users', `${ACCT}\n${RUN}\ngr-gone-e1\n`); h.write('uids', `${ACCT} 1960\n`);
+  const all = [commandUnit(ACCT), 'pitlane-run-gx-gone-e1.service', 'pitlane-runas@3-4242-1960.service'];
+  h.setUnits(all);
+  const plan = h.sh(step('plan'));
+  assert.match(plan.stdout, /STOP {4}pitlane-run-gx-gone-e1\.service: a command of gx-gone-e1, which is not listed with runas now[\s\S]*rc=0/);
+  assert.deepEqual(h.unitsLeft(), all, 'plan stops nothing');
+  h.write('stuck', 'pitlane-run-gx-gone-e1.service\n');
+  assert.match(h.sh(step('apply')).stdout, /ERR {5}pitlane-run-gx-gone-e1\.service is active; the next apply stops it again[\s\S]*rc=1/);
+  h.write('stuck', '');
+  assert.match(h.sh(step('apply')).stdout, /STOP {4}pitlane-run-gx-gone-e1[\s\S]*rc=0/, 'the next apply finds it on systemd\'s list and stops it');
+  assert.ok(existsSync(join(h.root, 'revoked', 'gx-gone-e1')), 'the revoked account is marked, so systemd starts no unit of it');
+  assert.ok(!existsSync(join(h.root, 'revoked', ACCT)), 'a listed row is not');
+  assert.doesNotMatch(h.callLog(), /stop-without-mark/, 'every stop comes after the mark');
+  assert.match(plan.stdout, /REVOKE {2}gx-gone-e1/);
+  // Listed again: its mark goes.
+  h.write('isolated', `${ROW} groups=gha-buildlane runas\ngone-e1 groups=none runas\n`);
+  assert.match(h.sh(step('apply')).stdout, /rc=0/);
+  assert.ok(!existsSync(join(h.root, 'revoked', 'gx-gone-e1')));
+  h.write('isolated', `${ROW} groups=gha-buildlane runas\n`);
+  assert.deepEqual(h.unitsLeft().filter((u) => u !== 'pitlane-runas.socket'), [commandUnit(ACCT), 'pitlane-runas@3-4242-1960.service'], 'a listed row\'s command and the broker\'s own units are left');
+
+  h.write('listfail', '');
+  assert.match(h.sh(step('apply')).stdout, /ERR {5}systemd could not list[\s\S]*rc=1/, 'a list systemd could not give is not an empty one');
+
+  const u = host('');
+  u.setUnits([commandUnit(ACCT)]);
+  // A directory where the list should be: it exists and cannot be read as one.
+  assert.match(u.sh(`ISOLATED_FILE='${u.units}'; ${step('apply')}`).stdout, /is missing or cannot be read, so no run account changes this time[\s\S]*rc=1/);
+  assert.match(u.sh(`ISOLATED_FILE='${u.root}/none'; ${step('apply')}`).stdout, /is missing or cannot be read[\s\S]*rc=1/, 'a list lost in a deploy is not an empty one');
+  assert.deepEqual(u.unitsLeft(), [commandUnit(ACCT)], 'nothing is stopped');
+  // An account list that cannot be read marks nothing and stops nothing.
+  const pw = host(`${ROW} groups=gha-buildlane runas\n`);
+  pw.write('users', `${ACCT}\n${RUN}\ngr-gone-e1\n`); pw.write('uids', `${ACCT} 1960\n`);
+  pw.setUnits(['pitlane-run-gx-gone-e1.service']); pw.write('pwfail', '');
+  assert.match(pw.sh(step('apply')).stdout, /ERR {5}the account list could not be read, so no command is stopped this time[\s\S]*rc=1/);
+  assert.deepEqual(pw.unitsLeft().filter((x) => x !== 'pitlane-runas.socket'), ['pitlane-run-gx-gone-e1.service']);
+  rmSync(join(pw.root, 'pwfail'));
+  assert.match(pw.sh(step('apply')).stdout, /rc=0/);
+  assert.deepEqual(pw.unitsLeft().filter((x) => x !== 'pitlane-runas.socket'), []);
+  // Listed again while its revoked mark cannot be removed: the row is not ready, so its runner is held.
+  const m = host(`${ROW} groups=gha-buildlane runas\n`);
+  m.write('users', `${ACCT}\n${RUN}\n`); m.write('uids', `${ACCT} 1960\n`);
+  mkdirSync(join(m.root, 'revoked', ACCT, 'x'), { recursive: true });   // a directory: rm -f cannot remove it
+  const mr = m.sh(`runas_accounts apply; echo rc=$?; runas_is_ready ${ACCT} && echo ready || echo not-ready`);
+  assert.match(mr.stdout, /ERR {5}gx-app-buildlane-e1: its revoked mark could not be removed, so its runner is not enabled[\s\S]*rc=1\nnot-ready/);
+  // An account list that cannot be read leaves no row ready either.
+  const q = host(`${ROW} groups=gha-buildlane runas\n`);
+  q.write('users', `${ACCT}\n${RUN}\n`); q.write('uids', `${ACCT} 1960\n`); q.write('pwfail', '');
+  assert.match(q.sh(`runas_accounts apply; echo rc=$?; runas_is_ready ${ACCT} && echo ready || echo not-ready`).stdout, /rc=1\nnot-ready/);
+  // A doubled or empty account= is reported, not defaulted.
+  const d = host(`${ROW} account= runas\n`);
+  assert.match(d.sh(step('apply')).stdout, /its account= is empty, doubled or not a gx- account[\s\S]*rc=1/);
+});
+
+test('reconcile fails when the run accounts\' step does, and under errexit one stop left (or a unit gone, status 4) does not end the sweep', posixOnly, () => {
+  const h = host('');
+  h.setUnits(['pitlane-run-gx-gone-e1.service', 'pitlane-run-gx-later-e1.service']);
+  h.write('stuck', 'pitlane-run-gx-gone-e1.service\n');
+  const r = h.sh('set -e\nreconcile apply\necho reached');
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /STOP {4}pitlane-run-gx-gone-e1[\s\S]*ERR/);
+  assert.match(r.stdout, /STOP {4}pitlane-run-gx-later-e1/, 'one left does not end the sweep under errexit');
+  assert.ok(!h.unitsLeft().includes('pitlane-run-gx-later-e1.service'));
+  assert.doesNotMatch(r.stdout, /reached/);
+  h.write('stuck', '');
+  assert.match(h.sh('reconcile apply; echo rc=$?').stdout, /rc=0/);
+  assert.deepEqual(h.unitsLeft(), []);
+});
+
+test('reconcile reads a row\'s token file by the mint step\'s own names, and runs the run accounts\' step before any runner starts', posixOnly, () => {
+  const h = host(`${ROW} groups=gha-buildlane runas\n`);
+  const pool = join(h.root, 'srv'); mkdirSync(join(pool, ROW), { recursive: true });
+  writeFileSync(join(h.units, 'gha-ephemeral-first-party@.service'), '# template\n');
+  h.write('users', `gha-exec\n${ACCT}\n`); h.write('uids', `${ACCT} 1960\n`);
+  h.write('token.env', '');
+  const drive = (env) => `export GHA_REPO_ENV='${env}'; POOL_ROOT='${pool}'; EPHEMERAL_TEMPLATES=''
+rows() { printf '%s\\n' '${ROW} repo:example-org/app exec gha-exec ${pool}/${ROW} ${LABELS} ephemeral'; }
+unit_for() { printf 'gha-ephemeral-first-party@%s.service' "$1"; }
+cpu_row() { return 0; }
+busy() { return 1; }
+token_sees() { return 0; }
+reconcile apply; echo rc=$?`;
+  const missing = h.sh(drive(join(h.root, 'nowhere.env')));
+  assert.match(missing.stdout, /hold {4}\S+: \S+nowhere\.env not present, not enabling/, 'the named file, not the default');
+  const present = h.sh(drive(join(h.root, 'token.env')));
+  assert.match(present.stdout, /ENABLE {2}gha-ephemeral-first-party@app-buildlane-e1\.service[\s\S]*rc=0/);
+  const calls = h.callLog().split('\n');
+  const socket = calls.lastIndexOf('systemctl enable --now pitlane-runas.socket');
+  assert.ok(calls.indexOf(`useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin ${RUN}`) >= 0, 'the run account is made');
+  assert.ok(socket >= 0 && socket < calls.indexOf(`systemctl enable ${UNIT}`), 'and the broker listens, before the runner is enabled');
+  // A run account or broker that is not ready holds the runner: it is not enabled.
+  const nr = host(`${ROW} groups=gha-buildlane runas\n`, { nodeOk: false });
+  const npool = join(nr.root, 'srv'); mkdirSync(join(npool, ROW), { recursive: true });
+  writeFileSync(join(nr.units, 'gha-ephemeral-first-party@.service'), '# template\n');
+  nr.write('users', `gha-exec\n${ACCT}\n`); nr.write('uids', `${ACCT} 1960\n`); nr.write('token.env', '');
+  const held = nr.sh(drive(join(nr.root, 'token.env')).replaceAll(pool, npool));
+  assert.match(held.stdout, /hold {4}gha-ephemeral-first-party@app-buildlane-e1\.service: its run account or the run account broker is not ready/);
+  assert.doesNotMatch(nr.callLog(), new RegExp(`systemctl (enable|start) ${reEscape(UNIT)}`), 'its runner is not enabled');
+  assert.match(held.stdout, /ERR {5}apply failed[\s\S]*rc=1/);
+});
+
+test('a runas row\'s runner gets gha-runas beside its lane\'s group, so it alone may reach the broker', posixOnly, () => {
+  const h = host(`${ROW} groups=gha-buildlane runas\napp-fix-e1 groups=gha-fix\n`);
+  h.write('users', `${ACCT}\ngx-app-fix-e1\n`);
+  const dropin = (row) => readFileSync(join(h.units, `gha-ephemeral-first-party@${row}.service.d`, '20-isolated.conf'), 'utf8');
+  const r = h.sh(`isolate_row apply ${ROW} gha-ephemeral-first-party@${ROW}.service gha-exec /srv/gha/${ROW} repo:example-org/app; isolate_row apply app-fix-e1 gha-ephemeral-first-party@app-fix-e1.service gha-exec /srv/gha/app-fix-e1 repo:example-org/app`);
+  assert.match(r.stdout, /GROUP\+ {2}gha-runas/);
+  assert.match(h.callLog(), /groupadd --system gha-runas/);
+  assert.match(dropin(ROW), /^SupplementaryGroups=gha-buildlane gha-runas$/m);
+  assert.match(dropin('app-fix-e1'), /^SupplementaryGroups=gha-fix$/m, 'a row without runas gets no such group');
+  assert.match(dropin(ROW), new RegExp(`^Environment=PITLANE_ROW_ALLOW_FILE=${h.root.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}/rules/${ROW}$`, 'm'), 'and the file with the one job it runs');
+  assert.doesNotMatch(dropin(ROW), /app main|build\.yml/, 'the drop-in, which every account reads, names no job');
+  const ruleFile = join(h.root, 'rules', ROW);
+  assert.equal(readFileSync(ruleFile, 'utf8'), 'example-org/app main build.yml\n', 'the one job, from its own scope');
+  assert.equal(statSync(ruleFile).mode & 0o777, 0o640);
+  assert.match(h.callLog(), new RegExp(`^chown root:${ACCT} \\S+/rules/\\.${ROW}\\.\\S+$`, 'm'), 'root\'s, its account\'s group');
+  assert.match(h.callLog(), /^install -d -m 0711 -o root -g root \S+\/rules$/m);
+  assert.doesNotMatch(dropin('app-fix-e1'), /PITLANE_ROW_ALLOW/, 'which a row outside the build lane has none of');
+  assert.ok(!existsSync(join(h.root, 'rules', 'app-fix-e1')));
+  // Out of the build lane: its file is taken away.
+  h.write('isolated', `${ROW} groups=none\n`);
+  const out = h.sh(`isolate_row apply ${ROW} gha-ephemeral-first-party@${ROW}.service gha-exec /srv/gha/${ROW} repo:example-org/app`);
+  assert.match(out.stdout, /RULE- {3}\S+: app-buildlane-e1 is no longer a build-lane row/);
+  assert.ok(!existsSync(ruleFile));
+  // A directory where the rule goes: the write fails and the row is held, never the file put inside it.
+  const dirAt = host(`${ROW} groups=gha-buildlane runas\n`);
+  dirAt.write('users', `${ACCT}\n`);
+  mkdirSync(join(dirAt.root, 'rules', ROW), { recursive: true });
+  const held = dirAt.sh(`isolate_row apply ${ROW} gha-ephemeral-first-party@${ROW}.service gha-exec /srv/gha/${ROW} repo:example-org/app; echo rc=$?`);
+  assert.match(held.stdout, /hold {4}\S+: its workflow rule \S+ could not be written[\s\S]*rc=1/);
+  assert.deepEqual(readdirSync(join(dirAt.root, 'rules', ROW)), [], 'nothing was put inside the directory');
+  assert.ok(!existsSync(join(dirAt.units, `gha-ephemeral-first-party@${ROW}.service.d`, '20-isolated.conf')), 'and no drop-in names it');
+  // The row's whole line taken away: the rule goes before the drop-in.
+  const w = host(`${ROW} groups=gha-buildlane runas\n`);
+  w.write('users', `${ACCT}\n`);
+  w.sh(`isolate_row apply ${ROW} gha-ephemeral-first-party@${ROW}.service gha-exec /srv/gha/${ROW} repo:example-org/app`);
+  assert.ok(existsSync(join(w.root, 'rules', ROW)));
+  w.write('isolated', '');
+  const gone = w.sh(`isolate_row apply ${ROW} gha-ephemeral-first-party@${ROW}.service gha-exec /srv/gha/${ROW} repo:example-org/app; echo rc=$?`);
+  assert.match(gone.stdout, /RULE- {3}\S+: app-buildlane-e1 is no longer a build-lane row\n {2}UNISOLATE gha-ephemeral-first-party@app-buildlane-e1\.service[\s\S]*rc=0/);
+  assert.ok(!existsSync(join(w.root, 'rules', ROW)));
+  assert.ok(!existsSync(join(w.units, `gha-ephemeral-first-party@${ROW}.service.d`, '20-isolated.conf')));
+  // runas taken away, the key file's group kept: the guard stays.
+  const g = host(`${ROW} groups=gha-buildlane\n`);
+  g.write('users', `${ACCT}\n`);
+  g.sh(`isolate_row apply ${ROW} gha-ephemeral-first-party@${ROW}.service gha-exec /srv/gha/${ROW} repo:example-org/app`);
+  assert.match(readFileSync(join(g.units, `gha-ephemeral-first-party@${ROW}.service.d`, '20-isolated.conf'), 'utf8'), /^Environment=PITLANE_ROW_ALLOW_FILE=\S+\/rules\/app-buildlane-e1$/m, 'the key file\'s group alone keeps the guard');
+  assert.equal(readFileSync(join(g.root, 'rules', ROW), 'utf8'), 'example-org/app main build.yml\n');
+  // No repo: scope: held, no drop-in.
+  const n = host(`${ROW} groups=gha-buildlane runas\n`);
+  n.write('users', `${ACCT}\n`);
+  const nr = n.sh(`isolate_row apply ${ROW} gha-ephemeral-first-party@${ROW}.service gha-exec /srv/gha/${ROW} pool:askalf; echo rc=$?`);
+  assert.match(nr.stdout, /hold {4}\S+: a build-lane row needs its repo: scope for its workflow guard[\s\S]*rc=1/);
+  assert.ok(!existsSync(join(n.units, `gha-ephemeral-first-party@${ROW}.service.d`, '20-isolated.conf')));
+});
+
+test('apply marks revoked accounts where the command unit asserts no mark', () => {
+  assert.match(SCRIPT, /^RUNAS_REVOKED=\/run\/pitlane-runas-revoked$/m);
+  const row = rowFromLists(LISTS, ACCT);
+  assert.ok(systemdRunArgs(row, { affinity: '', weight: null }, WS, ['true'], `pitlane-runas@${INSTANCE}.service`).includes(`--property=AssertPathExists=!/run/pitlane-runas-revoked/${ACCT}`));
+});
+
+test('install.sh carries the client, its shim and the broker\'s units; the shim runs the client', () => {
+  const code = /^CODE='\n([\s\S]*?)\n'$/m.exec(readFileSync(join(HERE, 'install.sh'), 'utf8'))[1];
+  for (const [src, dst, mode] of [['pitlane-runas.sh', '/opt/askalf/pitlane-runas', '755'], ['pitlane-runas.mjs', '/opt/askalf/pitlane-runas.mjs', '644'],
+    ['pitlane-runas.socket', '/etc/systemd/system/pitlane-runas.socket', '644'], ['pitlane-runas@.service', '/etc/systemd/system/pitlane-runas@.service', '644']]) {
+    assert.match(code, new RegExp(`^${reEscape(src)}\\s+${reEscape(dst)}\\s+${mode}$`, 'm'), src);
+  }
+  assert.match(readFileSync(join(HERE, 'pitlane-runas.sh'), 'utf8'), /^exec \/usr\/bin\/node \/opt\/askalf\/pitlane-runas\.mjs "\$@"$/m);
+});
+
+const asRoot = { skip: process.platform !== 'linux' || process.getuid?.() !== 0 || spawnSync('setpriv', ['--version']).status !== 0 ? 'needs root and setpriv on Linux' : false };
+
+test('as root: the rule file is read by the guarded account\'s group and by no other account; no other account opens apply\'s lock', asRoot, () => {
+  const top = mkdtempSync(join(tmpdir(), 'runas-modes-'));
+  try {
+    chmodSync(top, 0o711);
+    // A group that stands for the row's account: the guarded process runs with it, an unrelated one without.
+    const gid = 64000 + (process.pid % 1000);
+    const write = spawnSync('bash', ['-c', `set -euo pipefail\n${fn('write_rule')}\nwrite_rule '${top}/rules/app-build-e1' 'askalf/app main build.yml' ${gid}`], { encoding: 'utf8' });
+    assert.equal(write.status, 0, write.stderr);
+    const rule = join(top, 'rules', 'app-build-e1');
+    const as = (uid, groups, cmd) => spawnSync('setpriv', [`--reuid=${uid}`, `--regid=${uid}`, ...(groups ? [`--groups=${groups}`] : ['--clear-groups']), 'sh', '-c', cmd], { encoding: 'utf8' });
+    const guarded = as(64999, String(gid), `cat '${rule}'`);
+    assert.equal(guarded.status, 0, guarded.stderr);
+    assert.equal(guarded.stdout, 'askalf/app main build.yml\n');
+    const other = as(64998, null, `cat '${rule}'`);
+    assert.notEqual(other.status, 0, 'an unrelated account cannot read it');
+    assert.equal(other.stdout, '');
+    assert.notEqual(as(64998, null, `ls '${top}/rules'`).status, 0, 'nor list the rules');
+    // The lock: made as apply makes it, then opened as an unrelated account.
+    mkdirSync(join(top, 'lockdir'), { mode: 0o700 });
+    chmodSync(join(top, 'lockdir'), 0o700);
+    writeFileSync(join(top, 'lockdir', 'lock'), '');
+    const lock = as(64998, null, `exec 9<'${top}/lockdir/lock'`);
+    assert.notEqual(lock.status, 0, 'a job account cannot open the lock');
+  } finally {
+    rmSync(top, { recursive: true, force: true });
+  }
+});
