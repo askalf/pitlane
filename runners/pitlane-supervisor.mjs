@@ -7,14 +7,15 @@
 // is watched, the org pool's too; the dispatcher's managedRows (repo rows) is narrower on purpose.
 // PITLANE_MODE=heal (from /etc/askalf/pitlane-supervisor.env) turns on the allow-listed heals in
 // pitlane-supervisor-heal.mjs; without it the supervisor observes and changes nothing on the box.
-// Runs as root (it reads other units' cgroups); the GitHub token is the host's, sent as a header only.
+// Runs as root (it reads other units' cgroups and asks the runner App for its tokens); a token is sent
+// as a header only.
 
 import { cpus } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { fileToken, unitFor } from './gha-ondemand.mjs';
+import { appToken, fileToken, unitFor } from './gha-ondemand.mjs';
 import { DISPATCHER_UNIT, HEAL, planHeals } from './pitlane-supervisor-heal.mjs';
 import { THRESHOLDS, detect, joinQueue, joinRegistrations, queuedFrom } from './pitlane-supervisor-detect.mjs';
 import { readOutcomes, summarizeOutcomes } from './pitlane-outcomes.mjs';
@@ -242,8 +243,21 @@ function diskPercent(path) {
   } catch { return null; }
 }
 
-// No token file (an App-only host): no token, so the GitHub side of each row is not checked.
-const token = () => fileToken(TOKEN_ENV);
+const fileTok = () => fileToken(TOKEN_ENV);
+
+/**
+ * The token a scope's registrations are listed and deleted with: the runner App's for the scope's
+ * owner, with the ask the mint step makes for that scope (runner administration on the one
+ * repository, `org:` the org's self-hosted runners), so the helper's cache answers and nothing new is
+ * minted; else GITHUB_TOKEN in the token file; else '', and that scope is not checked. Write, not
+ * read: the stale-registration heal deletes with it. `app` and `file` are injectable for the tests.
+ */
+export async function scopeToken(scope, { app = appToken, file = fileTok } = {}) {
+  const org = scope.startsWith('org:');
+  const owner = org ? scope.slice(4) : scope.split('/')[0];
+  const ask = org ? ['-', 'organization_self_hosted_runners=write'] : [scope.slice(owner.length + 1), 'administration=write'];
+  return (await app(owner, { ask })) || file();
+}
 
 const etags = new Map();
 const cache = new Map();
@@ -353,18 +367,19 @@ async function tick(state) {
     };
   });
   const gh_ = {};
-  const tok = token();
   ghCalls = 0;
-  if (tok) {
-    for (const repo of new Set(rows.map((r) => r.repo))) {
-      // A pool scope lists nothing of its own: its rows are joined over the owner's repositories below.
-      if (repo.startsWith('pool:') || state.denied.has(repo)) continue;
-      try { gh_[repo] = { ok: true, runners: await repoRunners(repo, tok) }; } catch (e) {
-        gh_[repo] = { ok: false, runners: [] };
-        // A 403 is the token's scope, not a passing fault (an org list needs admin:org): asked once, not every tick.
-        if (/GitHub 403 /.test(e.message)) { state.denied.add(repo); log(`${repo}: ${e.message}; its registrations are not checked until the next restart`); }
-        else log(`${repo}: ${e.message}`);
-      }
+  for (const repo of new Set(rows.map((r) => r.repo))) {
+    // A pool scope lists nothing of its own: its rows are joined over the owner's repositories below.
+    if (repo.startsWith('pool:') || state.denied.has(repo)) continue;
+    const tok = await scopeToken(repo);
+    // Said once, and again once a token is back: a scope with no token is not checked, not failing.
+    if (!tok) { if (!state.untokened.has(repo)) { state.untokened.add(repo); log(`${repo}: no App token and no GITHUB_TOKEN in ${TOKEN_ENV}; its registrations are not checked`); } continue; }
+    if (state.untokened.delete(repo)) log(`${repo}: a token again; its registrations are checked`);
+    try { gh_[repo] = { ok: true, runners: await repoRunners(repo, tok) }; } catch (e) {
+      gh_[repo] = { ok: false, runners: [] };
+      // A 403 is the token's scope, not a passing fault (an org list needs admin:org): asked once, not every tick.
+      if (/GitHub 403 /.test(e.message)) { state.denied.add(repo); log(`${repo}: ${e.message}; its registrations are not checked until the next restart`); }
+      else log(`${repo}: ${e.message}`);
     }
   }
   joinRegistrations(snapRows, gh_, state.seen, now);
@@ -400,7 +415,7 @@ async function tick(state) {
   for (const h of plan.heals) {
     let ok = true;
     if (h.class === 'stale-registration') {
-      try { await ghDelete(`${scopeBase(h.repo)}/actions/runners/${h.id}`, tok); } catch (e) { ok = false; log(`heal ${h.class} ${h.row}: ${e.message}`); }
+      try { await ghDelete(`${scopeBase(h.repo)}/actions/runners/${h.id}`, await scopeToken(h.repo)); } catch (e) { ok = false; log(`heal ${h.class} ${h.row}: ${e.message}`); }
       state.deregistered[h.key ?? h.row] = { at: now, id: h.id };
       if (ok) { state.healsTotal += 1; log(`heal ${h.class} ${h.row}: deleted registration ${h.id} in ${h.repo} (${h.why})`); }
       else plan.findings.push({ class: 'stale-registration', severity: 'warn', row: h.row, msg: `${h.why}; its registration could not be deleted` });
@@ -479,7 +494,7 @@ async function main() {
   privateDir(OUT_DIR, 0o711);
   privateDir(join(OUT_DIR, 'held'), 0o700);
   makePrivate([join(OUT_DIR, 'status.json'), join(OUT_DIR, 'metrics.prom')], READ_GID);
-  const state = { seen: {}, logged: new Set(), slices: {}, started: {}, deregistered: {}, recycled: {}, restarted: {}, healsTotal: 0, denied: new Set() };
+  const state = { seen: {}, logged: new Set(), slices: {}, started: {}, deregistered: {}, recycled: {}, restarted: {}, healsTotal: 0, denied: new Set(), untokened: new Set() };
   log(`${MODE === 'heal' ? `heal mode: a down row is started again, a stale registration deleted and a row that will not claim a queued job restarted, once an hour each; a crash-looping row stopped and held for ${HEAL.holdMs / 60000} min; a failed or hung dispatcher restarted once per ${HEAL.dispatcherRenagMs / 60000} min` : 'observe only'}; tick ${TICK_SEC}s, status at ${OUT_DIR}/status.json`);
   for (;;) {
     const started = Date.now();

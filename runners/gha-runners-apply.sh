@@ -96,6 +96,20 @@ scope_target() { printf '%s' "${1#*:}"; }         # owner/repo | org | owner (a 
 # too: a repository the App is installed on is seen even when the file's token does not list it.
 # Exit 3 (App not configured) and 4 (not installed on the owner) fall back to the file. The token
 # reaches gh in its environment, never in an argument. One answer per scope per run.
+# scope_app_token <scope>: the runner App's token for a repo: or org: scope, with the mint step's
+# narrow ask, on stdout; its exit is gha-app-token.sh's (3 not configured, 4 not installed on the
+# owner), 3 with no helper on the host, 2 for any other scope.
+scope_app_token() {
+  local app_cmd="${GHA_APP_TOKEN:-/opt/askalf/gha-app-token.sh}" target
+  [ -x "$app_cmd" ] || return 3
+  target=$(scope_target "$1")
+  case "$(scope_kind "$1")" in
+    repo) "$app_cmd" "${target%%/*}" "${target#*/}" administration=write 2>/dev/null ;;
+    org)  "$app_cmd" "$target" - organization_self_hosted_runners=write 2>/dev/null ;;
+    *)    return 2 ;;
+  esac
+}
+
 declare -A TOKEN_SEES=()
 token_sees() {
   local scope=$1 envf=$2 kind target api key tok out
@@ -109,16 +123,7 @@ token_sees() {
     pool) TOKEN_SEES[$scope]=0; return 0 ;;
     *) return 2 ;;
   esac
-  local app_cmd="${GHA_APP_TOKEN:-/opt/askalf/gha-app-token.sh}" app_rc
-  tok=""
-  if [ -x "$app_cmd" ]; then
-    app_rc=0
-    case "$kind" in
-      repo) tok=$("$app_cmd" "${target%%/*}" "${target#*/}" administration=write 2>/dev/null) || app_rc=$? ;;
-      *)    tok=$("$app_cmd" "$target" - organization_self_hosted_runners=write 2>/dev/null) || app_rc=$? ;;
-    esac
-    [ "$app_rc" -eq 0 ] || tok=""
-  fi
+  tok=$(scope_app_token "$scope") || tok=""
   [ -n "$tok" ] || tok=$(grep -m1 "^$key=" "$envf" 2>/dev/null | cut -d= -f2- | tr -d '"' || true)
   if [ -z "$tok" ]; then TOKEN_SEES[$scope]=1; return 1; fi
   local rc=2
@@ -1140,22 +1145,36 @@ register() {
 }
 
 # ── status ──────────────────────────────────────────────────────────────────
+# status_token <scope> <token file>: the token status lists <scope>'s registrations with, on stdout:
+# GH_TOKEN when set, else the runner App's (scope_app_token), else GITHUB_TOKEN in <token file>, the
+# file the dispatcher and the supervisor fall back to. Nothing for a pool scope: it registers in the
+# repository of the job it claims and has no list of its own.
+status_token() {
+  local t
+  case "$(scope_kind "$1")" in repo|org) ;; *) return 0 ;; esac
+  t="${GH_TOKEN:-}"
+  [ -n "$t" ] || t=$(scope_app_token "$1") || t=""
+  [ -n "$t" ] || t=$(grep -m1 '^GITHUB_TOKEN=' "$2" 2>/dev/null | cut -d= -f2- | tr -d '"' || true)
+  printf '%s' "$t"
+}
+
 status() {
-  local tok="${GH_TOKEN:-}" unit ustate b gstate target
-  # GHA_TOKEN_ENV: the token file the dispatcher and the supervisor read (their default too).
-  [ -n "$tok" ] || tok="$(grep -m1 '^GITHUB_TOKEN=' "${GHA_TOKEN_ENV:-/root/.askalf/.env}" 2>/dev/null | cut -d= -f2- | tr -d '"' || true)"
+  local unit ustate b gstate api
+  local -A tok_of=()
   printf '%-32s %-32s %-9s %-5s %s\n' NAME SCOPE UNIT BUSY GITHUB
   while read -r name scope tier user dir labels rmode; do
     unit=$(unit_for "$name" "$scope" "$rmode" "$user")
     ustate=$(systemctl is-active "$unit" 2>/dev/null || true)
     if busy "$dir"; then b=yes; else b=no; fi
     gstate="-"
-    if [ -n "$tok" ] && command -v gh >/dev/null 2>&1; then
+    # GHA_TOKEN_ENV: the token file the dispatcher and the supervisor read (their default too).
+    [ -n "${tok_of[$scope]+x}" ] || tok_of[$scope]=$(status_token "$scope" "${GHA_TOKEN_ENV:-/root/.askalf/.env}")
+    if [ -n "${tok_of[$scope]}" ] && command -v gh >/dev/null 2>&1; then
       case "$(scope_kind "$scope")" in
-        repo) target="repos/$(scope_target "$scope")/actions/runners" ;;
-        org)  target="orgs/$(scope_target "$scope")/actions/runners" ;;
+        repo) api="repos/$(scope_target "$scope")/actions/runners" ;;
+        org)  api="orgs/$(scope_target "$scope")/actions/runners" ;;
       esac
-      gstate=$(GH_TOKEN="$tok" gh api "$target" --paginate -q ".runners[] | select(.name==\"$name\") | .status" 2>/dev/null | head -1)
+      gstate=$(GH_TOKEN="${tok_of[$scope]}" gh api "$api" --paginate -q ".runners[] | select(.name==\"$name\") | .status" 2>/dev/null | head -1)
       [ -n "$gstate" ] || gstate="unregistered"
     fi
     printf '%-32s %-32s %-9s %-5s %s\n' "$name" "$scope" "${ustate:-absent}" "$b" "$gstate"
