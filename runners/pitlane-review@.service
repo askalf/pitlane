@@ -1,0 +1,56 @@
+[Unit]
+Description=The review door, one connection (docs/run-accounts.md)
+Documentation=file:///opt/askalf/pitlane-review.mjs
+# A failed connection's instance is unloaded too.
+CollectMode=inactive-or-failed
+
+# Its own account, never root: pitlane-review, with Redline's group (gha-redline) for the review's env
+# file, prompt and model pins, as the gate's runners have it. The runner lists are root's, so systemd
+# reads them for it at each connection (LoadCredential); a list that is missing fails the start, and
+# the client then gets no status. What the review runs with is fixed in pitlane-review.mjs (REVIEW_ENV).
+[Service]
+Type=exec
+User=pitlane-review
+Group=pitlane-review
+SupplementaryGroups=gha-redline
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+LoadCredential=isolated:/etc/askalf/runners.isolated
+LoadCredential=manifest:/etc/askalf/gha-runners.manifest
+# %i is <connection>-<peer pid>-<peer uid>, systemd's own reading of the connection (SO_PEERCRED).
+ExecStart=/usr/bin/node /opt/askalf/pitlane-review.mjs --broker %i
+# The rows' locks and counts, and the review's own checkout of askalf/ci (REDLINE_LOCAL_STATE).
+StateDirectory=pitlane-review
+StateDirectoryMode=0700
+# Where an approving review is put on record for the gate's hold (askalf/ci, REDLINE_LOCAL_READS), when
+# the host has made it; nothing else outside this unit's own directories is written.
+ReadWritePaths=-/var/lib/askalf/redline-approved
+KillMode=control-group
+# A review is one node process and a few git and tar ones; the fix lane waits at most 15 minutes.
+TasksMax=64
+MemoryMax=2G
+TimeoutStopSec=10s
+RuntimeMaxSec=20min
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# The review fetches askalf/ci and reaches the model, as the gate does.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

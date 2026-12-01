@@ -72,7 +72,7 @@ export function configProblems(texts) {
     if (!['ephemeral', 'adopt', 'managed'].includes(mode)) at(f, n, `${name}: mode ${mode} is not ephemeral, adopt or managed`);
     if (mode !== 'ephemeral' && !scope.startsWith('repo:')) at(f, n, `${name}: an ${scope.split(':')[0]} row is ephemeral (JIT) only`);
     if (tier === 'build' && !scope.startsWith('repo:')) at(f, n, `${name}: a build row runs as root, so it serves one repository`);
-    manifest.set(name, { n, scope, tier, user, labels, mode });
+    manifest.set(name, { n, scope, tier, user, dir, labels, mode });
   }
   if (!manifest.size) at('runners.manifest', 0, 'no rows');
 
@@ -116,13 +116,42 @@ export function configProblems(texts) {
     else if (manifest.get(name).user === 'root') at(f, n, `${name} runs as root and cannot be isolated`);
     let groups = null;
     let account = `gx-${name}`;
+    let accountWords = 0;
     for (const o of opts) {
+      if (o === 'runas') {
+        // A run account (docs/run-accounts.md): apply holds a row it cannot serve, so this says so first.
+        const r = manifest.get(name);
+        const repo = /^repo:[^/]+\/(.+)$/.exec(r?.scope ?? '')?.[1] ?? '';
+        if (r && r.mode !== 'ephemeral') at(f, n, `${name}: runas is for an ephemeral row`);
+        // The broker binds the build workflow's checkout (work/.git read-only); another lane's
+        // checkout lies elsewhere in the workspace, so only a build-lane row may have one yet.
+        else if (r && !/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(repo)) at(f, n, `${name}: runas needs a repo: row, whose workspace is one repository's`);
+        else if (r && !r.labels.split(',').includes(`${repo}-buildlane`)) at(f, n, `${name}: runas is for a build-lane row (label ${repo}-buildlane) for now`);
+        else if (r && r.dir !== `/srv/gha/${name}`) at(f, n, `${name}: runas needs the row's own directory, /srv/gha/${name}`);
+        continue;
+      }
+      if (o === 'review') {
+        // The review door (docs/run-accounts.md): the broker refuses any row but an ephemeral one of
+        // one repository in its own directory, and a build-lane row (its label, or the build lane's key
+        // file group), which holds no fix; this says so first. runas alone does not make a build-lane row.
+        const r = manifest.get(name);
+        const repo = /^repo:[^/]+\/(.+)$/.exec(r?.scope ?? '')?.[1] ?? '';
+        if (r && r.mode !== 'ephemeral') at(f, n, `${name}: review is for an ephemeral row`);
+        else if (r && !/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(repo)) at(f, n, `${name}: review needs a repo: row, of one repository`);
+        else if (r && (opts.includes('groups=gha-buildlane') || r.labels.split(',').includes(`${repo}-buildlane`))) at(f, n, `${name}: review is not for a build-lane row, which holds no fix`);
+        else if (r && r.dir !== `/srv/gha/${name}`) at(f, n, `${name}: review needs the row's own directory, /srv/gha/${name}`);
+        continue;
+      }
       const m = /^(groups|account)=(.*)$/.exec(o);
-      if (!m) at(f, n, `${name}: ${o} is not groups= or account=`);
+      if (!m) at(f, n, `${name}: ${o} is not groups=, account=, runas or review`);
       else if (m[1] === 'groups') {
         groups = m[2];
         if (groups !== 'none' && !GROUP.test(groups)) at(f, n, `${name}: groups=${groups} is not a group name`);
-      } else account = m[2];
+      } else {
+        account = m[2];
+        // apply takes the first and counts the last: one identity per row, or the two disagree.
+        if (++accountWords === 2) at(f, n, `${name}: account= is given twice`);
+      }
     }
     if (account.length > 32) at(f, n, `${name}: account ${account} is over useradd's 32 characters; give the row an account= word`);
     if (!ACCOUNT.test(account)) at(f, n, `${name}: account ${account} is not a gx- account name`);

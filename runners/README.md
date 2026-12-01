@@ -102,7 +102,8 @@ step the same way, as `.row`, so the manifest and the other host files the deplo
   `/etc/askalf/redline.env`, which holds only Redline's own dario key and model, no GitHub token:
   the verdict is posted by a trusted process outside the runner from a verified artifact), and
   `gha-exec` under `gha-ephemeral-first-party@.service` (our own repositories' PR code and the
-  first-party fix lane, whose rows alone are in `gha-fix` and read `/etc/askalf/fix-exec.env`), and `root`
+  first-party fix lane, whose rows alone are in `gha-fix` and read `/etc/askalf/fix-exec.env`, and the
+  build lane, whose rows alone are in `gha-buildlane` and read the build lane's key file), and `root`
   under `gha-ephemeral-build@.service` (the build tier's deploys; root because they drive the
   docker socket and the host's own files, see `docs/ops-tier.md`). gha-oss and
   gha-exec both execute code, but never each other's: gha-oss runs strangers' test suites.

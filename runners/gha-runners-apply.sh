@@ -4,7 +4,8 @@
 #
 #   plan                    print what apply would change; touches nothing (default)
 #   apply [--restart-idle]  write the per-unit slice drop-ins and daemon-reload; with
-#                           --restart-idle also restart changed units that have no job running
+#                           --restart-idle also restart, when no job is running, the units whose
+#                           drop-ins changed and the ones an earlier apply left to restart
 #   apply-cpu               write only the ephemeral rows' CPU drop-ins (runners.cpu) and
 #                           daemon-reload: no account, group, directory or enable, no restart.
 #                           Run it after installing a changed runners.cpu (docs/cpu.md)
@@ -37,6 +38,41 @@ ISOLATED_FILE="${GHA_ISOLATED:-/etc/askalf/runners.isolated}"
 ISO_DROPIN=20-isolated.conf
 CPU_FILE="${GHA_CPU:-/etc/askalf/runners.cpu}"
 CPU_DROPIN=30-cpu.conf
+RUNAS_BROKER="${GHA_RUNAS_BROKER:-/opt/askalf/pitlane-runas.mjs}"
+RUNAS_CLIENT="${GHA_RUNAS_CLIENT:-/opt/askalf/pitlane-runas}"   # what a lane's FIX_RUN_VIA names
+# The build lane's key file group: a row in it (or listed with runas) runs only the build lane's one
+# workflow of its repository (pitlane-build-guard.sh). That one job is in a file of the row's own
+# under BUILDLANE_RULES, root's, that only the row's account reads; its drop-in names only the file.
+BUILDLANE_GROUP=gha-buildlane
+BUILDLANE_WORKFLOW="main redline-build.yml"   # the branch and file the build lane dispatches
+BUILDLANE_RULES="${GHA_BUILDLANE_RULES:-/etc/askalf/buildlane-rules}"
+# One reconcile at a time, by a lock in a directory of root's own, 0700: a job's account, which can
+# read /run, cannot open the lock to hold it.
+APPLY_LOCK_DIR="${GHA_APPLY_LOCK_DIR:-/run/gha-runners-apply}"
+APPLY_LOCK_WAIT="${GHA_APPLY_LOCK_WAIT:-600}"
+# A restart apply queued and did not do (no --restart-idle, a job running, an enable or a restart that
+# failed) is kept here, a file per unit naming its directory, until an apply with --restart-idle
+# restarts the unit with no job or finds it stopped. A unit whose drop-in is on disk is not queued by a
+# changed drop-in again, so without this it would keep running as it was started. In the lock's
+# directory (root's own, 0700, under /run: a boot starts every unit from the drop-ins on disk).
+RESTART_PENDING="$APPLY_LOCK_DIR/restart"
+# A mark per revoked run account. Fixed, not a setting: it must be the path the command unit asserts
+# (pitlane-runas.mjs REVOKED_DIR), which the broker does not take from here.
+RUNAS_REVOKED=/run/pitlane-runas-revoked
+RUNAS_NODE="${GHA_RUNAS_NODE:-/usr/bin/node}"   # the node the broker's units run
+RUNAS_GROUP=gha-runas   # the group that may connect to the broker's socket: a runas row's runner
+# The review door (docs/run-accounts.md): a row listed with the word `review` asks it for Redline's
+# review of a fix before the push. Its broker runs as REVIEW_ACCOUNT, never root, with Redline's group
+# added by its unit (pitlane-review@.service); only a review row's runner is in REVIEW_GROUP, the
+# group that may connect to its socket.
+REVIEW_BROKER="${GHA_REVIEW_BROKER:-/opt/askalf/pitlane-review.mjs}"
+REVIEW_CLIENT="${GHA_REVIEW_CLIENT:-/opt/askalf/pitlane-review}"   # what a fix lane's FIX_REVIEW_VIA names
+REVIEW_GROUP=gha-review-broker
+REVIEW_ACCOUNT=pitlane-review
+REDLINE_GROUP=gha-redline   # the group of Redline's env file, prompt and model pins
+# Where the door's approving reviews go on record for the gate's hold (askalf/ci REDLINE_LOCAL_READS):
+# the one path the door's unit may write outside its own (pitlane-review@.service ReadWritePaths=).
+REVIEW_RECORDS="${GHA_REVIEW_RECORDS:-/var/lib/askalf/redline-approved}"
 PARK_DIR="${GHA_PARK_DIR:-/run/askalf/gha-ondemand}"   # the dispatcher's park marks (gha-ondemand.mjs)
 
 log() { printf '%s\n' "$*"; }
@@ -149,14 +185,18 @@ dropin_for() {  # dropin_for <tier> -> the drop-in body for an adopt/managed uni
 }
 
 # ── one account per row (docs/isolation.md) ───────────────────────────────
+# The list's text: reconcile's one read of it (ISOLATED_SNAP) when it took one, else the file. Status
+# 1 when neither can be read.
+isolated_text() {  # isolated_text
+  if [ -n "${ISOLATED_SNAP+x}" ]; then printf '%s\n' "$ISOLATED_SNAP"; else [ -r "$ISOLATED_FILE" ] && cat -- "$ISOLATED_FILE"; fi
+}
 # A row named in $ISOLATED_FILE (one name per line, # comments) runs as its own account gx-<row>,
 # with its own tool cache, through a drop-in on its unit. The drop-in also sets GHA_ROW_ACCOUNT,
 # which the mint step reads, so the account the files are given to is always the account the unit
 # runs as; the list is only read here. A row taken off the list loses the drop-in and goes back to
 # the tier account.
 is_isolated() {  # is_isolated <row>
-  [ -r "$ISOLATED_FILE" ] || return 1
-  sed 's/[[:space:]]*#.*$//' "$ISOLATED_FILE" | awk -v n="$1" '$1 == n { f = 1 } END { exit !f }'
+  isolated_text | sed 's/[[:space:]]*#.*$//' | awk -v n="$1" '$1 == n { f = 1 } END { exit !f }'
 }
 # A listed row keeps the tier's group as a supplementary group, which is what lets it read the tier's
 # key files (root:<tier account> 0640). `groups=none` after the name drops it, for a row whose
@@ -164,21 +204,21 @@ is_isolated() {  # is_isolated <row>
 # one lane's key file (root:<group> 0640) and must read nothing else of the tier's: the tier's group
 # also opens every unisolated row's directory (root:<tier account> 1770).
 isolated_groups() {  # isolated_groups <row> -> its whole groups= word, or empty (the tier's group)
-  [ -r "$ISOLATED_FILE" ] || return 0
-  sed 's/[[:space:]]*#.*$//' "$ISOLATED_FILE" | awk -v n="$1" '$1 == n { for (i = 2; i <= NF; i++) if ($i ~ /^groups=/) { print $i; exit } }'
+  # The whole list is read (the value printed at the end): an awk that stopped at its match would
+  # leave the writer a closed pipe, which pipefail reads as a failure of the lookup.
+  isolated_text | sed 's/[[:space:]]*#.*$//' | awk -v n="$1" '$1 == n && v == "" { for (i = 2; i <= NF; i++) if ($i ~ /^groups=/) { v = $i; break } } END { if (v != "") print v }' || true
 }
 # A row's account is gx-<row>, or the `account=` word's value where the name would be over useradd's 32
 # characters (gx-acme-marketing-site-redline-e1 is 33). isolate_row holds a row whose value is not a
 # gx- name or is also another listed row's account.
 isolated_account() {  # isolated_account <row> -> its account= value, else gx-<row>
   local a=""
-  [ -r "$ISOLATED_FILE" ] && a=$(sed 's/[[:space:]]*#.*$//' "$ISOLATED_FILE" | awk -v n="$1" '$1 == n { for (i = 2; i <= NF; i++) if ($i ~ /^account=/) { print $i; exit } }')
+  a=$(isolated_text | sed 's/[[:space:]]*#.*$//' | awk -v n="$1" '$1 == n && v == "" { for (i = 2; i <= NF; i++) if ($i ~ /^account=/) { v = $i; break } } END { if (v != "") print v }') || a=""
   if [ -n "$a" ]; then printf '%s' "${a#account=}"; else printf 'gx-%s' "$1"; fi
 }
 # How many listed rows run as <account>: two rows on one account would read each other's directories.
 isolated_account_rows() {  # isolated_account_rows <account> -> a count
-  [ -r "$ISOLATED_FILE" ] || { echo 0; return 0; }
-  sed 's/[[:space:]]*#.*$//' "$ISOLATED_FILE" | awk -v a="$1" 'NF { x = "gx-" $1; for (i = 2; i <= NF; i++) if ($i ~ /^account=/) x = substr($i, 9); if (x == a) c++ } END { print c + 0 }'
+  isolated_text | sed 's/[[:space:]]*#.*$//' | awk -v a="$1" 'NF { x = "gx-" $1; for (i = 2; i <= NF; i++) if ($i ~ /^account=/) x = substr($i, 9); if (x == a) c++ } END { print c + 0 }'
 }
 # The group an instance directory carries: the row's own account where the row is isolated and the
 # account exists (bootstrap runs before apply creates one), else the tier's. The mint step sets the
@@ -194,10 +234,13 @@ instance_dir_group() {  # instance_dir_group <row> <tier account>
   printf '%s' "$2"
 }
 
-isolated_dropin() {  # isolated_dropin <row> <supplementary group or empty> <tool cache dir> <instance dir>
+isolated_dropin() {  # isolated_dropin <row> <supplementary group or empty> <tool cache dir> <instance dir> [<the file with the one job it runs>]
   local acct; acct=$(isolated_account "$1")
   printf '# Managed by gha-runners-apply.sh from %s. Do not edit here.\n[Service]\nUser=%s\nGroup=%s\n' "$ISOLATED_FILE" "$acct" "$acct"
   [ -z "$2" ] || printf 'SupplementaryGroups=%s\n' "$2"
+  # A build-lane row runs only its one job: its job account reads a key file. The drop-in, which
+  # every account can read, names only the file the job is in.
+  [ -z "${5:-}" ] || printf 'Environment=PITLANE_ROW_ALLOW_FILE=%s\n' "$5"
   printf 'Environment=GHA_ROW_ACCOUNT=%s\nEnvironment=RUNNER_TOOL_CACHE=%s\nEnvironment=AGENT_TOOLSDIRECTORY=%s\nProtectProc=invisible\nReadWritePaths=\nReadWritePaths=%s %s\n' "$acct" "$3" "$3" "$4" "$3"
 }
 
@@ -220,11 +263,76 @@ moves_now() {  # moves_now <unit> <account> <dir>; logs when it defers
   return 1
 }
 
-isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir>; adds to reconcile's changed and to_restart
-  local mode=$1 name=$2 unit=$3 tier_user=$4 dir=$5 path acct cache want have grp
+write_dropin() {  # write_dropin <path> <text>: the text and a newline, to a temporary file of its own, then renamed; status 1 when any step fails
+  # Its own name (mktemp), so two applies that overlap never rename each other's unfinished file.
+  local tmp
+  mkdir -p "$(dirname "$1")" && tmp=$(mktemp "$(dirname "$1")/.$(basename "$1").XXXXXX") || return 1
+  # -T: a directory at the path fails the rename, never takes the file inside it.
+  { printf '%s\n' "$2" > "$tmp" && chmod 644 "$tmp" && mv -fT "$tmp" "$1"; } || { rm -f "$tmp"; return 1; }
+}
+
+write_rule() {  # write_rule <path> <line> <account>: the line to a file root owns and only <account>'s group reads (0640), written whole and renamed; status 1 when any step fails
+  local d tmp
+  d=$(dirname "$1")
+  install -d -m 0711 -o root -g root "$d" && tmp=$(mktemp "$d/.$(basename "$1").XXXXXX") || return 1
+  { printf '%s\n' "$2" > "$tmp" && chown "root:$3" "$tmp" && chmod 0640 "$tmp" && mv -fT "$tmp" "$1"; } || { rm -f "$tmp"; return 1; }
+}
+
+isolated_keyrow() {  # isolated_keyrow <row>: the list gives the row the build lane's key file or the run account broker (its group, or runas); the one test the sweep and isolate_row share
+  local g
+  is_isolated "$1" || return 1
+  g=$(isolated_groups "$1")
+  [ "$g" = "groups=${BUILDLANE_GROUP:-gha-buildlane}" ] || [ "$g" = "groups=${RUNAS_GROUP:-gha-runas}" ] || isolated_runas "$1"
+}
+
+rule_line() {  # rule_line <row> <manifest text>: the one job both lists give a build-lane row, `<owner/repo> <branch> <file>`; nothing for any other row
+  local scope repo
+  isolated_keyrow "$1" || return 0
+  scope=$(printf '%s\n' "$2" | awk -v n="$1" '$1 == n { print $2; exit }')
+  repo=${scope#repo:}
+  { [ "$scope" != "$repo" ] && printf '%s' "$repo" | grep -Eqx '[A-Za-z0-9-]+/[A-Za-z0-9._-]+'; } || return 0
+  printf '%s %s\n' "$repo" "${BUILDLANE_WORKFLOW:-main redline-build.yml}"
+}
+
+rules_sweep() {  # rules_sweep <mode>: keeps a rule only when its bytes, owner, group and mode are the ones both lists give its row now; takes away every other
+  # Before any row's turn, from reconcile's one read of each list, so a row the loop holds, skips or
+  # never reaches (off both lists, off the manifest alone, out of a repo: scope, its account
+  # changed) keeps no rule it had. drop_rule fails apply when one cannot be removed.
+  local f name want
+  [ -d "$BUILDLANE_RULES" ] || return 0
+  for f in "$BUILDLANE_RULES"/* "$BUILDLANE_RULES"/.[!.]*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    name=${f##*/} want=""
+    case "$name" in .*) ;; *) want=$(rule_line "$name" "${MANIFEST_SNAP-}") ;; esac
+    if [ -n "$want" ] && [ -f "$f" ] && [ ! -L "$f" ] && printf '%s\n' "$want" | cmp -s - "$f" \
+      && [ "$(stat -c '%U %G %a' -- "$f" 2>/dev/null)" = "root $(isolated_account "$name") 640" ]; then continue; fi
+    if [ -n "$want" ]; then drop_rule "$1" "$name" "$BUILDLANE_RULES" "holds a rule the lists no longer give it" || true
+    else drop_rule "$1" "$name" "$BUILDLANE_RULES" || true; fi
+  done
+  return 0
+}
+
+drop_rule() {  # drop_rule <mode> <row> <unit> [<why>]: takes away a row's workflow rule; status 1 (and apply fails) when it is there and cannot be
+  # Whether or not the row is still isolated: a listener still running with the old drop-in finds no
+  # rule, and its guard then lets no job run.
+  local f="$BUILDLANE_RULES/$2"
+  [ -e "$f" ] || [ -L "$f" ] || return 0
+  log "  RULE-   $f: $2 ${4:-is no longer a build-lane row}"
+  [ "$1" = apply ] || return 0
+  if ! rm -f -- "$f" || [ -e "$f" ] || [ -L "$f" ]; then
+    log "  ERR     $3: its workflow rule $f could not be removed"; failed=1; return 1
+  fi
+}
+
+isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir> [<scope>]; adds to reconcile's changed and to_restart
+  local mode=$1 name=$2 unit=$3 tier_user=$4 dir=$5 scope=${6:-} path acct cache want have grp line="" rule="" repo
   path="$UNIT_DIR/$unit.d/$ISO_DROPIN"
   if is_isolated "$name"; then
     acct=$(isolated_account "$name")
+    # One identity per row: isolated_account takes the first account= and isolated_account_rows the
+    # last, so a line with two is held rather than isolated as either.
+    [ "$(isolated_text | sed 's/[[:space:]]*#.*$//' | awk -v n="$name" '$1 == n { for (i = 2; i <= NF; i++) if ($i ~ /^account=/) c++ } END { print c + 0 }')" -le 1 ] \
+      || { log "  hold    $unit: account= is given twice for $name"; return 1; }
     [ "${#acct}" -le 32 ] || { log "  hold    $unit: account name $acct is over 32 characters; give the row an account= word"; return 1; }
     printf '%s' "$acct" | grep -Eqx 'gx-[a-z0-9][a-z0-9-]*' || { log "  hold    $unit: account=$acct is not a gx- account name"; return 1; }
     [ "$(isolated_account_rows "$acct")" = 1 ] || { log "  hold    $unit: account $acct is also another listed row's"; return 1; }
@@ -246,7 +354,32 @@ isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir>; adds to
         fi
         ;;
     esac
-    want=$(isolated_dropin "$name" "$grp" "$cache" "$dir")
+    # A runas row's runner hands its commands to the broker, whose socket only gha-runas opens.
+    if isolated_runas "$name"; then
+      if ! getent group "$RUNAS_GROUP" >/dev/null 2>&1; then
+        log "  GROUP+  $RUNAS_GROUP for the run account broker's socket"
+        if [ "$mode" = apply ] && ! groupadd --system "$RUNAS_GROUP"; then log "  hold    $unit: could not create group $RUNAS_GROUP"; return 1; fi
+      fi
+      grp="${grp:+$grp }$RUNAS_GROUP"
+    fi
+    # A review row's runner asks the review door, whose socket only gha-review-broker opens.
+    if isolated_review "$name"; then
+      if ! getent group "$REVIEW_GROUP" >/dev/null 2>&1; then
+        log "  GROUP+  $REVIEW_GROUP for the review door's socket"
+        if [ "$mode" = apply ] && ! groupadd --system "$REVIEW_GROUP"; then log "  hold    $unit: could not create group $REVIEW_GROUP"; return 1; fi
+      fi
+      grp="${grp:+$grp }$REVIEW_GROUP"
+    fi
+    # A row that reads the build lane's key file (its group, or runas) runs only the build lane's
+    # workflow of its own repository; without a repo: scope it is held rather than run unguarded.
+    if isolated_keyrow "$name"; then
+      repo=${scope#repo:}
+      printf '%s' "$repo" | grep -Eqx '[A-Za-z0-9-]+/[A-Za-z0-9._-]+' && [ "$scope" != "$repo" ] \
+        || { log "  hold    $unit: a build-lane row needs its repo: scope for its workflow guard"; return 1; }
+      line="$repo ${BUILDLANE_WORKFLOW:-main redline-build.yml}"
+      rule="$BUILDLANE_RULES/$name"
+    fi
+    want=$(isolated_dropin "$name" "$grp" "$cache" "$dir" "$rule")
     have=$(cat "$path" 2>/dev/null || true)
     if ! id "$acct" >/dev/null 2>&1; then
       log "  USER    $acct for $name"
@@ -256,6 +389,19 @@ isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir>; adds to
       install -d -m 0755 -o root -g root "$TOOLCACHE"
       install -d -m 0755 -o "$acct" -g "$acct" "$cache"
       log "  CACHE   $cache"
+    fi
+    # The row's one job, written before the drop-in that points its guard at it (and so before the
+    # row is enabled below); a row no longer in the build lane has its file taken away.
+    if [ -n "$rule" ]; then
+      # Its owner too: a file the row's account owned, at 0640, it could write.
+      if [ "$(cat -- "$rule" 2>/dev/null)" != "$line" ] || [ "$(stat -c '%U %G %a' -- "$rule" 2>/dev/null)" != "root $acct 640" ]; then
+        log "  RULE    $rule for $name"
+        if [ "$mode" = apply ] && ! write_rule "$rule" "$line" "$acct"; then
+          log "  hold    $unit: its workflow rule $rule could not be written"; return 1
+        fi
+      fi
+    else
+      drop_rule "$mode" "$name" "$unit" || return 1
     fi
     # The directory goes to the row's account here, not only at the row's next mint: a warm listener
     # between jobs or a parked pool row may not start for hours after a bootstrap reset it.
@@ -267,18 +413,233 @@ isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir>; adds to
       log "  ok      $unit isolated as $acct"
     else
       log "  ISOLATE $unit as $acct (drop-in $path)"
-      if [ "$mode" = apply ]; then
-        mkdir -p "$(dirname "$path")"
-        printf '%s\n' "$want" > "$path"
-        chmod 644 "$path"
+      # Written whole and renamed into place; a write that fails holds the row for the rest of this
+      # apply's turn, so nothing after it here stands on a drop-in that is not there.
+      if [ "$mode" = apply ] && ! write_dropin "$path" "$want"; then
+        log "  hold    $unit: its drop-in $path could not be written"; return 1
       fi
       changed=$((changed + 1)); to_restart+=("$unit|$dir")
     fi
-  elif [ -f "$path" ]; then
-    log "  UNISOLATE $unit (back to $tier_user)"
-    [ "$mode" = apply ] && rm -f "$path"
-    if [ "$mode" = apply ] && [ -d "$dir" ] && moves_now "$unit" "$tier_user" "$dir"; then chown "root:$tier_user" "$dir"; fi
-    changed=$((changed + 1)); to_restart+=("$unit|$dir")
+  else
+    # The rule goes first, before the drop-in that names it.
+    drop_rule "$mode" "$name" "$unit" || return 1
+    if [ -f "$path" ]; then
+      log "  UNISOLATE $unit (back to $tier_user)"
+      [ "$mode" = apply ] && rm -f "$path"
+      if [ "$mode" = apply ] && [ -d "$dir" ] && moves_now "$unit" "$tier_user" "$dir"; then chown "root:$tier_user" "$dir"; fi
+      changed=$((changed + 1)); to_restart+=("$unit|$dir")
+    fi
+  fi
+  return 0
+}
+
+# ── a run account per row (docs/run-accounts.md) ─────────────────────────────
+# A row listed with the word `runas` gets a second account, gr-<row>, that the run account broker
+# (pitlane-runas.mjs, socket pitlane-runas.socket) runs the row's commands as. Whether a row may hand
+# over commands is the broker's to decide, at every connection, from the deployed lists and the
+# live runner; apply keeps no state for it. apply makes each listed row's run account, starts the
+# broker's socket, and stops what an account no longer listed still runs. A line in
+# runners.isolated is what isolates a row, so a runas row is always an isolated one.
+isolated_runas() {  # isolated_runas <row>: listed with the word runas
+  isolated_text | sed 's/[[:space:]]*#.*$//' | awk -v n="$1" '$1 == n { for (i = 2; i <= NF; i++) if ($i == "runas") f = 1 } END { exit !f }'
+}
+# The run account: the row's account with gx- made gr-, so it is as long and as unique.
+runas_account() { printf 'gr-%s' "${1#gx-}"; }  # runas_account <row account>
+runas_is_ready() {  # runas_is_ready <row account>: runas_accounts found its run account and the broker ready
+  local v
+  for v in "${runas_ready[@]}"; do [ "$v" = "$1" ] && return 0; done
+  return 1
+}
+runas_rows() {  # runas_rows: "<row> <account>" for every row listed with the word runas; the account "-" when the line names none or several
+  isolated_text | sed 's/[[:space:]]*#.*$//' | awk '{ r = 0; n = 0; a = ""
+    for (i = 2; i <= NF; i++) { if ($i == "runas") r = 1; if ($i ~ /^account=/) { n++; a = substr($i, 9) } }
+    if (!r) next
+    if (n == 0) a = "gx-" $1; else if (n > 1 || a == "") a = "-"
+    print $1, a }'
+}
+
+# The run accounts, before any row's turn (reconcile calls it first). Status 1 when a run account could not be made or is not
+# as the broker needs it, the broker is not installed or its socket did not start, or a command of
+# an account no longer listed is left running.
+runas_accounts() {  # runas_accounts <plan|apply>
+  local mode=$1 rows name acct run uid u a st rc units v keep pw failed=0
+  # Candidates for runas_ready: published at the end, once the broker is ready and each one's
+  # revoked mark is gone; a return before that leaves runas_ready empty, so no runas row is enabled.
+  local -a listed=() ready=()
+  runas_ready=()
+  # One read of the list, and a list that is not there or cannot be read says nothing about which
+  # rows are off it: nothing changes. An empty one that reads is an empty list.
+  if { [ -z "${ISOLATED_SNAP+x}" ] && [ ! -r "$ISOLATED_FILE" ]; } || ! rows=$(runas_rows); then
+    log "  ERR     $ISOLATED_FILE is missing or cannot be read, so no run account changes this time"; return 1
+  fi
+  while read -r name acct <&3; do
+    [ -n "$name" ] || continue
+    printf '%s' "$acct" | grep -Eqx 'gx-[a-z0-9][a-z0-9-]*' || { log "  ERR     $name: its account= is empty, doubled or not a gx- account, so it gets no run account"; failed=1; continue; }
+    listed+=("$acct")
+    run=$(runas_account "$acct")
+    if ! id "$run" >/dev/null 2>&1; then
+      log "  USER    $run, $name's run account"
+      # A plan makes nothing; the account it would make counts as ready for the plan's own turns.
+      [ "$mode" = apply ] || { ready+=("$acct"); continue; }
+      # No home, no shell, a group of its own and no other: it must read no key file and open no row.
+      useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin "$run" || { log "  ERR     $name: could not create $run"; failed=1; continue; }
+    fi
+    # What the broker checks at every command, said here too: one group, the group of its own name
+    # (a key file's group as its only group would read the key), and neither root nor the row's uid.
+    uid=$(id -u "$run" 2>/dev/null || true)
+    if [ "$(id -G "$run" 2>/dev/null)" != "$(id -g "$run" 2>/dev/null)" ] || [ "$(id -gn "$run" 2>/dev/null)" != "$run" ]; then
+      log "  ERR     $name: $run has a group besides its own, so the broker refuses the row; fix the account"; failed=1
+    elif [ -z "$uid" ] || [ "$uid" = 0 ] || [ "$uid" = "$(id -u "$acct" 2>/dev/null)" ]; then
+      log "  ERR     $name: $run is root or the row's own account, so the broker refuses the row; fix the account"; failed=1
+    else
+      ready+=("$acct")
+    fi
+  done 3<<< "$rows"
+  local broker_ok=1
+  # The broker listens, from boot on too, once a row is listed. Its socket's group comes first: a
+  # socket whose SocketGroup= does not exist does not start.
+  if [ "${#listed[@]}" -gt 0 ] && ! getent group "$RUNAS_GROUP" >/dev/null 2>&1; then
+    log "  GROUP+  $RUNAS_GROUP for the run account broker's socket"
+    if [ "$mode" = apply ] && ! groupadd --system "$RUNAS_GROUP"; then log "  ERR     could not create group $RUNAS_GROUP"; failed=1; broker_ok=0; fi
+  fi
+  if [ "${#listed[@]}" -gt 0 ]; then
+    if ! { [ -r "$RUNAS_BROKER" ] && [ -x "$RUNAS_CLIENT" ] && [ -r "$UNIT_DIR/pitlane-runas.socket" ] && [ -r "$UNIT_DIR/pitlane-runas@.service" ]; }; then
+      log "  ERR     the run account broker is not installed (deploy it first); listed rows' commands are refused"; failed=1; broker_ok=0
+    elif ! "$RUNAS_NODE" --disable-sigusr1 -e 0 >/dev/null 2>&1; then
+      log "  ERR     $RUNAS_NODE does not take --disable-sigusr1, so the broker's socket is not started"; failed=1; broker_ok=0
+    elif ! { systemctl is-enabled --quiet pitlane-runas.socket && systemctl is-active --quiet pitlane-runas.socket; } 2>/dev/null; then
+      log "  LISTEN  pitlane-runas.socket (the run account broker)"
+      if [ "$mode" = apply ] && ! systemctl enable --now pitlane-runas.socket; then
+        log "  ERR     pitlane-runas.socket did not start"; failed=1; broker_ok=0
+      fi
+    fi
+  fi
+  # No broker, no ready row: their runners are not enabled below.
+  [ "$broker_ok" = 1 ] || ready=()
+  # Every run account whose row is not listed now is marked revoked before anything is stopped: a
+  # broker that admitted it before the list changed can start no unit after this (the unit asserts
+  # no mark), and a unit it started before is on the list below. A listed row's mark goes.
+  if [ "$mode" = apply ]; then
+    if ! { install -d -m 0700 -o root -g root "$RUNAS_REVOKED" && chmod 0700 "$RUNAS_REVOKED"; }; then
+      log "  ERR     $RUNAS_REVOKED could not be made, so no command is stopped this time"; return 1
+    fi
+  fi
+  # Every account, or nothing is marked: an account list cut short would leave a revoked one free.
+  if ! pw=$(getent passwd); then log "  ERR     the account list could not be read, so no command is stopped this time"; return 1; fi
+  while IFS=: read -r u _; do
+    case "$u" in gr-*) ;; *) continue ;; esac
+    a="gx-${u#gr-}"
+    keep=0
+    for v in "${listed[@]}"; do [ "$v" = "$a" ] && keep=1; done
+    if [ "$keep" = 1 ]; then
+      # A mark left in place makes every command of the row fail to start: the row is not ready.
+      if [ "$mode" = apply ] && ! rm -f -- "$RUNAS_REVOKED/$a"; then
+        log "  ERR     $a: its revoked mark could not be removed, so its runner is not enabled"; failed=1
+        local -a keep_ready=(); for v in "${ready[@]}"; do [ "$v" = "$a" ] || keep_ready+=("$v"); done; ready=("${keep_ready[@]}")
+      fi
+    elif [ ! -e "$RUNAS_REVOKED/$a" ]; then
+      log "  REVOKE  $a: not listed with runas, so systemd starts no command of it"
+      [ "$mode" != apply ] || : > "$RUNAS_REVOKED/$a" || { log "  ERR     $a: its revoked mark could not be written"; failed=1; }
+    fi
+  done <<< "$pw"
+  runas_ready=("${ready[@]}")
+  # A command of an account no longer listed is stopped (the broker hands it nothing new already).
+  # systemd's own list, so a stop that failed is tried again at the next apply; a list systemd could
+  # not give is not an empty one.
+  if ! units=$(systemctl list-units --all --plain --no-legend --full 'pitlane-run-*.service' 2>/dev/null); then
+    log "  ERR     systemd could not list the run accounts' command units; the next apply looks again"; return 1
+  fi
+  while read -r u; do
+    [ -n "$u" ] || continue
+    a=${u#pitlane-run-}; a=${a%.service}
+    keep=0
+    for v in "${listed[@]}"; do [ "$v" = "$a" ] && keep=1; done
+    [ "$keep" = 1 ] && continue
+    log "  STOP    $u: a command of $a, which is not listed with runas now"
+    [ "$mode" = apply ] || continue
+    systemctl stop "$u" >/dev/null 2>&1 || true
+    # Gone or ended is done; running, starting, stopping or unknown is left. A unit stop collected is
+    # unknown to systemd: inactive with status 0 (systemd 255), or status 4 (no such unit).
+    rc=0; st=$(systemctl show -p ActiveState --value "$u" 2>/dev/null) || rc=$?
+    case "$rc" in 0) ;; 4) st=inactive ;; *) st=unknown ;; esac
+    case "$st" in
+      inactive|failed) ;;
+      *) log "  ERR     $u is $st; the next apply stops it again"; failed=1 ;;
+    esac
+  done < <(printf '%s\n' "$units" | awk '$1 ~ /^pitlane-run-gx-[a-z0-9-]+\.service$/ { print $1 }')
+  return "$failed"
+}
+
+# ── the review door (docs/run-accounts.md) ───────────────────────────────────
+# A row listed with the word `review` asks the review door (pitlane-review.mjs, socket
+# pitlane-review.socket) for Redline's review of a fix before its push. apply keeps no authorization
+# here either: whether a row may ask is the broker's to decide at every connection, from the deployed
+# lists. apply makes what the broker's unit needs once a row is listed: its socket's group, its
+# account (no home, no shell, a group of its own and no other on file; the unit adds Redline's), and
+# the socket, started and enabled. Taking every row off the list leaves the socket listening and
+# refusing.
+isolated_review() {  # isolated_review <row>: listed with the word review
+  isolated_text | sed 's/[[:space:]]*#.*$//' | awk -v n="$1" '$1 == n { for (i = 2; i <= NF; i++) if ($i == "review") f = 1 } END { exit !f }'
+}
+review_rows() {  # review_rows: every row listed with the word review
+  isolated_text | sed 's/[[:space:]]*#.*$//' | awk '{ for (i = 2; i <= NF; i++) if ($i == "review") { print $1; next } }'
+}
+
+# The review door, before any row's turn (reconcile calls it after the run accounts). Status 1 when
+# its account could not be made or is not as the unit needs it, Redline's group is missing, the
+# broker is not installed, or its socket did not start.
+review_door() {  # review_door <plan|apply>
+  local mode=$1 rows uid
+  # One read of the list; a list that is not there or cannot be read changes nothing.
+  if { [ -z "${ISOLATED_SNAP+x}" ] && [ ! -r "$ISOLATED_FILE" ]; } || ! rows=$(review_rows); then
+    log "  ERR     $ISOLATED_FILE is missing or cannot be read, so the review door is not checked this time"; return 1
+  fi
+  [ -n "$rows" ] || return 0
+  # The socket's group first: a socket whose SocketGroup= does not exist does not start.
+  if ! getent group "$REVIEW_GROUP" >/dev/null 2>&1; then
+    log "  GROUP+  $REVIEW_GROUP for the review door's socket"
+    if [ "$mode" = apply ] && ! groupadd --system "$REVIEW_GROUP"; then log "  ERR     could not create group $REVIEW_GROUP"; return 1; fi
+  fi
+  if ! id "$REVIEW_ACCOUNT" >/dev/null 2>&1; then
+    log "  USER    $REVIEW_ACCOUNT, the review door's account"
+    [ "$mode" = apply ] || return 0
+    useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin "$REVIEW_ACCOUNT" \
+      || { log "  ERR     could not create $REVIEW_ACCOUNT"; return 1; }
+  fi
+  # On file it has its own group alone, so what it reads beyond that is only what its unit adds.
+  uid=$(id -u "$REVIEW_ACCOUNT" 2>/dev/null || true)
+  if [ -z "$uid" ] || [ "$uid" = 0 ]; then
+    log "  ERR     $REVIEW_ACCOUNT is root or has no uid; fix the account"; return 1
+  fi
+  if [ "$(id -G "$REVIEW_ACCOUNT" 2>/dev/null)" != "$(id -g "$REVIEW_ACCOUNT" 2>/dev/null)" ] || [ "$(id -gn "$REVIEW_ACCOUNT" 2>/dev/null)" != "$REVIEW_ACCOUNT" ]; then
+    log "  ERR     $REVIEW_ACCOUNT has a group besides its own on file; fix the account"; return 1
+  fi
+  if ! getent group "$REDLINE_GROUP" >/dev/null 2>&1; then
+    log "  ERR     $REDLINE_GROUP does not exist, so the review door's unit cannot start"; return 1
+  fi
+  # The broker reads pitlane-runas.mjs's admission, so both must be there.
+  if ! { [ -r "$REVIEW_BROKER" ] && [ -r "$RUNAS_BROKER" ] && [ -x "$REVIEW_CLIENT" ] && [ -r "$UNIT_DIR/pitlane-review.socket" ] && [ -r "$UNIT_DIR/pitlane-review@.service" ]; }; then
+    log "  ERR     the review door is not installed (deploy it first); listed rows get no review"; return 1
+  fi
+  # The record directory: the door's account writes it and Redline's group reads it (the gate's
+  # runners), setgid so a record a root review writes there takes that group too. It is made, or put
+  # back to that owner, group and mode, before the socket starts.
+  if [ ! -d "$REVIEW_RECORDS" ] || [ -L "$REVIEW_RECORDS" ]; then
+    log "  RECORDS $REVIEW_RECORDS ($REVIEW_ACCOUNT:$REDLINE_GROUP 2750)"
+    if [ "$mode" = apply ] && ! { [ ! -L "$REVIEW_RECORDS" ] && install -d -m 2750 -o "$REVIEW_ACCOUNT" -g "$REDLINE_GROUP" "$REVIEW_RECORDS"; }; then
+      log "  ERR     $REVIEW_RECORDS could not be made"; return 1
+    fi
+  elif [ "$(stat -c '%U:%G %a' "$REVIEW_RECORDS" 2>/dev/null)" != "$REVIEW_ACCOUNT:$REDLINE_GROUP 2750" ]; then
+    log "  RECORDS $REVIEW_RECORDS back to $REVIEW_ACCOUNT:$REDLINE_GROUP 2750 (was $(stat -c '%U:%G %a' "$REVIEW_RECORDS" 2>/dev/null || echo '?'))"
+    if [ "$mode" = apply ] && ! { chown "$REVIEW_ACCOUNT:$REDLINE_GROUP" "$REVIEW_RECORDS" && chmod 2750 "$REVIEW_RECORDS"; }; then
+      log "  ERR     $REVIEW_RECORDS could not be given to $REVIEW_ACCOUNT:$REDLINE_GROUP"; return 1
+    fi
+  fi
+  if ! { systemctl is-enabled --quiet pitlane-review.socket && systemctl is-active --quiet pitlane-review.socket; } 2>/dev/null; then
+    log "  LISTEN  pitlane-review.socket (the review door)"
+    if [ "$mode" = apply ] && ! systemctl enable --now pitlane-review.socket; then
+      log "  ERR     pitlane-review.socket did not start"; return 1
+    fi
   fi
   return 0
 }
@@ -331,10 +692,8 @@ cpu_row() {  # cpu_row <mode> <row> <unit> <dir>; adds to reconcile's changed an
       log "  ok      $unit cpu shape ($(cpu_line "$name" | xargs))"
     else
       log "  CPU     $unit $(cpu_line "$name" | xargs) (drop-in $path)"
-      if [ "$mode" = apply ]; then
-        mkdir -p "$(dirname "$path")"
-        printf '%s\n' "$want" > "$path"
-        chmod 644 "$path"
+      if [ "$mode" = apply ] && ! write_dropin "$path" "$want"; then
+        log "  hold    $unit: its drop-in $path could not be written"; return 1
       fi
       changed=$((changed + 1))
       for q in "${to_restart[@]}"; do [ "${q%%|*}" != "$unit" ] || queued=1; done
@@ -348,6 +707,21 @@ cpu_row() {  # cpu_row <mode> <row> <unit> <dir>; adds to reconcile's changed an
     [ "$queued" = 1 ] || to_restart+=("$unit|$dir")
   fi
   return 0
+}
+
+# A restart an earlier apply queued and did not do: queued again in this run, once.
+pending_restart() {  # pending_restart <unit> <dir>; adds to reconcile's to_restart
+  local q
+  [ -e "$RESTART_PENDING/$1" ] || return 0
+  for q in "${to_restart[@]}"; do [ "${q%%|*}" != "$1" ] || return 0; done
+  log "  pending $1: a restart an earlier apply did not do; apply --restart-idle restarts it when it has no job"
+  to_restart+=("$1|$2")
+}
+keep_restart() {  # keep_restart <unit> <dir>: the restart waits for the next apply; status 1 when it cannot be kept
+  { [ -d "$RESTART_PENDING" ] || mkdir -m 0700 -- "$RESTART_PENDING"; } && printf '%s\n' "$2" > "$RESTART_PENDING/$1"
+}
+done_restart() {  # done_restart <unit>: it runs from its drop-ins now, or reads them at its next start
+  rm -f -- "$RESTART_PENDING/$1"
 }
 
 busy() {  # busy <dir> -> 0 when a job is running out of that runner directory
@@ -364,11 +738,49 @@ require_slices() {
 
 # ── plan / apply ────────────────────────────────────────────────────────────
 reconcile() {  # reconcile <plan|apply> [--restart-idle]
-  local mode=$1 restart=${2:-} changed=0 unit dir path want have
-  local -a to_restart=()
+  local mode=$1 restart=${2:-} changed=0 unit dir path want have failed=0 seen=' '
+  # to_restart: the units this run restarts when they have no job; kept: the ones whose restart waits
+  # for a later apply (RESTART_PENDING).
+  local -a to_restart=() kept=()
   require_slices
+  # One reconcile at a time: two that overlap could undo each other's revocation (an older one's list
+  # taking a newer one's revoked mark back). The lock is taken before the list is read and holds
+  # until this process ends. Its directory is this account's own, 0700, so no other account can open
+  # the lock file to hold it.
+  # Two applies that both find it missing: the one whose mkdir loses takes the winner's directory.
+  { [ -d "$APPLY_LOCK_DIR" ] || mkdir -m 0700 -- "$APPLY_LOCK_DIR" 2>/dev/null || [ -d "$APPLY_LOCK_DIR" ]; } && [ ! -L "$APPLY_LOCK_DIR" ] \
+    && [ "$(stat -c '%u %a' -- "$APPLY_LOCK_DIR")" = "$EUID 700" ] \
+    || die "$APPLY_LOCK_DIR is not a directory of this account's own with mode 0700; nothing was changed"
+  exec 9>"$APPLY_LOCK_DIR/lock" && flock -w "$APPLY_LOCK_WAIT" 9 || die "another apply holds $APPLY_LOCK_DIR/lock; nothing was changed"
+  # The manifest, read once and whole under the lock: a row that cannot be read (a bad line after
+  # good ones included) changes nothing at all, and the rules' sweep and the rows' loop below read
+  # these same bytes.
+  MANIFEST_SNAP=$(rows) || die "the manifest $MANIFEST could not be read whole; nothing was changed"
+  # A list that is not there, or cannot be read, is not an empty one: read as one, every row below
+  # would lose its isolation and restart as its tier's shared account. Nothing changes until it
+  # reads; an empty file is how no row is isolated.
+  # Read once, whole: a read that fails stops apply, and every row's turn reads the same bytes, so a
+  # file replaced after the read changes nothing in this run. A file rewritten in place while it is
+  # read can still be read short, so an update that can overlap an apply replaces the list whole
+  # (written elsewhere, then renamed over it).
+  [ -f "$ISOLATED_FILE" ] && ISOLATED_SNAP=$(cat -- "$ISOLATED_FILE") \
+    || die "$ISOLATED_FILE is missing or cannot be read; nothing was changed (an empty file means no row is isolated)"
+  # The run accounts next, from that same read: a listed row's account and the broker's socket stand
+  # before any runner below can start and take a job, and a revoked row's commands are stopped
+  # whatever happens below. A runas row whose run account or broker is not ready is not enabled
+  # below (runas_ready). Its failure fails apply, after the rows' turns.
+  local runas_failed=0
+  local -a runas_ready=()
+  runas_accounts "$mode" || runas_failed=1
+  # The review door from the same read. A review row is enabled whether or not the door is ready:
+  # a fix that asks a door that is not there gets no review, and the fix lane then pushes nothing.
+  local review_failed=0
+  review_door "$mode" || review_failed=1
+  # Every rule the list no longer stands behind, from that same read, before any row's turn.
+  rules_sweep "$mode"
   while read -r name scope tier user dir labels rmode; do
     unit=$(unit_for "$name" "$scope" "$rmode" "$user")
+    seen+="$unit "
     case "$rmode" in
       ephemeral)
         # The template unit carries its slice and hardening; nothing to drop in.
@@ -385,8 +797,9 @@ reconcile() {  # reconcile <plan|apply> [--restart-idle]
         if [ "$user" = root ] && is_isolated "$name"; then
           log "  hold    $unit: a build row runs as root and cannot be isolated; take $name out of $ISOLATED_FILE"; continue
         fi
-        isolate_row "$mode" "$name" "$unit" "$user" "$dir" || continue
+        isolate_row "$mode" "$name" "$unit" "$user" "$dir" "$scope" || continue
         cpu_row "$mode" "$name" "$unit" "$dir" || continue
+        pending_restart "$unit" "$dir"
         # A row whose account changed runs under another template now. The old template's
         # instance of this name would keep minting the same registration into the same
         # directory, so it is retired first; with a job running it waits for the next apply,
@@ -406,7 +819,10 @@ reconcile() {  # reconcile <plan|apply> [--restart-idle]
         [ "$retire_wait" = 0 ] || continue
         # The registration token file depends on the scope (see gha-ephemeral-mint.sh).
         local envf
-        case "$(scope_kind "$scope")" in repo|pool) envf=/etc/askalf/gha-repo.env ;; *) envf=/etc/askalf/gha-org.env ;; esac
+        # The same defaults and override names as gha-ephemeral-mint.sh. The two run in different
+        # environments (a unit does not get apply's), so a custom path is set for apply and in the
+        # runner units' environment both.
+        case "$(scope_kind "$scope")" in repo|pool) envf="${GHA_REPO_ENV:-/etc/askalf/gha-repo.env}" ;; *) envf="${GHA_ORG_ENV:-/etc/askalf/gha-org.env}" ;; esac
         if [ ! -r "$envf" ]; then
           log "  hold    $unit: $envf not present, not enabling"; continue
         fi
@@ -414,6 +830,11 @@ reconcile() {  # reconcile <plan|apply> [--restart-idle]
         # crash-loop on the missing bind mount (status 226/NAMESPACE).
         if [ ! -d "$dir" ]; then
           log "  hold    $unit: $dir does not exist yet; run bootstrap, then apply"; continue
+        fi
+        # A runas row's runner is enabled only once its run account and the broker are ready
+        # (runas_accounts, above): its first job hands its commands to them.
+        if isolated_runas "$name" && ! runas_is_ready "$(isolated_account "$name")"; then
+          log "  hold    $unit: its run account or the run account broker is not ready (above), so it is not enabled now"; continue
         fi
         if systemctl is-enabled --quiet "$unit" 2>/dev/null; then
           log "  ok      $unit enabled"
@@ -438,7 +859,34 @@ reconcile() {  # reconcile <plan|apply> [--restart-idle]
             fi
           else
             log "  ENABLE  $unit"
-            [ "$mode" = apply ] && systemctl enable --now "$unit"
+            # Enable, then start, as two steps. An enable that fails has started nothing, so nothing is
+            # stopped (the unit may already be running, started by hand). A unit enabled that then
+            # does not start would read as done at the next apply (is-enabled), which would never
+            # start it, and its Restart=always could start it again meanwhile: the start and the
+            # enable are both undone (disable --now stops it, which cancels a pending restart), so the
+            # next apply takes the row from the start again. A pool row above is enabled and never
+            # started here.
+            if [ "$mode" = apply ]; then
+              if ! systemctl enable "$unit"; then
+                # Nothing of this unit is touched after it, the idle restart pass below included (a
+                # changed drop-in queued it), since it may be running, started by hand. Its queued
+                # restart is kept for a later apply: the drop-in is on disk by then, so nothing would
+                # queue it again, and once the enable and the start succeed a unit already running
+                # would go on as it was started (a start does not restart a running unit).
+                log "  ERR     $unit could not be enabled; nothing was started, stopped or restarted"
+                local -a keep=()
+                for q in "${to_restart[@]}"; do if [ "${q%%|*}" = "$unit" ]; then kept+=("$q"); else keep+=("$q"); fi; done
+                to_restart=("${keep[@]}")
+                failed=1
+              elif ! systemctl start "$unit"; then
+                if systemctl disable --now "$unit"; then
+                  log "  ERR     $unit did not start; it is stopped and its enable undone, so the next apply tries it again"
+                else
+                  log "  ERR     $unit did not start, and could not be stopped and disabled: run systemctl disable --now $unit"
+                fi
+                failed=1
+              fi
+            fi
           fi
         fi
         continue ;;
@@ -463,31 +911,51 @@ reconcile() {  # reconcile <plan|apply> [--restart-idle]
       changed=$((changed + 1))
       to_restart+=("$unit|$dir")
     fi
-  done < <(rows)
+    pending_restart "$unit" "$dir"
+  done < <([ -z "$MANIFEST_SNAP" ] || printf '%s\n' "$MANIFEST_SNAP")
 
-  if [ "$changed" -gt 0 ] && [ "$mode" = apply ]; then
-    systemd-analyze verify "$UNIT_DIR"/gha*.slice >/dev/null
-    systemctl daemon-reload
-    log "  daemon-reload ($changed drop-in(s) written)"
+  if [ "$mode" = apply ]; then
+    if [ "$changed" -gt 0 ]; then
+      systemd-analyze verify "$UNIT_DIR"/gha*.slice >/dev/null
+      systemctl daemon-reload
+      log "  daemon-reload ($changed drop-in(s) written)"
+    fi
+    local e u d f
     if [ "$restart" = "--restart-idle" ]; then
-      local e u d
       for e in "${to_restart[@]}"; do
         u=${e%%|*}; d=${e#*|}
         # A stopped unit (parked by gha-ondemand) reads the drop-in at its next start; restart would start it.
         if ! systemctl is-active --quiet "$u"; then
-          log "  later   $u: not running, takes the drop-in at its next start"
+          log "  later   $u: not running, takes the drop-in at its next start"; done_restart "$u"
         elif busy "$d"; then
-          log "  defer   $u: job running, restart later with: systemctl restart $u"
+          log "  defer   $u: job running; the next apply --restart-idle restarts it when it has none"; kept+=("$e")
+        elif systemctl restart "$u"; then
+          log "  restart $u"; done_restart "$u"
         else
-          systemctl restart "$u" && log "  restart $u"
+          log "  ERR     $u did not restart; the next apply --restart-idle tries it again"; kept+=("$e"); failed=1
         fi
       done
     else
-      log "  note: slices take effect at each unit's next restart (apply --restart-idle, or the runner's own self-update restart)"
+      kept+=("${to_restart[@]}")
+      [ "${#to_restart[@]}" = 0 ] || log "  note: slices take effect at each unit's next restart (apply --restart-idle restarts the ones queued here when they have no job, or the runner's own self-update restart)"
     fi
-  elif [ "$changed" -gt 0 ]; then
-    log "  plan: $changed drop-in(s) would be written; run: apply [--restart-idle]"
+    for e in "${kept[@]}"; do
+      keep_restart "${e%%|*}" "${e#*|}" || { log "  ERR     ${e%%|*}: its restart could not be kept for the next apply ($RESTART_PENDING)"; failed=1; }
+    done
+    # A unit no row names any more is not restarted by a later apply.
+    if [ -d "$RESTART_PENDING" ]; then
+      for f in "$RESTART_PENDING"/*; do
+        [ -e "$f" ] || continue
+        case "$seen" in *" ${f##*/} "*) ;; *) rm -f -- "$f" ;; esac
+      done
+    fi
+  elif [ "$changed" -gt 0 ] || [ "${#to_restart[@]}" -gt 0 ]; then
+    log "  plan: $changed drop-in(s) would be written and ${#to_restart[@]} unit(s) restarted; run: apply [--restart-idle]"
   fi
+  [ "$runas_failed" = 0 ] || log "  ERR     the run accounts' step failed (above)"
+  [ "$review_failed" = 0 ] || log "  ERR     the review door's step failed (above)"
+  [ "$failed" = 0 ] || log "  ERR     a runner could not be enabled, did not start or did not restart (above)"
+  { [ "$runas_failed" = 0 ] && [ "$review_failed" = 0 ] && [ "$failed" = 0 ]; } || { log "  ERR     apply failed"; return 1; }
 }
 
 # The CPU drop-ins alone. A row's window comes from its line's position in runners.cpu, so a line

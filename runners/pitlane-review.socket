@@ -1,0 +1,18 @@
+[Unit]
+Description=The review door's socket (docs/run-accounts.md)
+Documentation=file:///opt/askalf/pitlane-review.mjs
+
+# Only root and the gha-review-broker group connect: a row listed with `review` gets that group on its
+# runner (gha-runners-apply.sh). The broker still checks who is asking.
+[Socket]
+ListenStream=/run/pitlane-review/broker.sock
+SocketUser=root
+SocketGroup=gha-review-broker
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=16
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

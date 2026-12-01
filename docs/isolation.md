@@ -74,6 +74,27 @@ reason about and to audit.
   `/var/lib/gha/toolcache/<row>`, and a per-unit drop-in `20-isolated.conf` with `User=`, `Group=`,
   `SupplementaryGroups=<tier account>`, `ProtectProc=invisible`, the row's tool cache environment and
   its own `ReadWritePaths=`. A row taken off the list loses the drop-in. Plan mode shows each change.
+  A list that is missing or cannot be read stops apply before any row changes: read as an empty one,
+  it would take every row's isolation away. An empty file is how no row is isolated.
+- apply enables a runner that is not enabled yet and not a pool row, then starts it (a pool row is
+  enabled and parked, never started by apply: docs/pools.md). When that enable fails, apply starts,
+  stops and restarts nothing of that one unit (not even in the `--restart-idle` pass), keeps the
+  restart it was queued for for a later apply (below), and fails. The other rows still have their
+  turns, and what came before the enable in the row's own turn (a migration retiring the unit of its
+  old account) is not undone. When the start fails, apply undoes the enable and
+  fails, so the next apply takes the row from the start again instead of reading it as enabled and
+  done; the rollback also stops the unit, so its automatic restart does not start it meanwhile. If
+  the rollback fails, the log says so and names the command to run (`systemctl disable --now
+  <unit>`); if the unit is still enabled, the next apply reads it as enabled and does not retry it
+  until that is run. apply reads the list once, whole, before any row changes, and every row's turn
+  reads that one copy; a read that fails stops apply. A file rewritten in place during the read can
+  still be read short, so an update that can overlap an apply replaces the list whole: `install.sh`
+  writes each file beside its destination, sets its owner and mode, and renames it over the old one.
+- A restart apply queues and does not do (run without `--restart-idle`, a job running, an enable or a
+  restart that failed) is kept in `/run/gha-runners-apply/restart`, a file per unit, until an apply
+  with `--restart-idle` restarts the unit when it has no job, or finds it stopped (it then reads its
+  drop-ins at its next start). Without it, a unit whose drop-in is already on disk would not be queued
+  again, and a runner running from before would go on taking jobs as its old account.
 - The drop-in also sets `GHA_ROW_ACCOUNT=<account>` in the unit's environment. The mint step reads that
   variable and gives the instance directory, the JIT config and its checks to that account, so the
   account the files go to is always the account the unit runs as. The list itself is read only by
@@ -183,8 +204,9 @@ So each lane's key files have a group of their own, and only that lane's rows ar
 | Group | Files (`root:<group> 0640`) | Rows | Label |
 | --- | --- | --- | --- |
 | `gha-fix` | `fix-exec.env`, `fix-prompt.md` | the `<repo>-fix-e1` rows, one per repository that calls the fix workflow | `<repo>-fix` |
+| `gha-buildlane` | the build lane's key file (a model key for builds alone, capped by the day, and `FIX_RUN_VIA`) and its prompt | the `<repo>-buildlane-e1` rows, one per repository that calls the build workflow, each listed with `runas`: a build hands every command a ticket asks for to the row's run account (run-accounts.md) | `<repo>-buildlane` |
 | `gha-review` | `review-lane.env` | the review lane's row (`<repo>-review-e1`) | `<repo>-review` |
-| `gha-redline` | `redline.env`, `redline-prompt.md`, and the second lens's `redline-second.env`, `redline-second-prompt.md` | the `<repo>-redline-e<n>` rows and `oss-lane-redline-e1` | `redline` |
+| `gha-redline` | `redline.env`, `redline-prompt.md`, and the second lens's `redline-second.env`, `redline-second-prompt.md` | the `<repo>-redline-e<n>` rows and `oss-lane-redline-e1`; and the review door's account, `pitlane-review`, through its unit (run-accounts.md), no row | `redline` |
 | `gha-oss` | `oss-exec.env` | the OSS exec rows (`oss-1`, `oss-2`) | `oss` |
 | `gha-oss-read` | `oss-read.env` | the OSS read row (`oss-read-1`) | `oss-read` |
 | `gha-oss-write` | `oss-write.env` | the OSS write row (`oss-write-1`) | `oss-write` |
