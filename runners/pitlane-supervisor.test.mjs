@@ -1,7 +1,7 @@
 // node --test runners/pitlane-supervisor.test.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cpuWindows, hostNumbers, journalLine, metricsText, parseAffinity, parseHeldMark, parseIsolated, parsePinned, parseRowPinned, parseShow, parseStat, pauseMs, failuresByUnit, supervisedRows } from './pitlane-supervisor.mjs';
+import { cpuWindows, hostNumbers, journalLine, metricsText, parseAffinity, parseHeldMark, parseIsolated, parsePinned, parseRowPinned, parseShow, parseStat, pauseMs, failuresByUnit, scopeToken, supervisedRows } from './pitlane-supervisor.mjs';
 import { hostRowNames, ofHost } from './pitlane-waits.mjs';
 
 test('ticks start a cadence apart whatever the tick took; a tick past the cadence gets a short breath, not the next tick at once', () => {
@@ -230,4 +230,18 @@ test('parseAffinity: systemctl show CPUAffinity ranges and lists to sorted CPU n
   assert.deepEqual(parseAffinity(undefined), []);
   assert.deepEqual(parseShow('ActiveState=active\nCPUAffinity=0-1 6-7\n').cpuAffinity, [0, 1, 6, 7]);
   assert.deepEqual(parseShow('ActiveState=active\n').cpuAffinity, []);
+});
+
+test('a scope\'s registrations are read with the runner App\'s token, the mint step\'s ask for that scope, before the token file', async () => {
+  const asked = [];
+  const app = async (owner, { ask }) => { asked.push([owner, ...ask].join(' ')); return owner === 'sprayberry-code' || owner === 'askalf' ? `app:${owner}` : ''; };
+  const file = () => 'file';
+  assert.equal(await scopeToken('askalf/dario', { app, file }), 'app:askalf');
+  assert.equal(await scopeToken('org:sprayberry-code', { app, file }), 'app:sprayberry-code');
+  assert.deepEqual(asked, ['askalf dario administration=write', 'sprayberry-code - organization_self_hosted_runners=write']);
+  assert.equal(await scopeToken('other/repo', { app, file }), 'file', 'an owner the App has no token for falls back to the token file');
+  assert.equal(await scopeToken('other/repo', { app, file: () => '' }), '', 'neither: no token, and that scope is not checked');
+  let read = 0;
+  await scopeToken('askalf/ci', { app, file: () => { read += 1; return 'file'; } });
+  assert.equal(read, 0, 'the token file is not read when the App answered');
 });
