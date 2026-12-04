@@ -53,6 +53,12 @@ jobs:
     with:
       redline-ref: cd7af9920bfecf4e5d2e6016f6af6b9a336d97a6
       runner-label: redline
+      # A second lens: once the review approves a head, the same job runs a second review as this
+      # account, with the narrower rubric the runner supplies for it. A pull request that only moves
+      # Redline pins forward is approved there without a model read, and a re-run can reuse this
+      # account's standing verdict for the head. It never changes this job's result;
+      # redline-post.yml posts its verdict.
+      second-reviewer-login: sprayberry-secondread
       pr: ${{ inputs.pr }}
       head: ${{ inputs.head }}
       reread: ${{ inputs.reread == true }}
