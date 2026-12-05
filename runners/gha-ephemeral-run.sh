@@ -29,7 +29,7 @@ fail() { log "$*"; sleep 30; exit 1; }
 # The path is fixed by name, not taken from the file: the unit's WorkingDirectory is the same path.
 ROWFILE="$POOL_ROOT/$NAME/.row"
 [ -f "$ROWFILE" ] && [ ! -L "$ROWFILE" ] && [ -r "$ROWFILE" ] || fail "no row file $ROWFILE (mint step did not run?)"
-read -r dir labels _ <"$ROWFILE" || true
+read -r dir labels row_scope row_target row_default _ <"$ROWFILE" || true
 [ "$dir" = "$POOL_ROOT/$NAME" ] && [ -n "$labels" ] || fail "row file $ROWFILE is malformed"
 cd "$dir" 2>/dev/null || fail "cannot enter $dir (mint step did not run?)"
 [ -x bin/Runner.Listener ] && [ ! -L bin ] || fail "no runner laid out in $dir (mint step did not run?)"
@@ -71,8 +71,47 @@ guard="${PITLANE_BUILD_GUARD:-/opt/askalf/pitlane-build-guard.sh}"
 # process, not the drop-in's: an account in the key file's group whose row names no rule starts no
 # listener, and neither does one whose groups cannot be read.
 key_group="${PITLANE_KEY_GROUP:-gha-buildlane}"
+# A Redline row (its labels include redline, any case, or this account is in the review keys' group,
+# as the system gives it its groups) runs only its review's dispatch. It is decided first, for every
+# account: such a row never runs as root, and it starts no listener (its registration, minted already,
+# stays offline) unless its rule is its repository's redline.yml, whatever apply did or did not
+# write. The one exception is an org registration (the mint step's scope and target, .row's third
+# and fourth fields) for the org its drop-in names as a known one (PITLANE_REDLINE_UNGUARDED=<org>,
+# gha-runners-apply.sh).
+redline_group="${PITLANE_REDLINE_GROUP:-gha-redline}"
+# A lookup that fails can still print the groups it found: its status decides, root's too.
+my_groups=$(id -Gn) || fail "this account's groups could not be read, so whether it reads the build lane's key file or the review's keys is not known: it starts no listener"
+redline_row="" meta_member=""
+case " $my_groups " in *" $redline_group "*) redline_row="this account is in $redline_group, which reads the review's keys" ;; esac
+# The metadata token's group (the job-start guard's lookup) makes a Redline row too, and one that never
+# runs without its rule: the org exception is not for it.
+case " $my_groups " in *" ${PITLANE_REDLINE_META_GROUP:-gha-redline-meta} "*)
+  meta_member=1; redline_row=${redline_row:-"this account is in ${PITLANE_REDLINE_META_GROUP:-gha-redline-meta}, which reads the metadata token"} ;; esac
+case ",$(printf '%s' "$labels" | tr '[:upper:]' '[:lower:]')," in *,redline,*) redline_row=${redline_row:-"this row is labelled redline"} ;; esac
+# The job-start guard reads this too, so the rule that admits a job is held to redline.yml as well.
+unset PITLANE_REDLINE_RULE
+if [ -n "$redline_row" ]; then export PITLANE_REDLINE_ROW=1; else unset PITLANE_REDLINE_ROW; fi
+if [ -n "$redline_row" ]; then
+  [ "$(id -u)" != 0 ] || fail "$redline_row, and it runs as root, which a Redline row never does: it starts no listener"
+  # An account that also reads the build lane's key file would give a review both sets of keys.
+  case " $my_groups " in *" $key_group "*) fail "$redline_row, and this account is also in $key_group: it starts no listener" ;; esac
+  if [ -n "${PITLANE_ROW_ALLOW_FILE+x}" ]; then
+    # The rule admits one repository's review, so this registration must be that repository's: a row
+    # whose scope changed since its rule was written (its next mint reads the new manifest) starts nothing.
+    rule_repo="" rule_branch="" rule_wf=""
+    { read -r rule_repo rule_branch rule_wf _ <"$PITLANE_ROW_ALLOW_FILE"; } 2>/dev/null || { rule_repo=""; rule_branch=""; rule_wf=""; }
+    [ "$rule_wf" = redline.yml ] || fail "$redline_row, and its rule $PITLANE_ROW_ALLOW_FILE is not its repository's redline.yml: it starts no listener"
+    [ "${row_scope:-}" = repo ] && [ -n "$rule_repo" ] && [ "${row_target:-}" = "$rule_repo" ]       || fail "$redline_row, and this registration (${row_scope:-?} ${row_target:-?}) is not the repository its rule names: it starts no listener"
+    # And the branch its repository has as default now (the mint step asked GitHub this cycle).
+    [ -n "$rule_branch" ] && [ "${row_default:--}" != - ] && [ "$rule_branch" = "$row_default" ] \
+      || fail "$redline_row, and its rule's branch (${rule_branch:-?}) is not its repository's default branch (${row_default:--}): it starts no listener"
+    # The job-start guard admits only this verified rule.
+    export PITLANE_REDLINE_RULE="$rule_repo $rule_branch $rule_wf"
+  elif [ -n "$meta_member" ] || ! { [ -n "${PITLANE_REDLINE_UNGUARDED:-}" ] && [ "${row_scope:-}" = org ] && [ "${row_target:-}" = "$PITLANE_REDLINE_UNGUARDED" ]; }; then
+    fail "$redline_row, and its row names no workflow rule: it starts no listener"
+  fi
+fi
 if [ "$(id -u)" != 0 ] && [ -z "${PITLANE_ROW_ALLOW_FILE+x}" ]; then
-  my_groups=$(id -Gn) || fail "this account's groups could not be read, so whether it reads the build lane's key file is not known: it starts no listener"
   case " $my_groups " in
     *" $key_group "*) fail "this account is in $key_group, which reads the build lane's key file, and its row names no workflow rule: it starts no listener" ;;
   esac

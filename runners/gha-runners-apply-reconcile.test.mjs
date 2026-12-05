@@ -75,10 +75,12 @@ case "$1" in
   restart) [ -e '${bin}/systemctl-restart-fails' ] && exit 1; exit 0 ;;
   start) grep -qxF -- "$u" '${root}/startfail' 2>/dev/null && { printf '%s\\n' "$u" >> '${root}/restarting'; exit 1; }; grep -qxF -- "$u" '${root}/active' || printf '%s\\n' "$u" >> '${root}/active'; exit 0 ;;
   show) echo 0; exit 0 ;;
+  list-units) [ -f '${root}/listfail' ] && exit 1; [ -f '${root}/listunits' ] || exit 0; while read -r lu lrest; do [[ "$lu" == $u ]] && echo "$lu $lrest"; done < '${root}/listunits'; exit 0 ;;
 esac
 exit 0
 `, { mode: 0o755 });
-  writeFileSync(join(bin, 'id'), `#!/usr/bin/env bash\ngrep -qx -- "\${@: -1}" '${root}/users' || exit 1\necho 2000\n`, { mode: 0o755 });
+  // id -Gn, with root/idgnfail, prints what it found and still fails, as it does on a group it cannot resolve.
+  writeFileSync(join(bin, 'id'), `#!/usr/bin/env bash\ngrep -qx -- "\${@: -1}" '${root}/users' || exit 1\necho 2000\n[ "$1" = -Gn ] && [ -e '${root}/idgnfail' ] && exit 1\nexit 0\n`, { mode: 0o755 });
   for (const n of ['useradd', 'groupadd', 'systemd-analyze']) writeFileSync(join(bin, n), `${logs(n)}exit 0\n`, { mode: 0o755 });
   // chown: logs; for a rule's temporary file (.<row>.XXXXXX in the rules directory), records the
   // group it gives as that row's, which the stand-in stat then reports.
@@ -357,7 +359,7 @@ test('one apply takes away the rule of a row taken off both lists, and of a row 
   h.write('isolated', `${ROW2} groups=gha-buildlane\n`);
   const r = h.apply();
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /RULE- {3}\S+\/retired-e1: retired-e1 is no longer a build-lane row/);
+  assert.match(r.stdout, /RULE- {3}\S+\/retired-e1: retired-e1 no longer has a workflow rule in the lists/);
   assert.ok(!existsSync(join(h.root, 'rules', 'retired-e1')), 'the retired row\'s rule is gone');
   assert.ok(!existsSync(join(h.root, 'rules', '.retired-e1.Ab12Cd')), 'and the stray temporary file');
   assert.equal(readFileSync(join(h.root, 'rules', ROW2), 'utf8'), 'askalf/web main redline-build.yml\n', 'the build-lane row keeps a rule, its own');
@@ -366,6 +368,187 @@ test('one apply takes away the rule of a row taken off both lists, and of a row 
   const stuck = h.apply();
   assert.equal(stuck.status, 1);
   assert.match(stuck.stdout, /ERR {5}\S+rules: its workflow rule \S+\/stuck-e1 could not be removed/);
+});
+
+test("a Redline row gets its repository's redline.yml on its dispatch= branch as its one job; one apply cannot give a rule fails apply, keeps its drop-in naming the missing rule, and stops nothing", posixOnly, (t) => {
+  const h = host(t);
+  mkdirSync(join(h.root, 'rules'));
+  const manifest = readFileSync(join(h.root, 'manifest'), 'utf8');
+  const redline = manifest.replace('self-hosted,web-exec ephemeral', 'self-hosted,Linux,X64,Redline ephemeral');
+  h.write('manifest', redline);
+  h.write('users', `gha-oss\ngx-${ROW2}\n`);
+  const dropin = () => readFileSync(join(h.root, 'units', `${UNIT2}.d`, '20-isolated.conf'), 'utf8');
+  const allow = `Environment=PITLANE_ROW_ALLOW_FILE=${join(h.root, 'rules', ROW2)}\n`;
+  const failed = (r, why, label) => {
+    assert.equal(r.status, 1, label);
+    assert.match(r.stdout, why, label);
+    assert.match(r.stdout, /ERR     \S+: .*its listener runs no job until that is fixed/, label);
+    assert.ok(!existsSync(join(h.root, 'rules', ROW2)), `${label}: no rule`);
+  };
+  // Without the word, from a serving unit: apply fails, writes the drop-in naming the missing rule,
+  // and stops nothing (the listener's own check keeps it from a job).
+  h.write('enabled', `${UNIT2}\n`);
+  h.write('active', `${UNIT2}\n`);
+  h.write('isolated', `${ROW2} groups=gha-redline\n`);
+  const mark = h.calls().length;
+  failed(h.apply(), /a Redline row needs dispatch=/, 'no word');
+  assert.ok(dropin().includes(allow), dropin());
+  assert.doesNotMatch(h.calls().slice(mark), /systemctl (disable|stop) /, 'apply stops nothing');
+  // In the keys' group without the label: the same.
+  h.write('manifest', manifest);
+  failed(h.apply(), /a Redline row needs dispatch=/, 'group, no label');
+  // Unlabelled, groups=none, but its own account is in the keys' group on the host (the stand-in id
+  // gives every known account the group 2000, made the keys' group here): a Redline row too.
+  h.write('isolated', `${ROW2} groups=none\n`);
+  failed(h.apply('REDLINE_GROUP=2000'), /a Redline row needs dispatch=/, 'its account in the group');
+  h.write('isolated', `${ROW2} groups=none dispatch=main\n`);
+  // (The other row's tier account is in that group too here, so only this row's own line is read.)
+  assert.ok(!h.apply('REDLINE_GROUP=2000').stdout.includes(`ERR     ${UNIT2}`), 'and its word is taken');
+  assert.equal(readFileSync(join(h.root, 'rules', ROW2), 'utf8'), 'askalf/web main redline.yml\n');
+  h.write('manifest', redline);
+  // Its account also in the build lane's key group (the stand-in id's 2000, made that group here): no rule.
+  h.write('isolated', `${ROW2} groups=gha-redline dispatch=master\n`);
+  failed(h.apply('BUILDLANE_GROUP=2000'), /its account gx-web-exec-e1 is in 2000/, 'both key groups');
+  // A group lookup that prints and fails: no rule either.
+  writeFileSync(join(h.root, 'idgnfail'), '');
+  failed(h.apply(), /the groups of its account gx-web-exec-e1 cannot be read/, 'a failed lookup');
+  rmSync(join(h.root, 'idgnfail'));
+  // The word: its one rule, the drop-in names it.
+  h.write('isolated', `${ROW2} groups=gha-redline dispatch=master\n`);
+  const r = h.apply();
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(readFileSync(join(h.root, 'rules', ROW2), 'utf8'), 'askalf/web master redline.yml\n');
+  assert.ok(dropin().includes(allow), dropin());
+  // The metadata token's group, beside the keys' group, on a row with its rule only.
+  assert.match(dropin(), /^SupplementaryGroups=gha-redline gha-redline-meta$/m);
+  const again = h.apply();
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  assert.doesNotMatch(again.stdout, /RULE|ERR/, 'a second apply leaves the rule as it is');
+  // A rule changed under an unchanged drop-in (a new default branch) restarts the idle row, so its
+  // listener verifies the new rule.
+  // Clear any restart an earlier apply left pending, so only the rule change can queue one.
+  assert.equal(h.apply('', '--restart-idle').status, 0);
+  const before = h.calls().length;
+  h.write('isolated', `${ROW2} groups=gha-redline dispatch=main\n`);
+  const moved = h.apply('', '--restart-idle');
+  assert.equal(moved.status, 0, moved.stdout);
+  assert.equal(readFileSync(join(h.root, 'rules', ROW2), 'utf8'), 'askalf/web main redline.yml\n');
+  assert.match(h.calls().slice(before), new RegExp(`systemctl restart ${UNIT2.replace(/[.@]/g, (c) => '\\' + c)}`));
+  // And with no change, no restart.
+  const still = h.calls().length;
+  assert.equal(h.apply('', '--restart-idle').status, 0);
+  assert.doesNotMatch(h.calls().slice(still), new RegExp(`systemctl restart ${UNIT2.replace(/[.@]/g, (c) => '\\' + c)}`));
+  h.write('isolated', `${ROW2} groups=gha-redline dispatch=master\n`);
+  assert.equal(h.apply().status, 0);
+  // A word apply cannot read, from the guarded row: the rule goes, the drop-in still names it.
+  for (const [words, why] of [
+    ['dispatch=', /dispatch= is not a branch name/],
+    ['dispatch=master dispatch=main', /dispatch= is given 2 times/],
+    ['dispatch=main..old', /dispatch=main\.\.old is not a branch name/],
+    ['dispatch=release//2026', /is not a branch name/],
+    ['dispatch=HEAD', /is not a branch name/],
+    ['dispatch=-main', /is not a branch name/],
+  ]) {
+    h.write('isolated', `${ROW2} groups=gha-redline dispatch=master\n`);
+    assert.equal(h.apply().status, 0, words);
+    h.write('isolated', `${ROW2} groups=gha-redline ${words}\n`);
+    failed(h.apply(), why, words);
+    assert.ok(dropin().includes(allow), `the drop-in still names the rule (${words})`);
+  }
+  // A branch git takes that starts with an underscore is a branch.
+  h.write('isolated', `${ROW2} groups=gha-redline dispatch=_release/2026\n`);
+  assert.equal(h.apply().status, 0);
+  assert.equal(readFileSync(join(h.root, 'rules', ROW2), 'utf8'), 'askalf/web _release/2026 redline.yml\n');
+  // A rule that cannot be written (the rules directory is a file here) fails apply.
+  rmSync(join(h.root, 'rules'), { recursive: true });
+  writeFileSync(join(h.root, 'rules'), '');
+  h.write('isolated', `${ROW2} groups=gha-redline dispatch=main\n`);
+  const nowrite = h.apply();
+  assert.equal(nowrite.status, 1, nowrite.stdout);
+  assert.match(nowrite.stdout, /hold    \S+: its workflow rule \S+ could not be written/);
+  rmSync(join(h.root, 'rules'));
+  mkdirSync(join(h.root, 'rules'));
+  // A template it finds missing fails apply for a Redline row too.
+  rmSync(join(h.root, 'units', 'gha-ephemeral@.service'));
+  const notmpl = h.apply();
+  assert.equal(notmpl.status, 1, notmpl.stdout);
+  assert.match(notmpl.stdout, /MISSING template/);
+  writeFileSync(join(h.root, 'units', 'gha-ephemeral@.service'), '# template\n');
+  // Not a Redline row, a build-lane row, and an org row with the word.
+  h.write('manifest', manifest);
+  h.write('isolated', `${ROW2} groups=none dispatch=main\n`);
+  failed(h.apply(), /dispatch= is for a Redline row/, 'no label, no group');
+  h.write('manifest', redline);
+  h.write('isolated', `${ROW2} groups=gha-buildlane dispatch=main\n`);
+  failed(h.apply(), /a Redline row is given gha-buildlane/, 'build lane');
+  const org = redline.replace(`${ROW2} repo:askalf/web`, `${ROW2} org:askalf`);
+  h.write('manifest', org);
+  h.write('isolated', `${ROW2} groups=gha-redline dispatch=main\n`);
+  failed(h.apply(), /a dispatch= row needs its repo: scope/, 'org row');
+  // An org row without the word fails unless REDLINE_UNGUARDED_ROWS names it; then its drop-in marks
+  // it. A repo row or a pool row named there still fails.
+  h.write('isolated', `${ROW2} groups=gha-redline\n`);
+  failed(h.apply(), /a Redline row needs dispatch=/, 'org row, not named');
+  // The list names the row with its one org: the same row moved to another org is not the exception.
+  failed(h.apply(`REDLINE_UNGUARDED_ROWS='${ROW2}:other-org'`), /a Redline row needs dispatch=/, 'named row, another org');
+  const named = h.apply(`REDLINE_UNGUARDED_ROWS='${ROW2}:askalf'`);
+  assert.equal(named.status, 0, named.stdout);
+  assert.ok(dropin().includes('Environment=PITLANE_REDLINE_UNGUARDED=askalf\n'), dropin());
+  assert.doesNotMatch(dropin(), /gha-redline-meta/, 'the org exception cannot read the metadata token');
+  // Never on a build-lane or runas row.
+  h.write('isolated', `${ROW2} groups=gha-buildlane\n`);
+  failed(h.apply(`REDLINE_UNGUARDED_ROWS='${ROW2}:askalf'`), /a Redline row is given gha-buildlane|is never a build-lane or runas row/, 'named org row, build lane');
+  h.write('isolated', `${ROW2} groups=gha-redline\n`);
+  // The named org row with its account in the build lane's key group: no mark.
+  failed(h.apply(`REDLINE_UNGUARDED_ROWS='${ROW2}:askalf' BUILDLANE_GROUP=2000`), /its account gx-web-exec-e1 is in 2000/, 'named org row, both key groups');
+  // Nor one whose account is in the metadata token's group (the stand-in id's 2000 made that group).
+  failed(h.apply(`REDLINE_UNGUARDED_ROWS='${ROW2}:askalf' REDLINE_META_GROUP=2000`), /never has an account in 2000/, 'named org row, metadata group');
+  for (const [label, text] of [['repo row, named', redline], ['pool row, named', redline.replace(`${ROW2} repo:askalf/web`, `${ROW2} pool:askalf`)]]) {
+    h.write('manifest', text);
+    failed(h.apply(`REDLINE_UNGUARDED_ROWS='${ROW2}:askalf'`), /a Redline row needs dispatch=/, label);
+  }
+  // The named org row must be isolated: its mark is in its drop-in.
+  h.write('manifest', org);
+  h.write('isolated', '');
+  failed(h.apply(`REDLINE_UNGUARDED_ROWS='${ROW2}:askalf'`), /a Redline row needs dispatch=/, 'named org row, not isolated');
+  // An ephemeral row whose persistent service is still installed is not reconciled, and apply fails.
+  h.write('manifest', redline);
+  h.write('isolated', `${ROW2} groups=gha-redline dispatch=main\n`);
+  const PERSIST = 'actions.runner.askalf-web.web-exec-e1.service';
+  writeFileSync(join(h.root, 'units', PERSIST), '# persistent\n');
+  const persisted = h.apply();
+  assert.equal(persisted.status, 1, persisted.stdout);
+  assert.match(persisted.stdout, /ERR     \S+: its persistent runner service is still installed \( actions\.runner\.askalf-web\.web-exec-e1\.service \); remove it/);
+  rmSync(join(h.root, 'units', PERSIST));
+  // Its unit file gone but its listener still running: still held. Once it is dead, the row goes on.
+  h.write('listunits', `${PERSIST} loaded active running GitHub runner\n`);
+  const live = h.apply();
+  assert.equal(live.status, 1, live.stdout);
+  assert.match(live.stdout, /its persistent runner service is still installed \( actions\.runner\.askalf-web\.web-exec-e1\.service \(running\) \)/);
+  h.write('listunits', `${PERSIST} not-found inactive dead GitHub runner\n`);
+  assert.doesNotMatch(h.apply().stdout, /persistent runner service/, 'a dead unit no longer holds the row');
+  rmSync(join(h.root, 'listunits'));
+  // A manager that cannot list its units holds the row too.
+  writeFileSync(join(h.root, 'listfail'), '');
+  const nolist = h.apply();
+  assert.equal(nolist.status, 1, nolist.stdout);
+  assert.match(nolist.stdout, /systemd could not list its units/);
+  rmSync(join(h.root, 'listfail'));
+  // A managed Redline row: apply fails and does not reconcile it (its persistent service is left as it is).
+  h.write('manifest', redline.replace(/(self-hosted,Linux,X64,Redline) ephemeral/, '$1 managed'));
+  h.write('isolated', `${ROW2} groups=gha-redline dispatch=main\n`);
+  const managed = h.apply();
+  assert.equal(managed.status, 1, managed.stdout);
+  assert.match(managed.stdout, /ERR     \S+: a Redline row runs only as an ephemeral row; take it out of the manifest or make it ephemeral/);
+  // register configures no Redline row, before anything is set up.
+  const reg = h.apply(`register '${ROW2}' </dev/null`);
+  assert.notEqual(reg.status, 0);
+  assert.match(reg.stdout + reg.stderr, /is a Redline row, which runs only as an ephemeral row; register configures none/);
+  // Nor a managed row without the label whose account is in the metadata token's group alone.
+  h.write('manifest', manifest.replace(/(self-hosted,web-exec) ephemeral/, '$1 managed'));
+  const regMeta = h.apply(`REDLINE_META_GROUP=2000; register '${ROW2}' </dev/null`);
+  assert.notEqual(regMeta.status, 0);
+  assert.match(regMeta.stdout + regMeta.stderr, /is a Redline row, which runs only as an ephemeral row; register configures none/);
 });
 
 test('a live build-lane row loses its rule when its scope stops being one repository, or its manifest line goes, and keeps it while both lists still give it', posixOnly, (t) => {
@@ -390,7 +573,7 @@ test('a live build-lane row loses its rule when its scope stops being one reposi
   const manifest = readFileSync(join(h.root, 'manifest'), 'utf8');
   h.write('manifest', manifest.replace(`${ROW2} repo:askalf/web`, `${ROW2} org:askalf`));
   const scoped = h.apply();
-  assert.match(scoped.stdout, /RULE- {3}\S+\/web-exec-e1: web-exec-e1 is no longer a build-lane row[\s\S]*hold {4}\S+: a build-lane row needs its repo: scope/);
+  assert.match(scoped.stdout, /RULE- {3}\S+\/web-exec-e1: web-exec-e1 no longer has a workflow rule in the lists[\s\S]*hold {4}\S+: a build-lane row needs its repo: scope/);
   assert.ok(!existsSync(join(h.root, 'rules', ROW2)));
   // Back on its repository, then off the manifest alone: the rule goes again.
   h.write('manifest', manifest);
@@ -398,7 +581,7 @@ test('a live build-lane row loses its rule when its scope stops being one reposi
   assert.ok(existsSync(join(h.root, 'rules', ROW2)));
   h.write('manifest', manifest.split('\n').filter((l) => !l.startsWith(`${ROW2} `)).join('\n'));
   const dropped = h.apply();
-  assert.match(dropped.stdout, /RULE- {3}\S+\/web-exec-e1: web-exec-e1 is no longer a build-lane row/);
+  assert.match(dropped.stdout, /RULE- {3}\S+\/web-exec-e1: web-exec-e1 no longer has a workflow rule in the lists/);
   assert.ok(!existsSync(join(h.root, 'rules', ROW2)));
   // A rule of another repository than the lists give: taken away, then written as theirs.
   h.write('manifest', manifest);

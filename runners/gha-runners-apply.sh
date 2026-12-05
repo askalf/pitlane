@@ -154,6 +154,13 @@ pool_of() {  # pool_of <user> -> exec | read | write | redline | first-party | b
   esac
 }
 # Every ephemeral template, so a row that moved to another account can retire its old unit.
+# The review's keys are this group's (redline.env and the lens files). A Redline row runs only its
+# review's dispatch (dispatch_rule; the listener, gha-ephemeral-run.sh, enforces it at every start), but
+# the rows of a whole org named here, each as <row>:<org>, the one org it is for: a row whose manifest
+# names another org is not the exception (docs/isolation.md).
+REDLINE_GROUP="${GHA_REDLINE_GROUP:-gha-redline}"
+REDLINE_UNGUARDED_ROWS="${GHA_REDLINE_UNGUARDED_ROWS-oss-lane-redline-e1:sprayberry-code}"
+REDLINE_META_GROUP="${GHA_REDLINE_META_GROUP:-gha-redline-meta}"
 EPHEMERAL_TEMPLATES="gha-ephemeral@ gha-ephemeral-read@ gha-ephemeral-write@ gha-ephemeral-redline@ gha-ephemeral-first-party@ gha-ephemeral-build@"
 template_for() {  # template_for <user> -> unit template name without the instance
   case "$(pool_of "$1")" in
@@ -216,6 +223,109 @@ isolated_groups() {  # isolated_groups <row> -> its whole groups= word, or empty
 # A row's account is gx-<row>, or the `account=` word's value where the name would be over useradd's 32
 # characters (gx-acme-marketing-site-redline-e1 is 33). isolate_row holds a row whose value is not a
 # gx- name or is also another listed row's account.
+isolated_dispatch() {  # isolated_dispatch <row> -> the branch its dispatch= word names, or empty
+  # A Redline row listed with dispatch=<branch> runs only the workflow_dispatch of its repository's
+  # redline.yml on that branch: the job-start guard refuses every other job before its first step.
+  isolated_text | sed 's/[[:space:]]*#.*$//' | awk -v n="$1" '$1 == n && v == "" { for (i = 2; i <= NF; i++) if ($i ~ /^dispatch=/) { v = substr($i, 10); break } } END { if (v != "") print v }' || true
+}
+isolated_dispatch_words() {  # isolated_dispatch_words <row> -> how many dispatch= words its line has
+  isolated_text | sed 's/[[:space:]]*#.*$//' | awk -v n="$1" '$1 == n { for (i = 2; i <= NF; i++) if ($i ~ /^dispatch=/) c++ } END { print c + 0 }'
+}
+
+valid_branch() {  # valid_branch <name>: the guard's rule characters, and a branch name git itself takes
+  printf '%s' "$1" | grep -Eqx '[A-Za-z0-9._/-]+' || return 1
+  # git branch refuses these two; check-ref-format takes them.
+  case "$1" in -*|HEAD) return 1 ;; esac
+  # No git, no answer: the row is refused rather than given a rule no dispatch could match.
+  git check-ref-format "refs/heads/$1" >/dev/null 2>&1
+}
+# The one decision on a row's guard, which reconcile, the sweep (rule_line) and isolate_row share.
+# dispatch_rule <row> <manifest text>: status 0 and `<owner/repo> <branch> redline.yml` for a row it
+# describes; status 2 and nothing for a row that needs no guard; status 3 and nothing for an org row
+# named in REDLINE_UNGUARDED_ROWS with no word; status 1 and the reason for any other row: apply fails,
+# and the listener starts no job there (gha-ephemeral-run.sh). A Redline row (labelled redline, or
+# whose unit gets the keys' group: an isolated ephemeral row's groups= word, none for none, else its
+# tier account's) needs the word. This decides the rule apply writes; the listener's own check, on the
+# groups and labels it really has, is what stops a job.
+# redline_fields <row> <user> <labels> <mode>: status 0 for a Redline row: labelled redline (runner
+# labels match ignoring case), or its service gets the keys' group. An isolated ephemeral row's unit
+# runs as its own account with its groups= word (none for none, else its tier account's) and that
+# account's own groups on the host; any other row's service runs as the manifest's account, with its
+# groups on the host. An account that exists but whose groups cannot be read counts as in the group.
+redline_fields() {
+  local g eff=$2 acct
+  printf ',%s,' "$3" | tr '[:upper:]' '[:lower:]' | grep -q ',redline,' && return 0
+  if [ "$4" = ephemeral ] && is_isolated "$1"; then
+    g=$(isolated_groups "$1")
+    case "$g" in '') ;; groups=none) eff="" ;; *) eff=${g#groups=} ;; esac
+    [ -z "$eff" ] || [ "$eff" != "$REDLINE_GROUP" ] || return 0
+    acct=$(isolated_account "$1")
+    id "$acct" >/dev/null 2>&1 || return 1
+    g=$(id -Gn "$acct" 2>/dev/null) || return 0
+    case " $g " in *" $REDLINE_GROUP "*|*" $REDLINE_META_GROUP "*) return 0 ;; esac
+    return 1
+  fi
+  [ "$eff" != "$REDLINE_GROUP" ] || return 0
+  id "$eff" >/dev/null 2>&1 || return 1
+  g=$(id -Gn "$eff" 2>/dev/null) || return 0
+  case " $g " in *" $REDLINE_GROUP "*|*" $REDLINE_META_GROUP "*) return 0 ;; esac
+  return 1
+}
+redline_row_of() {  # redline_row_of <row> <manifest text>: redline_fields on the row's manifest line
+  local row scope user labels rmode
+  row=$(printf '%s\n' "$2" | awk -v n="$1" '$1 == n { print $2, $4, $6, $7; exit }')
+  read -r scope user labels rmode <<<"$row"
+  [ -n "$rmode" ] || return 1
+  redline_fields "$1" "$user" "$labels" "$rmode"
+}
+dispatch_rule() {
+  local n branch row scope user labels rmode repo red=0 acct ag
+  row=$(printf '%s\n' "$2" | awk -v n="$1" '$1 == n { print $2, $4, $6, $7; exit }')
+  read -r scope user labels rmode <<<"$row"
+  ! redline_row_of "$1" "$2" || red=1
+  # An account also in the build lane's key group would give a review both sets of keys (its listener
+  # refuses it too, gha-ephemeral-run.sh).
+  if [ "$red" = 1 ] && is_isolated "$1"; then
+    [ "$(isolated_groups "$1")" != "groups=${BUILDLANE_GROUP:-gha-buildlane}" ] || { printf 'a Redline row is given %s' "${BUILDLANE_GROUP:-gha-buildlane}"; return 1; }
+    acct=$(isolated_account "$1")
+    if id "$acct" >/dev/null 2>&1; then
+      # The lookup's own status first: one that fails can still print the groups it found.
+      ag=$(id -Gn "$acct" 2>/dev/null) || { printf 'the groups of its account %s cannot be read' "$acct"; return 1; }
+      case " $ag " in
+        *" ${BUILDLANE_GROUP:-gha-buildlane} "*) printf 'its account %s is in %s' "$acct" "${BUILDLANE_GROUP:-gha-buildlane}"; return 1 ;;
+      esac
+    fi
+  fi
+  n=$(isolated_dispatch_words "$1")
+  if [ "$n" = 0 ]; then
+    [ "$red" = 1 ] || return 2
+    # The exception's mark (its org) is in its isolated drop-in, so it must be an isolated row, and never
+    # one the list gives the build lane's key group or the run account broker.
+    case " $REDLINE_UNGUARDED_ROWS " in *" $1:${scope#org:} "*)
+      if [ "${scope%%:*}" = org ] && [ "$rmode" = ephemeral ] && is_isolated "$1"; then
+        ! isolated_keyrow "$1" || { printf 'a row in REDLINE_UNGUARDED_ROWS is never a build-lane or runas row'; return 1; }
+        # Nor one whose account reads the metadata token: its listener refuses it the exception.
+        acct=$(isolated_account "$1")
+        if id "$acct" >/dev/null 2>&1; then
+          ag=$(id -Gn "$acct" 2>/dev/null) || { printf 'the groups of its account %s cannot be read' "$acct"; return 1; }
+          case " $ag " in *" $REDLINE_META_GROUP "*) printf 'a row in REDLINE_UNGUARDED_ROWS never has an account in %s' "$REDLINE_META_GROUP"; return 1 ;; esac
+        fi
+        printf '%s' "${scope#org:}" | grep -Eqx '[A-Za-z0-9-]+' && return 3
+      fi ;;
+    esac
+    printf 'a Redline row needs dispatch=<its default branch> (only an ephemeral, isolated org row named in REDLINE_UNGUARDED_ROWS runs without one)'; return 1
+  fi
+  [ "$n" = 1 ] || { printf 'dispatch= is given %s times' "$n"; return 1; }
+  branch=$(isolated_dispatch "$1")
+  valid_branch "$branch" || { printf 'dispatch=%s is not a branch name' "$branch"; return 1; }
+  if isolated_keyrow "$1"; then printf 'dispatch= is on a build-lane row, which runs only the build lane'"'"'s workflow'; return 1; fi
+  repo=${scope#repo:}
+  { [ "$scope" != "$repo" ] && printf '%s' "$repo" | grep -Eqx '[A-Za-z0-9-]+/[A-Za-z0-9._-]+'; } || { printf 'a dispatch= row needs its repo: scope'; return 1; }
+  [ "$red" = 1 ] || { printf 'dispatch= is for a Redline row (label redline, or the group %s)' "$REDLINE_GROUP"; return 1; }
+  [ "$rmode" = ephemeral ] || { printf 'dispatch= is for an ephemeral row'; return 1; }
+  printf '%s %s redline.yml' "$repo" "$branch"
+}
+
 isolated_account() {  # isolated_account <row> -> its account= value, else gx-<row>
   local a=""
   a=$(isolated_text | sed 's/[[:space:]]*#.*$//' | awk -v n="$1" '$1 == n && v == "" { for (i = 2; i <= NF; i++) if ($i ~ /^account=/) { v = $i; break } } END { if (v != "") print v }') || a=""
@@ -239,13 +349,16 @@ instance_dir_group() {  # instance_dir_group <row> <tier account>
   printf '%s' "$2"
 }
 
-isolated_dropin() {  # isolated_dropin <row> <supplementary group or empty> <tool cache dir> <instance dir> [<the file with the one job it runs>]
+isolated_dropin() {  # isolated_dropin <row> <supplementary group or empty> <tool cache dir> <instance dir> [<the file with the one job it runs>] [the org of a Redline row of REDLINE_UNGUARDED_ROWS]
   local acct; acct=$(isolated_account "$1")
   printf '# Managed by gha-runners-apply.sh from %s. Do not edit here.\n[Service]\nUser=%s\nGroup=%s\n' "$ISOLATED_FILE" "$acct" "$acct"
   [ -z "$2" ] || printf 'SupplementaryGroups=%s\n' "$2"
-  # A build-lane row runs only its one job: its job account reads a key file. The drop-in, which
-  # every account can read, names only the file the job is in.
+  # A build-lane row, or a Redline row listed with dispatch=, runs only its one job: its job account
+  # reads a key file. The drop-in, which every account can read, names only the file the job is in.
   [ -z "${5:-}" ] || printf 'Environment=PITLANE_ROW_ALLOW_FILE=%s\n' "$5"
+  # The listener (gha-ephemeral-run.sh) starts no Redline row without a rule, but an org row this marks
+  # as a known exception (it checks the registration's scope itself).
+  [ -z "${6:-}" ] || printf 'Environment=PITLANE_REDLINE_UNGUARDED=%s\n' "$6"
   printf 'Environment=GHA_ROW_ACCOUNT=%s\nEnvironment=RUNNER_TOOL_CACHE=%s\nEnvironment=AGENT_TOOLSDIRECTORY=%s\nProtectProc=invisible\nReadWritePaths=\nReadWritePaths=%s %s\n' "$acct" "$3" "$3" "$4" "$3"
 }
 
@@ -290,8 +403,13 @@ isolated_keyrow() {  # isolated_keyrow <row>: the list gives the row the build l
   [ "$g" = "groups=${BUILDLANE_GROUP:-gha-buildlane}" ] || [ "$g" = "groups=${RUNAS_GROUP:-gha-runas}" ] || isolated_runas "$1"
 }
 
-rule_line() {  # rule_line <row> <manifest text>: the one job both lists give a build-lane row, `<owner/repo> <branch> <file>`; nothing for any other row
-  local scope repo
+rule_line() {  # rule_line <row> <manifest text>: the one job both lists give a guarded row (build lane, or Redline with dispatch=), `<owner/repo> <branch> <file>`; nothing for any other row
+  local scope repo line rc=0
+  # A dispatch= word decides first (dispatch_rule, isolate_row's own test): a rule for a row it
+  # describes, none for one it cannot (that row runs no job).
+  line=$(dispatch_rule "$1" "$2") || rc=$?
+  if [ "$rc" = 0 ]; then printf '%s\n' "$line"; return 0; fi
+  [ "$rc" = 2 ] || [ "$rc" = 3 ] || return 0
   isolated_keyrow "$1" || return 0
   scope=$(printf '%s\n' "$2" | awk -v n="$1" '$1 == n { print $2; exit }')
   repo=${scope#repo:}
@@ -304,6 +422,9 @@ rules_sweep() {  # rules_sweep <mode>: keeps a rule only when its bytes, owner, 
   # never reaches (off both lists, off the manifest alone, out of a repo: scope, its account
   # changed) keeps no rule it had. drop_rule fails apply when one cannot be removed.
   local f name want
+  # The rows whose rule line changes this apply (the sweep takes the old line away first): isolate_row
+  # restarts such a row once it writes the new one, since its listener verified the old one.
+  RULE_LINE_CHANGED=" "
   [ -d "$BUILDLANE_RULES" ] || return 0
   for f in "$BUILDLANE_RULES"/* "$BUILDLANE_RULES"/.[!.]*; do
     [ -e "$f" ] || [ -L "$f" ] || continue
@@ -311,7 +432,9 @@ rules_sweep() {  # rules_sweep <mode>: keeps a rule only when its bytes, owner, 
     case "$name" in .*) ;; *) want=$(rule_line "$name" "${MANIFEST_SNAP-}") ;; esac
     if [ -n "$want" ] && [ -f "$f" ] && [ ! -L "$f" ] && printf '%s\n' "$want" | cmp -s - "$f" \
       && [ "$(stat -c '%U %G %a' -- "$f" 2>/dev/null)" = "root $(isolated_account "$name") 640" ]; then continue; fi
-    if [ -n "$want" ]; then drop_rule "$1" "$name" "$BUILDLANE_RULES" "holds a rule the lists no longer give it" || true
+    if [ -n "$want" ]; then
+      [ ! -f "$f" ] || printf '%s\n' "$want" | cmp -s - "$f" || RULE_LINE_CHANGED+="$name "
+      drop_rule "$1" "$name" "$BUILDLANE_RULES" "holds a rule the lists no longer give it" || true
     else drop_rule "$1" "$name" "$BUILDLANE_RULES" || true; fi
   done
   return 0
@@ -322,7 +445,7 @@ drop_rule() {  # drop_rule <mode> <row> <unit> [<why>]: takes away a row's workf
   # rule, and its guard then lets no job run.
   local f="$BUILDLANE_RULES/$2"
   [ -e "$f" ] || [ -L "$f" ] || return 0
-  log "  RULE-   $f: $2 ${4:-is no longer a build-lane row}"
+  log "  RULE-   $f: $2 ${4:-no longer has a workflow rule in the lists}"
   [ "$1" = apply ] || return 0
   if ! rm -f -- "$f" || [ -e "$f" ] || [ -L "$f" ]; then
     log "  ERR     $3: its workflow rule $f could not be removed"; failed=1; return 1
@@ -330,7 +453,7 @@ drop_rule() {  # drop_rule <mode> <row> <unit> [<why>]: takes away a row's workf
 }
 
 isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir> [<scope>]; adds to reconcile's changed and to_restart
-  local mode=$1 name=$2 unit=$3 tier_user=$4 dir=$5 scope=${6:-} path acct cache want have grp line="" rule="" repo
+  local mode=$1 name=$2 unit=$3 tier_user=$4 dir=$5 scope=${6:-} path acct cache want have grp line="" rule="" repo rc=0 unguarded="" prev_line=""
   path="$UNIT_DIR/$unit.d/$ISO_DROPIN"
   if is_isolated "$name"; then
     acct=$(isolated_account "$name")
@@ -351,6 +474,8 @@ isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir> [<scope>
         # it must reach neither groupadd nor the drop-in.
         grp=${grp#groups=}
         printf '%s' "$grp" | grep -Eqx '[a-z_][a-z0-9_-]{0,31}' || { log "  hold    $unit: groups=$grp is not a group name"; return 1; }
+        # The metadata token's group is apply's to give, to a Redline row with its rule only.
+        [ "$grp" != "$REDLINE_META_GROUP" ] || { log "  ERR     $unit: groups=$grp is given by apply alone, to a Redline row with its rule"; failed=1; return 1; }
         if ! getent group "$grp" >/dev/null 2>&1; then
           log "  GROUP+  $grp for $name"
           # errexit is off inside `isolate_row || continue`, and a unit whose group does not exist
@@ -367,6 +492,15 @@ isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir> [<scope>
       fi
       grp="${grp:+$grp }$RUNAS_GROUP"
     fi
+    # A Redline row with its rule reads the metadata token the job-start guard asks GitHub with, whose
+    # group (REDLINE_META_GROUP) no other row gets: not the org exception, which runs pull requests.
+    if dispatch_rule "$name" "${MANIFEST_SNAP-}" >/dev/null 2>&1; then
+      if ! getent group "$REDLINE_META_GROUP" >/dev/null 2>&1; then
+        log "  GROUP+  $REDLINE_META_GROUP for the Redline rows' metadata token"
+        if [ "$mode" = apply ] && ! groupadd --system "$REDLINE_META_GROUP"; then log "  ERR     $unit: could not create group $REDLINE_META_GROUP"; failed=1; return 1; fi
+      fi
+      grp="${grp:+$grp }$REDLINE_META_GROUP"
+    fi
     # A review row's runner asks the review door, whose socket only gha-review-broker opens.
     if isolated_review "$name"; then
       if ! getent group "$REVIEW_GROUP" >/dev/null 2>&1; then
@@ -375,34 +509,54 @@ isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir> [<scope>
       fi
       grp="${grp:+$grp }$REVIEW_GROUP"
     fi
+    # A Redline row listed with dispatch=<branch> runs only the workflow_dispatch of its repository's
+    # redline.yml on that branch (the review keys are in gha-redline's files). For a row dispatch_rule
+    # refuses (reconcile fails apply), the drop-in still names a rule file that is never written, so
+    # the guard stops every job there.
+    line=$(dispatch_rule "$name" "${MANIFEST_SNAP-}") || rc=$?
+    if [ "$rc" = 0 ]; then
+      rule="$BUILDLANE_RULES/$name"
+    elif [ "$rc" = 1 ]; then
+      line="" rule="$BUILDLANE_RULES/$name"
+    elif [ "$rc" = 3 ]; then
+      line="" unguarded=${scope#org:}
     # A row that reads the build lane's key file (its group, or runas) runs only the build lane's
     # workflow of its own repository; without a repo: scope it is held rather than run unguarded.
-    if isolated_keyrow "$name"; then
+    elif isolated_keyrow "$name"; then
       repo=${scope#repo:}
       printf '%s' "$repo" | grep -Eqx '[A-Za-z0-9-]+/[A-Za-z0-9._-]+' && [ "$scope" != "$repo" ] \
         || { log "  hold    $unit: a build-lane row needs its repo: scope for its workflow guard"; return 1; }
       line="$repo ${BUILDLANE_WORKFLOW:-main redline-build.yml}"
       rule="$BUILDLANE_RULES/$name"
     fi
-    want=$(isolated_dropin "$name" "$grp" "$cache" "$dir" "$rule")
+    want=$(isolated_dropin "$name" "$grp" "$cache" "$dir" "$rule" "$unguarded")
     have=$(cat "$path" 2>/dev/null || true)
     if ! id "$acct" >/dev/null 2>&1; then
       log "  USER    $acct for $name"
-      [ "$mode" = apply ] && useradd --system --home-dir "$dir" --no-create-home --shell /usr/sbin/nologin "$acct"
+      if [ "$mode" = apply ] && ! useradd --system --home-dir "$dir" --no-create-home --shell /usr/sbin/nologin "$acct"; then
+        log "  hold    $unit: could not create $acct"; failed=1; return 1
+      fi
     fi
     if [ "$mode" = apply ] && [ ! -d "$cache" ]; then
-      install -d -m 0755 -o root -g root "$TOOLCACHE"
-      install -d -m 0755 -o "$acct" -g "$acct" "$cache"
+      { install -d -m 0755 -o root -g root "$TOOLCACHE" && install -d -m 0755 -o "$acct" -g "$acct" "$cache"; } \
+        || { log "  hold    $unit: could not create its tool cache $cache"; failed=1; return 1; }
       log "  CACHE   $cache"
     fi
     # The row's one job, written before the drop-in that points its guard at it (and so before the
     # row is enabled below); a row no longer in the build lane has its file taken away.
-    if [ -n "$rule" ]; then
+    if [ -n "$rule" ] && [ -n "$line" ]; then
       # Its owner too: a file the row's account owned, at 0640, it could write.
-      if [ "$(cat -- "$rule" 2>/dev/null)" != "$line" ] || [ "$(stat -c '%U %G %a' -- "$rule" 2>/dev/null)" != "root $acct 640" ]; then
+      prev_line=$(cat -- "$rule" 2>/dev/null || true)
+      if [ "$prev_line" != "$line" ] || [ "$(stat -c '%U %G %a' -- "$rule" 2>/dev/null)" != "root $acct 640" ]; then
         log "  RULE    $rule for $name"
         if [ "$mode" = apply ] && ! write_rule "$rule" "$line" "$acct"; then
-          log "  hold    $unit: its workflow rule $rule could not be written"; return 1
+          log "  hold    $unit: its workflow rule $rule could not be written"; failed=1; return 1
+        fi
+        # A listener verifies its rule when it starts: a rule whose line changed under an unchanged
+        # drop-in is picked up at the row's next start, so the row is restarted like one whose drop-in
+        # changed. (A first rule, or one only re-owned, changes no line a running listener holds.)
+        if [ "$want" = "$have" ] && { { [ -n "$prev_line" ] && [ "$prev_line" != "$line" ]; } || [[ "${RULE_LINE_CHANGED- }" == *" $name "* ]]; }; then
+          changed=$((changed + 1)); to_restart+=("$unit|$dir")
         fi
       fi
     else
@@ -786,23 +940,56 @@ reconcile() {  # reconcile <plan|apply> [--restart-idle]
   while read -r name scope tier user dir labels rmode; do
     unit=$(unit_for "$name" "$scope" "$rmode" "$user")
     seen+="$unit "
+    # A Redline row apply cannot give its rule fails apply, and so does one whose rule, mark or drop-in
+    # it could not install (guard_rc 0 or 3 below). apply stops nothing for it: its listener starts no
+    # job without its rule (gha-ephemeral-run.sh).
+    # A Redline row runs only as an ephemeral row, whose listener checks its rule at every start: a
+    # managed or adopted one fails apply and is not reconciled. apply retires no persistent service
+    # (the box runs none, and register configures no Redline row), so an ephemeral row whose persistent
+    # service (actions.runner.*.<row>.service, from register or a managed past) is still installed is
+    # not reconciled either: apply fails until that service is removed (svc.sh uninstall), so a move
+    # from managed never leaves the old listener serving beside the new one.
+    if [ "$rmode" = ephemeral ]; then
+      persist=""
+      for f in "$UNIT_DIR"/actions.runner.*."$name".service; do [ -e "$f" ] && persist+=" ${f##*/}"; done
+      # A unit file renamed or removed while its listener still runs is found by the manager; a manager
+      # that cannot answer holds the row too.
+      if ! live=$(systemctl list-units --all --plain --no-legend --full "actions.runner.*.$name.service" 2>/dev/null); then
+        persist+=" (systemd could not list its units)"
+      else
+        while read -r u _ _ sub _; do
+          case "$u" in actions.runner.*."$name".service) [ "$sub" = dead ] || persist+=" $u ($sub)" ;; esac
+        done <<<"$live"
+      fi
+      if [ -n "$persist" ]; then
+        log "  ERR     $unit: its persistent runner service is still installed ($persist ); remove it (svc.sh uninstall) before this row runs as ephemeral"; failed=1
+        continue
+      fi
+    fi
+    if [ "$rmode" != ephemeral ] && redline_row_of "$name" "$MANIFEST_SNAP"; then
+      log "  ERR     $unit: a Redline row runs only as an ephemeral row; take it out of the manifest or make it ephemeral"; failed=1
+      continue
+    fi
+    guard_rc=0
+    guard_why=$(dispatch_rule "$name" "$MANIFEST_SNAP") || guard_rc=$?
+    if [ "$guard_rc" = 1 ]; then log "  ERR     $unit: $guard_why; its listener runs no job until that is fixed"; failed=1; fi
     case "$rmode" in
       ephemeral)
         # The template unit carries its slice and hardening; nothing to drop in.
         # apply enables the instance once the org token file exists.
         local tmpl="${unit%@*}@.service"
         if [ ! -f "$UNIT_DIR/$tmpl" ]; then
-          log "  MISSING template $tmpl for $unit (deploy it first)"; continue
+          log "  MISSING template $tmpl for $unit (deploy it first)"; [ "$guard_rc" = 2 ] || failed=1; continue
         fi
         if ! id "$user" >/dev/null 2>&1; then
-          log "  hold    $unit: user $user missing (run bootstrap)"; continue
+          log "  hold    $unit: user $user missing (run bootstrap)"; [ "$guard_rc" = 2 ] || failed=1; continue
         fi
         # A build row runs as root; there is no per-row account to move it into, and a drop-in
         # that set one would take the docker socket and the host's files away from its deploys.
         if [ "$user" = root ] && is_isolated "$name"; then
-          log "  hold    $unit: a build row runs as root and cannot be isolated; take $name out of $ISOLATED_FILE"; continue
+          log "  hold    $unit: a build row runs as root and cannot be isolated; take $name out of $ISOLATED_FILE"; [ "$guard_rc" = 2 ] || failed=1; continue
         fi
-        isolate_row "$mode" "$name" "$unit" "$user" "$dir" "$scope" || continue
+        isolate_row "$mode" "$name" "$unit" "$user" "$dir" "$scope" || { [ "$guard_rc" = 2 ] || failed=1; continue; }
         cpu_row "$mode" "$name" "$unit" "$dir" || continue
         pending_restart "$unit" "$dir"
         # A row whose account changed runs under another template now. The old template's
@@ -1120,6 +1307,9 @@ register() {
     [ "$name" = "$want" ] || continue
     found=1
     [ "$rmode" = managed ] || die "$name is mode '$rmode'; register only configures 'managed' rows"
+    # Before anything is configured or started, on the fields this configures: a Redline row runs only
+    # as an ephemeral row.
+    ! redline_fields "$name" "$user" "$labels" "$rmode" || die "$name is a Redline row, which runs only as an ephemeral row; register configures none"
     [ "$(scope_kind "$scope")" = repo ] || die "$name: register handles repo scope; org pools are ephemeral (JIT) rows"
     [ -e "$dir/.runner" ] && die "$name: $dir is already configured"
     [ -x "$INSTALL_ROOT/current/bin/Runner.Listener" ] || die "pinned runner not installed; run bootstrap first"

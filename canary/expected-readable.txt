@@ -3,5 +3,5 @@
 # can read is a finding. The fix lane's rows (<repo>-fix-e1, group gha-fix) read
 # /etc/askalf/fix-exec.env and fix-prompt.md, the build lane's rows (<repo>-buildlane-e1, group
 # gha-buildlane) read the build lane's key file and prompt, and the review lane's rows (<repo>-review-e1, group
-# gha-review) reads review-lane.env; this file is not theirs. The Redline probe reads
-# canary/expected-readable-redline.txt instead.
+# gha-review) reads review-lane.env; this file is not theirs. No probe runs on a Redline row
+# (docs/isolation.md).

@@ -34,21 +34,10 @@ test('only pool-e<n> is a pool row; a row whose name merely holds "pool" is not'
 
 test('a single probe job (no matrix) is still a probe; no probes is unsettled', () => {
   assert.equal(coverage([job({ name: 'probe' })]).pool, true);
-  assert.deepEqual(coverage(undefined), { probes: [], pool: false, redline: false, settled: false });
+  assert.deepEqual(coverage(undefined), { probes: [], pool: false, settled: false });
   assert.equal(coverage([{ name: 'probe-coverage', status: 'completed', conclusion: 'success', runner_name: 'pool-e1' }]).pool, false);
 });
 
-test('the Redline probe covers the Redline rows only when it passed on one; it never counts as the pool probe', () => {
-  const red = (o = {}) => job({ name: 'probe-redline', runner_name: 'pitlane-redline-e1', ...o });
-  const both = coverage([plant, job(), red()]);
-  assert.equal(both.pool, true);
-  assert.equal(both.redline, true);
-  assert.deepEqual(both.probes.at(-1), { name: 'probe-redline', runner: 'pitlane-redline-e1', conclusion: 'success' });
-  assert.equal(coverage([job(), red({ conclusion: 'failure' })]).redline, false);
-  assert.equal(coverage([job(), red({ runner_name: 'pool-e2' })]).redline, false, 'a Redline probe that landed off a Redline row');
-  assert.equal(coverage([job(), red({ runner_name: 'pool-e2' })]).pool, true, 'the matrix probe still covers the pool');
-  assert.equal(coverage([red({ runner_name: 'pool-e2' })]).pool, false, 'the Redline probe is not a pool probe');
-  assert.equal(coverage([job({ runner_name: 'pitlane-redline-e1' })]).redline, false, 'a matrix probe is not the Redline probe');
-  assert.equal(coverage([job(), red({ status: 'in_progress', conclusion: null })]).settled, false, 'coverage waits for the Redline probe too');
-  for (const runner_name of ['redline-e1', 'pitlane-redline-1', 'pitlane-redline-e1-old', null]) assert.equal(coverage([red({ runner_name })]).redline, false, String(runner_name));
+test('a job named like the retired Redline probe is not a probe', () => {
+  assert.deepEqual(coverage([job({ name: 'probe-redline', runner_name: 'pool-e2' })]).probes, []);
 });

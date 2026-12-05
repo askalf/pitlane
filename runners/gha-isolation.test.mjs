@@ -23,6 +23,12 @@ const PIECES = [
   fn(/^isolated_groups\(\) \{[\s\S]*?^\}$/m),
   fn(/^isolated_account\(\) \{[\s\S]*?^\}$/m),
   fn(/^isolated_account_rows\(\) \{[\s\S]*?^\}$/m),
+  fn(/^isolated_dispatch\(\) \{[\s\S]*?^\}$/m),
+  fn(/^isolated_dispatch_words\(\) \{[\s\S]*?^\}$/m),
+  fn(/^valid_branch\(\) \{[\s\S]*?^\}$/m),
+  fn(/^redline_fields\(\) \{[\s\S]*?^\}$/m),
+  fn(/^redline_row_of\(\) \{[\s\S]*?^\}$/m),
+  fn(/^dispatch_rule\(\) \{[\s\S]*?^\}$/m),
   fn(/^isolated_dropin\(\) \{[\s\S]*?^\}$/m),
   fn(/^running_uid\(\) \{[\s\S]*?^\}$/m),
   fn(/^moves_now\(\) \{[\s\S]*?^\}$/m),
@@ -68,7 +74,7 @@ case " ${existing.join(' ')} " in *" $1 "*) exit 0 ;; *) exit 1 ;; esac`);
   const unit = `gha-ephemeral-first-party@${row}.service`;
   if (priorDropin !== null) { mkdirSync(join(unitDir, `${unit}.d`)); writeFileSync(join(unitDir, `${unit}.d`, '20-isolated.conf'), priorDropin); }
   const driver = [
-    `UNIT_DIR='${sh(unitDir)}'; ISOLATED_FILE='${sh(iso)}'; ISO_DROPIN=20-isolated.conf; TOOLCACHE='${sh(dir)}/toolcache'; BUILDLANE_RULES='${sh(dir)}/rules'`,
+    `UNIT_DIR='${sh(unitDir)}'; ISOLATED_FILE='${sh(iso)}'; ISO_DROPIN=20-isolated.conf; TOOLCACHE='${sh(dir)}/toolcache'; BUILDLANE_RULES='${sh(dir)}/rules'; REDLINE_GROUP=gha-redline; REDLINE_UNGUARDED_ROWS=''; REDLINE_META_GROUP=gha-redline-meta`,
     'log() { printf "%s\n" "$*"; }',
     `command_not_found_handle() { echo "$1" >> '${sh(missing)}'; return 127; }`,
     PIECES,
@@ -666,4 +672,98 @@ test('an account in the key file\'s group, as its own groups say, starts no list
   // Root's groups are not asked: a root row is guarded by its list.
   const rootRow = runStep((dir) => `${dir} app-exec\n`, { guard: 'exec', uid: 0, groups: 'root gha-buildlane' });
   assert.equal(rootRow.status, 0, rootRow.text);
+});
+
+test("a Redline row (in the review keys' group, or labelled redline) starts no listener without a row rule, but an org registration its drop-in marks a known exception", () => {
+  for (const [row, groups] of [['app-redline', 'gha-redline'], ['app-redline', 'gx-app-redline-e1 gha-redline'], ['self-hosted,Linux,X64,Redline', 'gx-app-redline-e1']]) {
+    const r = runStep((dir) => `${dir} ${row} repo\n`, { guard: 'exec', uid: 1000, groups });
+    assert.notEqual(r.status, 0, `${row} ${groups}: it does not start`);
+    assert.doesNotMatch(r.text, /RUNNER --jitconfig/, groups);
+    assert.match(r.text, /(this account is in gha-redline, which reads the review's keys|this row is labelled redline), and its row names no workflow rule: it starts no listener/, groups);
+  }
+  // With its rule, a redline.yml one: the guard runs. A rule for another workflow, or one it cannot read, starts nothing.
+  const rules = mkdtempSync(join(tmpdir(), 'redline-rules-'));
+  try {
+    writeFileSync(join(rules, 'red'), 'askalf/app main redline.yml\n');
+    writeFileSync(join(rules, 'build'), 'askalf/app main build.yml\n');
+    const ruled = runStep((dir) => `${dir} self-hosted,redline repo askalf/app main\n`, { guard: 'exec', uid: 1000, groups: 'gha-redline', env: { PITLANE_ROW_ALLOW_FILE: join(rules, 'red') } });
+    assert.equal(ruled.status, 0, ruled.text);
+    assert.ok(ruled.text.includes(`STARTED=${ruled.guardPath}\n`), ruled.text);
+    for (const [label, file, groups, labels] of [['a build rule', 'build', 'gha-redline', 'self-hosted,app-buildlane'], ['a missing rule', 'none', 'gha-redline', 'self-hosted,redline']]) {
+      const r = runStep((dir) => `${dir} ${labels} repo askalf/app main\n`, { guard: 'exec', uid: 1000, groups, env: { PITLANE_ROW_ALLOW_FILE: join(rules, file) } });
+      assert.notEqual(r.status, 0, label);
+      assert.match(r.text, /is not its repository's redline\.yml: it starts no listener/, label);
+    }
+    // The registration must be the rule's repository: a row whose scope or repository changed since its
+    // rule was written starts nothing. And an account also in the build lane's key group starts nothing.
+    for (const [label, rowTail, groups, why] of [
+      ['an org registration', 'org askalf', 'gha-redline', /this registration \(org askalf\) is not the repository its rule names/],
+      ['another repository', 'repo askalf/other', 'gha-redline', /this registration \(repo askalf\/other\) is not the repository its rule names/],
+      ['no target', 'repo', 'gha-redline', /is not the repository its rule names/],
+      ['both key groups', 'repo askalf/app main', 'gha-redline gha-buildlane', /this account is also in gha-buildlane: it starts no listener/],
+      // The rule's branch must be the default branch GitHub gave the mint step this cycle.
+      ['a default branch moved', 'repo askalf/app master', 'gha-redline', /its rule's branch \(main\) is not its repository's default branch \(master\)/],
+      ['a default branch not known', 'repo askalf/app -', 'gha-redline', /is not its repository's default branch \(-\)/],
+      ['no default branch field', 'repo askalf/app', 'gha-redline', /is not its repository's default branch/],
+    ]) {
+      const r = runStep((dir) => `${dir} self-hosted,redline ${rowTail}\n`, { guard: 'exec', uid: 1000, groups, env: { PITLANE_ROW_ALLOW_FILE: join(rules, 'red') } });
+      assert.notEqual(r.status, 0, label);
+      assert.match(r.text, why, label);
+    }
+  } finally { rmSync(rules, { recursive: true, force: true }); }
+  // A Redline row never runs as root.
+  const rootRed = runStep((dir) => `${dir} self-hosted,redline repo\n`, { guard: 'exec', uid: 0, groups: 'root' });
+  assert.notEqual(rootRed.status, 0);
+  assert.match(rootRed.text, /this row is labelled redline, and it runs as root, which a Redline row never does: it starts no listener/);
+  // A failed group lookup refuses root too (it can print what it found and still fail).
+  const rootUnread = runStep((dir) => `${dir} self-hosted,app-build repo\n`, { guard: 'exec', uid: 0, groups: null });
+  assert.notEqual(rootUnread.status, 0);
+  assert.match(rootUnread.text, /this account's groups could not be read/);
+  // The exception: the drop-in's mark names the org, and only an org registration for that org takes it.
+  const exempt = runStep((dir) => `${dir} self-hosted,redline org askalf\n`, { guard: 'exec', uid: 1000, groups: 'gha-redline', env: { PITLANE_REDLINE_UNGUARDED: 'askalf' } });
+  // An account in the metadata token's group never runs without its rule, the exception's mark or not,
+  // and without the redline label or gha-redline too.
+  for (const [rowText, groups] of [['self-hosted,redline org askalf', 'gha-redline gha-redline-meta'], ['self-hosted,app-exec repo askalf/app', 'gx-app-e1 gha-redline-meta']]) {
+    const r = runStep((dir) => `${dir} ${rowText}\n`, { guard: 'exec', uid: 1000, groups, env: { PITLANE_REDLINE_UNGUARDED: 'askalf' } });
+    assert.notEqual(r.status, 0, groups);
+    assert.match(r.text, /and its row names no workflow rule: it starts no listener/, groups);
+  }
+  assert.equal(exempt.status, 0, exempt.text);
+  assert.ok(exempt.text.includes('STARTED=unset\n'), exempt.text);
+  for (const [scope, mark] of [['repo askalf', 'askalf'], ['pool askalf', 'askalf'], ['', 'askalf'], ['org', 'askalf'], ['org other', 'askalf'], ['org askalf', '']]) {
+    const r = runStep((dir) => `${dir} self-hosted,redline ${scope}\n`, { guard: 'exec', uid: 1000, groups: 'gha-redline', env: { PITLANE_REDLINE_UNGUARDED: mark } });
+    assert.notEqual(r.status, 0, `scope ${scope || '(none)'}, mark ${mark}: it does not start`);
+  }
+  // Neither the group nor the label: an ordinary row starts.
+  const plain = runStep((dir) => `${dir} self-hosted,app-exec repo\n`, { guard: 'exec', uid: 1000, groups: 'gx-app-e1' });
+  assert.equal(plain.status, 0, plain.text);
+});
+
+test("the mint step asks GitHub for a Redline row's default branch only when its rule is a redline.yml one, and writes - when it cannot", () => {
+  const start = MINT.indexOf("# ── 4. a Redline row's default branch");
+  const end = MINT.indexOf('unset GH_TOKEN RUNNER_TOKEN');
+  assert.ok(start > 0 && end > start, 'step 4 not found in the mint script');
+  const run = ({ rule, scope = 'repo', answer = 'main', fails = false }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'mint4-'));
+    const sh = (p) => p.split(sep).join('/');
+    mkdirSync(join(dir, 'bin'));
+    writeFileSync(join(dir, 'bin', 'gh'), `#!/usr/bin/env bash\necho "$*" >> '${sh(dir)}/calls'\n${fails ? 'exit 1' : `echo '${answer}'`}\n`, { mode: 0o755 });
+    if (rule) writeFileSync(join(dir, 'rule'), rule);
+    const r = spawnSync('bash', ['-c', ['set -euo pipefail', `api=repos/askalf/app; scope_word=${scope}`, rule ? `PITLANE_ROW_ALLOW_FILE='${sh(dir)}/rule'` : '', MINT.slice(start, end), 'echo "default=$default_branch"'].join('\n')], { env: { ...process.env, PATH: `${sh(join(dir, 'bin'))}:${process.env.PATH}` }, encoding: 'utf8' });
+    const calls = existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8') : '';
+    rmSync(dir, { recursive: true, force: true });
+    return { out: r.stdout + r.stderr, status: r.status, calls };
+  };
+  let r = run({ rule: 'askalf/app main redline.yml\n' });
+  assert.equal(r.status, 0, r.out); assert.match(r.out, /^default=main$/m); assert.match(r.calls, /^api repos\/askalf\/app -q .default_branch$/m);
+  r = run({ rule: 'askalf/app main build.yml\n' });
+  assert.match(r.out, /^default=-$/m); assert.equal(r.calls, '', 'no call for another rule');
+  r = run({});
+  assert.match(r.out, /^default=-$/m); assert.equal(r.calls, '', 'no call without a rule');
+  r = run({ rule: 'askalf/org main redline.yml\n', scope: 'org' });
+  assert.equal(r.calls, '', 'no call for an org registration');
+  r = run({ rule: 'askalf/app main redline.yml\n', fails: true });
+  assert.match(r.out, /^default=-$/m);
+  r = run({ rule: 'askalf/app main redline.yml\n', answer: 'ma in' });
+  assert.match(r.out, /^default=-$/m);
 });

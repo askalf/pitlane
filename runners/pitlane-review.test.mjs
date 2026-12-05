@@ -432,7 +432,7 @@ const fn = (name) => {
   assert.ok(m, `not found: ${name}`);
   return m[0];
 };
-const PIECES = ['log', 'drop_rule', 'is_isolated', 'isolated_account', 'isolated_groups', 'isolated_account_rows', 'isolated_dropin', 'running_uid', 'moves_now',
+const PIECES = ['log', 'drop_rule', 'is_isolated', 'isolated_account', 'isolated_groups', 'isolated_account_rows', 'isolated_dispatch', 'isolated_dispatch_words', 'valid_branch', 'redline_fields', 'redline_row_of', 'dispatch_rule', 'isolated_dropin', 'running_uid', 'moves_now',
   'write_dropin', 'write_rule', 'isolated_keyrow', 'isolated_text', 'isolate_row', 'isolated_runas', 'isolated_review', 'review_rows', 'review_door']
   .map((n) => (n === 'log' ? "log() { printf '%s\\n' \"$*\"; }" : fn(n))).join('\n');
 
@@ -474,7 +474,7 @@ exit 0
 `, { mode: 0o755 });
   const sh = (body) => spawnSync('bash', ['-c', `set -uo pipefail\nUNIT_DIR='${units}'; ISOLATED_FILE='${root}/isolated'; POOL_ROOT=/srv/gha; TOOLCACHE='${root}/toolcache'\n`
     + `REVIEW_BROKER='${root}/review.mjs'; RUNAS_BROKER='${root}/runas.mjs'; REVIEW_CLIENT='${root}/client'; REVIEW_GROUP=gha-review-broker; REVIEW_ACCOUNT=pitlane-review; REDLINE_GROUP=gha-redline; REVIEW_RECORDS='${root}/records'\n`
-    + `RUNAS_GROUP=gha-runas; ISO_DROPIN=20-isolated.conf; BUILDLANE_GROUP=gha-buildlane; BUILDLANE_WORKFLOW='main build.yml'; BUILDLANE_RULES='${root}/rules'\n`
+    + `RUNAS_GROUP=gha-runas; ISO_DROPIN=20-isolated.conf; BUILDLANE_GROUP=gha-buildlane; BUILDLANE_WORKFLOW='main build.yml'; BUILDLANE_RULES='${root}/rules'; REDLINE_UNGUARDED_ROWS=''; REDLINE_META_GROUP=gha-redline-meta\n`
     + `changed=0; to_restart=()\n${PIECES}\n${body}`],
   { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: 'utf8' });
   return { root, units, sh, callLog: () => readFileSync(calls, 'utf8'), write: (name, text) => writeFileSync(join(root, name), text) };

@@ -12,4 +12,4 @@ pool-e1          groups=none
 pool-e2          groups=none
 oss-1            groups=gha-oss
 oss-read-1       groups=gha-oss-read
-app-redline-e1   groups=gha-redline
+app-redline-e1   groups=gha-redline dispatch=main

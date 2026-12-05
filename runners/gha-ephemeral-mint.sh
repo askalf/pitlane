@@ -33,7 +33,7 @@
 #      and never follows it. Writing straight into the job-writable directory would follow a
 #      symlink the previous job left at that name and chown its target to the job's account
 #      (the directory is not world-writable, so protected_symlinks does not apply).
-#   4. delivers the row's own fields (directory and labels) the same way, as .row, owned by the
+#   4. delivers the row's own fields (directory, labels, scope kind, target and a Redline row's default branch) the same way, as .row, owned by the
 #      exec user. The run step reads that file and never the manifest, so
 #      /etc/askalf/gha-runners.manifest stays root-only (640 root:root) and a job account cannot
 #      list the fleet's rows from it.
@@ -368,6 +368,21 @@ fi
 if [ "${scope_word:-}" = pool ] && [ -n "${pool_prev:-}" ] && [ "$pool_prev" != "$target" ] && [ "$pool_prev_had_job" = 0 ]; then
   pool_release "$pool_prev"
 fi
+# ── 4. a Redline row's default branch ──────────────────────────────────────
+# A row whose rule (PITLANE_ROW_ALLOW_FILE, from its drop-in) is a redline.yml one runs only its review's
+# dispatch on its repository's default branch. The run step holds the rule's branch to the default
+# branch GitHub reports now (.row's fifth field), so a rule left on an old default admits nothing; one
+# call, on a Redline row's cycle only. Not known: `-`, and the run step starts no listener.
+default_branch=-
+if [ -n "${PITLANE_ROW_ALLOW_FILE:-}" ] && [ "${scope_word:-}" = repo ]; then
+  rule_wf=""
+  { read -r _ _ rule_wf _ <"$PITLANE_ROW_ALLOW_FILE"; } 2>/dev/null || rule_wf=""
+  if [ "$rule_wf" = redline.yml ]; then
+    default_branch=$(gh api "$api" -q .default_branch 2>/dev/null) || default_branch=-
+    # The guard's rule characters and a branch name git takes (git branch refuses HEAD and a leading -).
+    { [[ "$default_branch" =~ ^[A-Za-z0-9._/-]+$ ]] && [ "$default_branch" != HEAD ] && [[ "$default_branch" != -* ]]       && git check-ref-format "refs/heads/$default_branch" >/dev/null 2>&1; } || default_branch=-
+  fi
+fi
 unset GH_TOKEN RUNNER_TOKEN
 
 # Staging is root-only and never job-visible; the final step is a rename into the sticky dir.
@@ -376,7 +391,10 @@ mkdir -p "$STAGE"; chown root:root "$STAGE"; chmod 700 "$STAGE"
 # The row file goes in first: a .jitconfig in the directory implies a .row beside it.
 rowtmp="$STAGE/$NAME.row"
 rm -f -- "$rowtmp"
-printf '%s %s\n' "$dir" "$labels" | install -m 400 -o "$user" -g "$user" /dev/stdin "$rowtmp"
+# The third, fourth and fifth fields are the registration's scope kind (org, repo or pool), its target
+# (the org, or the owner/repo it registered for) and a Redline row's default branch (step 4), which the
+# run step's Redline check reads.
+printf '%s %s %s %s %s\n' "$dir" "$labels" "$scope_word" "$target" "$default_branch" | install -m 400 -o "$user" -g "$user" /dev/stdin "$rowtmp"
 mv -f -- "$rowtmp" "$dir/.row"
 tmp="$STAGE/$NAME.jitconfig"
 rm -f -- "$tmp"
