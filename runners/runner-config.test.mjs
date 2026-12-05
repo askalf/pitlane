@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ACCOUNTS, FILES, configProblems, readConfig, rows } from './runner-config.mjs';
+import { ACCOUNTS, FILES, configProblems, readConfig, rows, isBranchName } from './runner-config.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const EXAMPLES = readConfig(join(HERE, 'examples'));
@@ -140,7 +140,7 @@ test('isolated: a known row once, never root, a group name, and an account usera
   assert.ok(problemsWith(i, swap(longName, 'pool-e2          groups=none account=pool-e2')).some((p) => /account pool-e2 is not a gx- account name/.test(p)));
   assert.ok(problemsWith(i, swap(longName, 'pool-e2          groups=none account=gx-pool-e1')).some((p) => /account gx-pool-e1 is also pool-e1's/.test(p)));
   assert.ok(problemsWith(i, swap(longName, 'pool-e2          groups=Bad!')).some((p) => /groups=Bad! is not a group name/.test(p)));
-  assert.ok(problemsWith(i, swap(longName, 'pool-e2          group=none')).some((p) => /group=none is not groups=, account=, runas or review/.test(p)));
+  assert.ok(problemsWith(i, swap(longName, 'pool-e2          group=none')).some((p) => /group=none is not groups=, account=, dispatch=, runas or review/.test(p)));
 });
 
 test('isolated: runas on a build-lane row of one repository in its own directory, and on no other', () => {
@@ -232,8 +232,45 @@ test('isolated: a gha-redline row with no redline label (fleet status) holds no 
 `).at(-1).n;
   assertOne(withRow('app-status-e1    groups=gha-redline'), `runners.isolated:${last}`, /app-status-e1 takes no redline job, so it reads none of gha-redline's key files: give it groups=none/);
   assertOne(withRow('app-status-e1'), `runners.isolated:${last}`, /give it groups=none/);
+  // Managed, its service runs as gha-redline whatever its groups= says: a Redline row, refused as one.
+  const managed = configProblems({ ...EXAMPLES, 'runners.manifest': `${EXAMPLES['runners.manifest']}${row.replace(/ephemeral$/, 'managed')}\n`, 'runners.isolated': `${EXAMPLES['runners.isolated']}app-status-e1    groups=none\n` });
+  assert.ok(managed.some((p) => /app-status-e1 is a Redline row, which runs only as an ephemeral row/.test(p)), managed.join('\n'));
   // The Redline row itself still needs its lane's group.
   assertOne(problemsWith('runners.isolated', swap('app-redline-e1   groups=gha-redline', 'app-redline-e1   groups=none')), `runners.isolated:${rows(EXAMPLES['runners.isolated']).find((r) => r.words[0] === 'app-redline-e1').n}`, /app-redline-e1 reads gha-redline's key files: give it groups=gha-redline/);
+});
+
+test('isolated: dispatch= names a branch, once, on an ephemeral Redline row of one repository', () => {
+  const i = 'runners.isolated';
+  const at = (name) => rows(EXAMPLES[i]).find((r) => r.words[0] === name).n;
+  const line = 'app-redline-e1   groups=gha-redline dispatch=main';
+  const red = (words) => swap(line, `app-redline-e1   groups=gha-redline ${words}`);
+  assert.deepEqual(problemsWith(i, red('dispatch=main')), []);
+  assert.deepEqual(problemsWith(i, red('dispatch=release/2026')), []);
+  assertOne(problemsWith(i, red('dispatch=main dispatch=master')), `${i}:${at('app-redline-e1')}`, /dispatch= is given twice/);
+  assertOne(problemsWith(i, red('dispatch=ma~in')), `${i}:${at('app-redline-e1')}`, /dispatch=ma~in is not a branch name/);
+  assertOne(problemsWith(i, red('dispatch=')), `${i}:${at('app-redline-e1')}`, /is not a branch name/);
+  for (const bad of ['release//2026', 'main..old', 'x.lock', 'main.', '/main', 'main/', '-main', 'HEAD', 'a/.b']) {
+    assertOne(problemsWith(i, red(`dispatch=${bad}`)), `${i}:${at('app-redline-e1')}`, /is not a branch name/);
+  }
+  assert.ok(problemsWith(i, swap(line, 'app-redline-e1   groups=gha-buildlane dispatch=main')).some((p) => /dispatch= is not for a build-lane row/.test(p)));
+  // The word is required on a Redline row (a row in gha-redline without the label is refused as such
+  // already: give it groups=none).
+  assertOne(problemsWith(i, red('')), `${i}:${at('app-redline-e1')}`, /app-redline-e1 is a Redline row and needs dispatch=/);
+  // A copied exec row given the keys' group without the label: no other check names it, this one does.
+  assertOne(problemsWith(i, swap('app-exec-e1      groups=none', 'app-exec-e1      groups=gha-redline')), `${i}:${at('app-exec-e1')}`, /app-exec-e1 is a Redline row and needs dispatch=/);
+  // A Redline row is only ever ephemeral: its listener checks its rule at every start.
+  const managed = configProblems({ ...EXAMPLES, 'runners.manifest': EXAMPLES['runners.manifest'].replace(/^(app-redline-e1 .*)ephemeral$/m, '$1managed') });
+  assert.ok(managed.some((p) => /app-redline-e1 is a Redline row, which runs only as an ephemeral row/.test(p)), managed.join('\n'));
+  // The org exception is never a build-lane or runas row.
+  const org = configProblems({ ...EXAMPLES, 'runners.manifest': `${EXAMPLES['runners.manifest']}oss-lane-redline-e1 org:sprayberry-code read gha-redline /srv/gha/oss-lane-redline-e1 self-hosted,Linux,X64,redline ephemeral\n`, 'runners.isolated': `${EXAMPLES['runners.isolated']}oss-lane-redline-e1 groups=gha-runas\n` });
+  assert.ok(org.some((p) => /oss-lane-redline-e1 is in REDLINE_UNGUARDED_ROWS and is never a build-lane or runas row/.test(p)), org.join('\n'));
+  assert.ok(problemsWith(i, swap('app-exec-e1      groups=none', 'app-exec-e1      groups=gha-redline-meta')).some((p) => /groups=gha-redline-meta is given by apply alone/.test(p)));
+  // A Redline row the list does not name at all.
+  const m = 'runners.manifest';
+  const missing = configProblems({ ...EXAMPLES, [i]: EXAMPLES[i].replace(/^app-redline-e1 .*\n/m, '') });
+  assert.ok(missing.some((p) => p.startsWith(m) && /app-redline-e1 is a Redline row: list it in runners.isolated with dispatch=/.test(p)), missing.join('\n'));
+  // An unlabelled row may be a Redline row by its account's host groups, which apply decides: the word passes here.
+  assert.deepEqual(problemsWith(i, swap('app-exec-e1      groups=none', 'app-exec-e1      groups=none dispatch=main')), []);
 });
 
 test('build-allow: three fields of the right shapes, no CR, once each', () => {
@@ -254,4 +291,16 @@ test('an account named like an inherited property is not an account', () => {
     assert.ok(p.some((l) => l.includes(`row-x: no unit template runs as ${user}`)), `${user}: ${p.join(' | ')}`);
     assert.ok(!p.some((l) => l.includes('serves the')), 'no message built from the inherited value');
   }
+});
+
+test("a dispatch= branch is one git takes: the validator agrees with git check-ref-format on a table, plus git branch's two refusals", (t) => {
+  const table = ['main', 'master', '_release', 'release/2026', 'foo./bar', 'a_b', 'a-b', '1', 'x.lockx', 'a/HEAD',
+    'release//2026', 'main..old', 'x.lock', 'a.lock/b', 'foo.', '.foo', 'a/.b', 'main/', '/main', 'a b', 'ma~in'];
+  const git = spawnSync('git', ['--version']);
+  if (git.status !== 0) { t.skip('no git here'); return; }
+  for (const b of table) {
+    const ok = spawnSync('git', ['check-ref-format', `refs/heads/${b}`]).status === 0;
+    assert.equal(isBranchName(b), ok, b);
+  }
+  for (const b of ['HEAD', '-main']) assert.equal(isBranchName(b), false, b);
 });
