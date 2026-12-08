@@ -2,9 +2,9 @@
 # askalf/ci (redline-review.yml): read-only tools, verdict pass or fail. Every review here is a
 # dispatch of this workflow on the default branch that names the pull request and the head to
 # read: that run executes the default branch's workflow files, not the PR's, and reviews the head
-# it is given. The review's runner admits that dispatch and no other job (docs/isolation.md, Redline
-# rows run only their dispatch), so a pull_request run of this workflow starts no job: its review
-# job is skipped, and the run stays on the pull request as a skipped check.
+# it is given. A pull_request run of this workflow starts no job: the review job's condition below
+# takes workflow_dispatch only, so the job is skipped and the run stays on the pull request as a
+# skipped check.
 name: Redline
 # The dispatcher finds its run by this title; keep it exact.
 run-name: ${{ github.event_name == 'workflow_dispatch' && format('Redline review {0}#{1} @ {2}{3}', github.repository, inputs.pr, inputs.head, inputs.reread && ' (re-read)' || '') || github.event.pull_request.title }}
