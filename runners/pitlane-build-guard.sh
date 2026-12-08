@@ -21,7 +21,8 @@ allow="${PITLANE_BUILD_ALLOW:-/etc/askalf/runners.build-allow}"
 bootstrap="${PITLANE_BUILD_BOOTSTRAP:-}"
 shape='^[A-Za-z0-9-]+/[A-Za-z0-9._-]+ [A-Za-z0-9._/-]+ [A-Za-z0-9._-]+\.ya?ml$'
 [[ "$bootstrap" =~ $shape ]] || bootstrap=''
-# A job account's row that reads a key file (a build-lane row, docs/run-accounts.md) has the one job
+# A job account's row that reads a key file (a build-lane row, docs/run-accounts.md, or a Redline row
+# listed with dispatch=, docs/isolation.md) has the one job
 # it runs in a file of its own, `<owner/repo> <branch> <file>` on one line, named by its drop-in: set,
 # it alone decides, and neither the list nor a bootstrap deploy is read. A file that is missing, a
 # symlink or unreadable, or a line of another shape, names no job, and every job stops.
@@ -79,12 +80,27 @@ wref="${GITHUB_WORKFLOW_REF:-}"
 # A row with a rule of its own runs the build lane's one job, which the lane dispatches: that event,
 # and no other, runs there. Only then is its rule read.
 if [ -n "$row_mode" ]; then
-  [ "$event" = workflow_dispatch ] || stop "a $event job never runs on this runner: only its build lane's workflow_dispatch job does"
+  [ "$event" = workflow_dispatch ] || stop "a $event job never runs on this runner: only its one workflow_dispatch job does"
   row_file="$PITLANE_ROW_ALLOW_FILE"
   if [ -n "$row_file" ] && [ -f "$row_file" ] && [ ! -L "$row_file" ]; then
     { IFS= read -r row_line || true; } 2>/dev/null <"$row_file" || row_line=''
   fi
   [[ "$row_line" =~ $shape ]] || row_line=''
+  # A Redline row (its listener says so, or this account is in the review keys' group) admits a job
+  # only by a redline.yml rule: this one, read now, is the one that admits it, whatever rule its
+  # listener saw when it started. Groups that cannot be read admit no job of either class.
+  redline_row=''
+  [ "${PITLANE_REDLINE_ROW:-}" != 1 ] || redline_row=1
+  if my_groups=$(id -Gn 2>/dev/null); then
+    case " $my_groups " in *" ${PITLANE_REDLINE_GROUP:-gha-redline} "*) redline_row=1 ;; esac
+  else row_line=''; fi
+  if [ -n "$redline_row" ] && [[ "$row_line" != *" redline.yml" ]]; then row_line=''; fi
+  # And the other way: a row that is not a Redline row (a build-lane listener, which may hold the build
+  # lane's key group) admits no redline.yml rule put in place of its own while it waited.
+  if [ -z "$redline_row" ] && [[ "$row_line" == *" redline.yml" ]]; then row_line=''; fi
+  # A Redline row admits only the very rule its listener verified when it started (PITLANE_REDLINE_RULE,
+  # set by gha-ephemeral-run.sh), not one put in its place while it waited.
+  if [ -n "$redline_row" ] && [ "$row_line" != "${PITLANE_REDLINE_RULE:-}" ]; then row_line=''; fi
 else
   case "$event" in
     push | schedule | workflow_dispatch) ;;
@@ -100,6 +116,37 @@ file="${wref#"$repo/.github/workflows/"}"
 file="${file%"@$ref"}"
 [[ "$file" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || stop "GITHUB_WORKFLOW_REF does not name a workflow file of $repo"
 job="$repo $file on $branch ($event)"
+# A Redline row's job runs only on its repository's default branch, at its tip, as GitHub answers now: the job's
+# branch (GITHUB_REF, which the verified rule names too) must be the default branch GitHub gives at this
+# moment, and its workflow commit that branch's tip, so a dispatch or rerun whose ref or commit is not
+# the current default and its tip is refused. (The job's event
+# file is not read: the runner writes it as the first action starts, after this hook.) The lookup uses
+# a read-only token (Metadata and Contents: read) in a root-owned file the row's group reads (PITLANE_REDLINE_META_ENV), passed
+# to curl on stdin, never in a process's arguments. No token, no answer, no jq: no job. Asked only when
+# the rule would admit the job (a job no rule admits is refused below without a call).
+if [ -n "$row_mode" ] && [ -n "${redline_row:-}" ] && [ -n "$row_line" ] && [ "$row_line" = "$repo $branch $file" ]; then
+  meta_token=$(sed -n 's/^REDLINE_METADATA_TOKEN=//p' -- "${PITLANE_REDLINE_META_ENV:-/etc/askalf/redline-meta.env}" 2>/dev/null | head -n 1) || meta_token=''
+  [[ "$meta_token" =~ ^[A-Za-z0-9_]+$ ]] || stop "a Redline job needs its repository's default branch from GitHub, and this runner has no token to ask with"
+  # The default branch's name and its tip in one answer (GraphQL defaultBranchRef), so the two are the
+  # same ref at the same moment; curl's own status first, and an incomplete answer is no answer.
+  gql_body=$(printf '{"query":"query($o:String!,$n:String!){repository(owner:$o,name:$n){defaultBranchRef{name target{oid}}}}","variables":{"o":"%s","n":"%s"}}' "${repo%%/*}" "${repo#*/}")
+  live_body=$(printf 'header = "Authorization: Bearer %s"\n' "$meta_token" \
+    | curl -fsS --max-time 15 -K - -H 'Content-Type: application/json' --data "$gql_body" "${PITLANE_GITHUB_API:-https://api.github.com}/graphql" 2>/dev/null) || live_body=''
+  unset meta_token
+  live_default='' live_tip=''
+  if [ -n "$live_body" ]; then
+    live_default=$(printf '%s' "$live_body" | jq -r '.data.repository.defaultBranchRef.name // empty' 2>/dev/null) || live_default=''
+    live_tip=$(printf '%s' "$live_body" | jq -r '.data.repository.defaultBranchRef.target.oid // empty' 2>/dev/null) || live_tip=''
+  fi
+  unset live_body gql_body
+  [ -n "$live_default" ] && [ "$live_default" = "$branch" ] || stop "a Redline job runs only on its repository's default branch as GitHub gives it now"
+  # The workflow's own commit (GITHUB_WORKFLOW_SHA) must be that ref's tip: a dispatch or rerun whose
+  # ref or commit is not the current default and its tip runs nothing (one at that same ref and commit
+  # is the same code and runs). A review whose branch moves under it is refused, and a rerun keeps its
+  # old commit: that review needs a fresh dispatch at the new tip.
+  wsha="${GITHUB_WORKFLOW_SHA:-}"
+  [[ "$wsha" =~ ^[0-9a-f]{40}$ ]] && [ -n "$live_tip" ] && [ "$live_tip" = "$wsha" ] || stop "a Redline job runs only its repository's default branch at the tip GitHub gives now"
+fi
 
 if [ -n "$bootstrap" ] && [ "$repo $branch $file" = "$bootstrap" ]; then
   echo "pitlane build guard: $job runs without the list: it is the deploy that installs it"

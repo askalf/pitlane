@@ -40,10 +40,20 @@ function job({ repo = 'askalf/app', branch = 'main', file = 'web-deploy.yml', ev
  * for is a name no process has, so a refusal never reaches the Runner.Worker of a CI job running this test.
  * Returns the outcome, the output and what the stubs saw, or null when the box cannot make a symlink.
  */
-function guard(vars, { list = LIST, bootstrap = BOOTSTRAP, cgroup = '0::/system.slice/ssh.service', parent = false, row = 'app-build-e1', rule, ruleMode = 0o640, inUnit = false, unitPids = [] } = {}) {
+const TIP = 'a'.repeat(40);
+function guard(vars, { list = LIST, bootstrap = BOOTSTRAP, cgroup = '0::/system.slice/ssh.service', parent = false, row = 'app-build-e1', rule, ruleMode = 0o640, inUnit = false, unitPids = [], idFails = false, liveDefault = undefined, liveTip = TIP } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'guard-')).split(sep).join('/');
   mkdirSync(`${dir}/bin`);
   for (const name of ['logger', 'systemctl', 'sleep']) writeFileSync(`${dir}/bin/${name}`, `#!/bin/sh\necho "$*" >> '${dir}/${name}.calls'\n`, { mode: 0o755 });
+  // Groups of the test's own account would decide its Redline class wherever the suite runs: a stand-in.
+  writeFileSync(`${dir}/bin/id`, idFails ? '#!/bin/sh\necho gx-test\nexit 1\n' : '#!/bin/sh\necho gx-test\n', { mode: 0o755 });
+  // GitHub's live answer for a Redline row (curl reads its token from stdin): null, no answer.
+  if (liveDefault !== undefined) {
+    writeFileSync(`${dir}/meta.env`, 'REDLINE_METADATA_TOKEN=tok_ok\n');
+    writeFileSync(`${dir}/bin/curl`, liveDefault === null ? '#!/bin/sh\ncat >/dev/null\nexit 22\n'
+      : liveDefault === 'body-then-fail' ? `#!/bin/sh\ncat >/dev/null\necho '{"data":{"repository":{"defaultBranchRef":{"name":"main","target":{"oid":"${TIP}"}}}}}'\nexit 18\n`
+      : `#!/bin/sh\ngrep -q 'Bearer tok_ok' || exit 22\ncase "$*" in *'defaultBranchRef{name target{oid}}'*'"o":"askalf","n":"app"'*'/graphql'*) echo '{"data":{"repository":{"defaultBranchRef":{"name":"${liveDefault}","target":{"oid":"${liveTip}"}}}}}' ;; *) exit 22 ;; esac\n`, { mode: 0o755 });
+  }
   if (list === 'link') {
     writeFileSync(`${dir}/real-allow`, LIST);
     try { symlinkSync(`${dir}/real-allow`, `${dir}/allow`); } catch { rmSync(dir, { recursive: true, force: true }); return null; }   // no symlink right on this box
@@ -55,6 +65,7 @@ function guard(vars, { list = LIST, bootstrap = BOOTSTRAP, cgroup = '0::/system.
   Object.assign(env, {
     PATH: `${dir}/bin:${process.env.PATH}`,
     PITLANE_BUILD_ALLOW: `${dir}/allow`,
+    PITLANE_REDLINE_META_ENV: `${dir}/meta.env`,
     PITLANE_CGROUP: `${dir}/cgroup`,
     PITLANE_RUNNER_WORKER: parent ? 'pl-test-worker' : 'pl-no-such-proc',
     RUNNER_NAME: row,
@@ -305,7 +316,7 @@ test('a listed job leaves the worker running', linux, () => {
 test('a rule row runs its build lane\'s workflow_dispatch job alone: a push, a schedule or any other event is refused', () => {
   const RULE = 'askalf/app main web-deploy.yml\n';
   for (const event of ['push', 'schedule', 'repository_dispatch', 'pull_request', 'pull_request_target', 'workflow_run']) {
-    assertRefused(guard(job({ event }), { rule: RULE }), `a ${event} job never runs on this runner: only its build lane's workflow_dispatch job does`, event);
+    assertRefused(guard(job({ event }), { rule: RULE }), `a ${event} job never runs on this runner: only its one workflow_dispatch job does`, event);
   }
 });
 
@@ -315,6 +326,34 @@ test('a row whose drop-in names its rule file runs that file\'s one job alone: t
   assertRefused(guard(rd({ file: 'other.yml' }), { list: 'askalf/app main other.yml\n', rule: RULE }), notListed('askalf/app', 'other.yml', 'main'), 'a job the list names');
   const [brepo, bbranch, bfile] = BOOTSTRAP.split(' ');
   assertRefused(guard(rd({ repo: brepo, branch: bbranch, file: bfile }), { rule: RULE }), notListed(brepo, bfile, bbranch), 'the bootstrap deploy');
+});
+
+test("on a Redline row the rule that admits a job must be the very redline.yml rule its listener verified, on the default branch GitHub gives at job start", () => {
+  const red = { PITLANE_REDLINE_ROW: '1', PITLANE_REDLINE_RULE: 'askalf/app main redline.yml', GITHUB_WORKFLOW_SHA: TIP };
+  assertRan(guard({ ...rd({ file: 'redline.yml' }), ...red }, { list: null, rule: 'askalf/app main redline.yml\n', liveDefault: 'main' }), "askalf/app redline.yml on main (workflow_dispatch) is on this runner's list", 'its review');
+  // The workflow's commit must be the default branch's tip now: an older revision (a rerun), no sha,
+  // or no tip answer runs nothing.
+  for (const [why, sha, liveTip] of [['an older revision', 'b'.repeat(40), TIP], ['no workflow sha', undefined, TIP], ['no tip answer', TIP, '']]) {
+    assertRefused(guard({ ...rd({ file: 'redline.yml' }), ...red, GITHUB_WORKFLOW_SHA: sha }, { list: null, rule: 'askalf/app main redline.yml\n', liveDefault: 'main', liveTip }), "a Redline job runs only its repository's default branch at the tip GitHub gives now", why);
+  }
+  // GitHub's default now is another branch (a dispatch queued, or rerun, from before it moved), or no answer, or no token: no job.
+  for (const [why, liveDefault] of [['default moved since the event', 'next'], ['no answer', null], ['a whole answer, then a failed transfer', 'body-then-fail']]) {
+    assertRefused(guard({ ...rd({ file: 'redline.yml' }), ...red }, { list: null, rule: 'askalf/app main redline.yml\n', liveDefault }), "a Redline job runs only on its repository's default branch as GitHub gives it now", why);
+  }
+  assertRefused(guard({ ...rd({ file: 'redline.yml' }), ...red }, { list: null, rule: 'askalf/app main redline.yml\n' }), "a Redline job needs its repository's default branch from GitHub, and this runner has no token to ask with", 'no token');
+  assertRefused(guard({ ...rd(), ...red }, { list: null, rule: 'askalf/app main web-deploy.yml\n' }), notListed('askalf/app', 'web-deploy.yml', 'main'), 'a build rule put in its place');
+  // And a row that is not a Redline row refuses a redline.yml rule put in place of its own.
+  assertRefused(guard(rd({ file: 'redline.yml' }), { list: null, rule: 'askalf/app main redline.yml\n' }), notListed('askalf/app', 'redline.yml', 'main'), 'a build row given a Redline rule');
+  // Groups that cannot be read admit neither class.
+  assertRefused(guard(rd({ file: 'redline.yml' }), { list: null, rule: 'askalf/app main redline.yml\n', idFails: true }), notListed('askalf/app', 'redline.yml', 'main'), 'a Redline rule, groups unreadable');
+  assertRefused(guard(rd(), { list: null, rule: 'askalf/app main web-deploy.yml\n', idFails: true }), notListed('askalf/app', 'web-deploy.yml', 'main'), 'a build rule, groups unreadable');
+  // Another redline.yml rule put in place of the verified one, or the default branch moved since: no job.
+  // (GitHub says release is the default now, so only the rule decides)
+  assertRefused(guard({ ...rd({ file: 'redline.yml', branch: 'release' }), ...red }, { list: null, rule: 'askalf/app release redline.yml\n', liveDefault: 'release' }), notListed('askalf/app', 'redline.yml', 'release'), 'a replaced Redline rule');
+  // With no event file at all (the runner writes it after this hook), the live answer decides.
+  assertRan(guard({ ...rd({ file: 'redline.yml' }), ...red, GITHUB_EVENT_PATH: '/nonexistent/event.json' }, { list: null, rule: 'askalf/app main redline.yml\n', liveDefault: 'main' }), "askalf/app redline.yml on main (workflow_dispatch) is on this runner's list", 'no event file');
+  // Not a Redline row: the same build rule runs its job.
+  assertRan(guard(rd(), { list: null, rule: 'askalf/app main web-deploy.yml\n' }), "askalf/app web-deploy.yml on main (workflow_dispatch) is on this runner's list", 'a build row');
 });
 
 test('a rule file that is missing, empty, a symlink or unreadable, or a line of another shape, lets no job run', () => {

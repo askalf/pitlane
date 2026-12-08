@@ -427,7 +427,7 @@ const fn = (name) => {
   assert.ok(m, `not found: ${name}`);
   return m[0];
 };
-const PIECES = ['log', 'die', 'drop_rule', 'scope_kind', 'scope_target', 'is_isolated', 'isolated_account', 'isolated_groups', 'isolated_account_rows', 'isolated_dropin', 'running_uid', 'moves_now',
+const PIECES = ['log', 'die', 'drop_rule', 'scope_kind', 'scope_target', 'is_isolated', 'isolated_account', 'isolated_groups', 'isolated_account_rows', 'isolated_dispatch', 'isolated_dispatch_words', 'valid_branch', 'redline_fields', 'redline_row_of', 'dispatch_rule', 'isolated_dropin', 'running_uid', 'moves_now',
   'write_dropin', 'write_rule', 'isolated_keyrow', 'rule_line', 'rules_sweep', 'isolated_text', 'isolate_row', 'isolated_runas', 'isolated_review', 'review_rows', 'review_door', 'runas_account', 'runas_is_ready', 'runas_rows', 'runas_accounts', 'reconcile']
   .map((n) => (n === 'log' ? "log() { printf '%s\\n' \"$*\"; }" : fn(n))).join('\n');
 
@@ -473,7 +473,7 @@ esac
 exit 0
 `, { mode: 0o755 });
   const sh = (body) => spawnSync('bash', ['-c', `set -uo pipefail\nUNIT_DIR='${units}'; ISOLATED_FILE='${root}/isolated'; POOL_ROOT=/srv/gha; TOOLCACHE='${root}/toolcache'\n`
-    + `RUNAS_BROKER='${root}/broker.mjs'; RUNAS_CLIENT='${root}/client'; RUNAS_NODE='${bin}/node'; RUNAS_GROUP=gha-runas; ISO_DROPIN=20-isolated.conf; RUNAS_REVOKED='${root}/revoked'; BUILDLANE_GROUP=gha-buildlane; BUILDLANE_WORKFLOW='main build.yml'; BUILDLANE_RULES='${root}/rules'; APPLY_LOCK_DIR='${root}/lockdir'; APPLY_LOCK_WAIT=5; RESTART_PENDING='${root}/lockdir/restart'\n`
+    + `RUNAS_BROKER='${root}/broker.mjs'; RUNAS_CLIENT='${root}/client'; RUNAS_NODE='${bin}/node'; RUNAS_GROUP=gha-runas; REDLINE_GROUP=gha-redline; REDLINE_UNGUARDED_ROWS=''; REDLINE_META_GROUP=gha-redline-meta; ISO_DROPIN=20-isolated.conf; RUNAS_REVOKED='${root}/revoked'; BUILDLANE_GROUP=gha-buildlane; BUILDLANE_WORKFLOW='main build.yml'; BUILDLANE_RULES='${root}/rules'; APPLY_LOCK_DIR='${root}/lockdir'; APPLY_LOCK_WAIT=5; RESTART_PENDING='${root}/lockdir/restart'\n`
     + `require_slices() { :; }; rows() { :; }\n`
     + `changed=0; to_restart=(); runas_ready=()\n${PIECES}\n${body}`],
   { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: 'utf8' });
@@ -651,7 +651,7 @@ test('a runas row\'s runner gets gha-runas beside its lane\'s group, so it alone
   // Out of the build lane: its file is taken away.
   h.write('isolated', `${ROW} groups=none\n`);
   const out = h.sh(`isolate_row apply ${ROW} gha-ephemeral-first-party@${ROW}.service gha-exec /srv/gha/${ROW} repo:example-org/app`);
-  assert.match(out.stdout, /RULE- {3}\S+: app-buildlane-e1 is no longer a build-lane row/);
+  assert.match(out.stdout, /RULE- {3}\S+: app-buildlane-e1 no longer has a workflow rule in the lists/);
   assert.ok(!existsSync(ruleFile));
   // A directory where the rule goes: the write fails and the row is held, never the file put inside it.
   const dirAt = host(`${ROW} groups=gha-buildlane runas\n`);
@@ -668,7 +668,7 @@ test('a runas row\'s runner gets gha-runas beside its lane\'s group, so it alone
   assert.ok(existsSync(join(w.root, 'rules', ROW)));
   w.write('isolated', '');
   const gone = w.sh(`isolate_row apply ${ROW} gha-ephemeral-first-party@${ROW}.service gha-exec /srv/gha/${ROW} repo:example-org/app; echo rc=$?`);
-  assert.match(gone.stdout, /RULE- {3}\S+: app-buildlane-e1 is no longer a build-lane row\n {2}UNISOLATE gha-ephemeral-first-party@app-buildlane-e1\.service[\s\S]*rc=0/);
+  assert.match(gone.stdout, /RULE- {3}\S+: app-buildlane-e1 no longer has a workflow rule in the lists\n {2}UNISOLATE gha-ephemeral-first-party@app-buildlane-e1\.service[\s\S]*rc=0/);
   assert.ok(!existsSync(join(w.root, 'rules', ROW)));
   assert.ok(!existsSync(join(w.units, `gha-ephemeral-first-party@${ROW}.service.d`, '20-isolated.conf')));
   // runas taken away, the key file's group kept: the guard stays.

@@ -132,6 +132,80 @@ The fake secret is made for the run; no real value is involved.
 Rollback at any step is removing the row from the list and re-running apply; the old account and
 directories are unchanged.
 
+## Redline rows run only their dispatch
+
+A Redline row's account reads the review's key files (`gha-redline`). A Redline row runs only its
+review's dispatch. The lock is in one place, the listener's start
+(`gha-ephemeral-run.sh`, after the mint step has registered the runner and before the listener comes
+online to take a job): a row labelled `redline` (any case), or one whose account is in `gha-redline`
+as the system gives it its groups, never runs as root and starts no listener unless its drop-in names
+its one rule (`PITLANE_ROW_ALLOW_FILE`) and that rule is a `redline.yml`; its registration stays
+offline. Only an ephemeral row passes through that start every job, so a Redline row is only ever an
+ephemeral one (`runner-config.mjs` and apply refuse a managed or adopted one; none exists). A
+listener already waiting when the guard arrives takes at most one job before its next start.
+`apply --restart-idle` restarts only the units it has queued, when they have no job: a unit whose
+drop-in or rule line that apply wrote, or whose restart an earlier apply kept. A deploy that
+changes the scripts alone queues none. So after one, replace each Redline listener that was started
+before it: `systemctl show -p ActiveEnterTimestamp gha-ephemeral-redline@<row>.service` gives a
+running unit's start, `systemctl restart` of that unit while its row has no job (no `Runner.Worker`
+under the row's directory) replaces the listener, and the same `show` then gives a start after the
+deploy. A unit that is not running needs nothing: it starts with the new script. The listener passes the verdict on
+(`PITLANE_REDLINE_ROW=1`) with the rule it verified (`PITLANE_REDLINE_RULE`). The job-start guard,
+which rereads the rule as each job starts, admits a job on a Redline row (by that, or by its account's
+own groups) only when the rule is still exactly the verified one; on any other row it admits no
+`redline.yml` rule, and groups it cannot read admit nothing. A rule
+changed while a listener waited admits nothing. The guard also asks GitHub, as the job starts, for the
+repository's default branch and its tip in one answer (GraphQL `defaultBranchRef`): the job's ref must
+be that branch and the workflow's own commit (`GITHUB_WORKFLOW_SHA`) that tip, so a dispatch or rerun
+whose ref or commit is not the current default and its tip runs nothing. It asks with a read-only token
+(Metadata and Contents: read) in
+`redline-meta.env` beside `redline.env` (`REDLINE_METADATA_TOKEN`,
+root:gha-redline-meta 0640, given to curl on stdin), and no token or no answer admits no job. Only a
+Redline row with its rule is given `gha-redline-meta` (apply adds it beside `gha-redline`); the org
+exception, which still runs pull requests, is not, so it cannot read the token. When a repository's
+default branch moves, move its row's `dispatch=` and run `gha-runners-apply.sh apply --restart-idle`,
+which restarts the idle row so its listener verifies the new rule. `register` configures no Redline row (by its label, or
+its service account's own groups), and a managed or adopted Redline row fails apply. Persistent
+runner services are outside this lock: the box runs none (every row is ephemeral), and a later change
+that brings one back must give it its own check. The job-start guard (`pitlane-build-guard.sh`)
+then lets only the `workflow_dispatch` of `redline.yml` on the rule's branch of the rule's repository
+start there, compared byte for byte before the job's first step. A pull request's own workflow or
+another repository's job is stopped; a job that asks only for `self-hosted` and lands on the row runs
+only if it is that same dispatch. Every review is that dispatch: the ops tick sends it from the default
+branch's `redline.yml` (platform `apps/ci`), which runs the default branch's files, not the pull request's.
+
+apply writes the rules. A Redline row is listed in `runners.isolated` with `dispatch=<branch>` (its
+default branch), and apply gives it the rule `<owner/repo> <branch> redline.yml` in the rules directory
+and points its drop-in at it. A Redline row apply cannot give a rule (no word, a word given twice or
+not a branch name git takes, on a build-lane row or a row that is not a Redline row, not of one
+repository or not ephemeral, or a rule, mark or drop-in it could not write, or a template or account
+it found missing) fails apply; when apply could write an isolated row's drop-in, it names the missing
+rule file. apply stops no unit for it: the
+listener's check is what keeps an ephemeral row from taking a job, whatever apply did or did not write,
+a unit started by hand or one an account change left behind included. So the host-scripts deploy
+alone stops every Redline listener that has no rule at its next start, and the apply after it gives
+each row its rule (`apply --restart-idle` restarts the rows whose drop-in or rule it wrote, when
+they have no job).
+
+The org-wide row (`oss-lane-redline-e1`, listed with its one org as `oss-lane-redline-e1:sprayberry-code`, so the same row in another org is not the exception) is the one row in `REDLINE_UNGUARDED_ROWS`: its repositories'
+reviews still run on their pull requests, the ops tick does not dispatch them, and it runs unguarded
+until it does. apply marks its drop-in `PITLANE_REDLINE_UNGUARDED=<org>`, its org's name, and the
+listener takes that mark only from an org registration whose target is exactly that org (the mint
+step's scope and target, the third and fourth fields of `.row`).
+
+What this guard settles is admission: which job may start on a repository's Redline row. It says
+nothing about what that row's account can read on the host. The isolation canary checks that, with
+a probe on a Redline row of pitlane (its host files against a list, and every other row's `_work`,
+the other Redline rows' included). No job of the canary's own workflow may start there, so the probe
+is a job of the one workflow that may: `redline.yml` takes a `probe` input, the canary run's id, and
+a dispatch that gives it reviews nothing and runs the probe job on the `redline` label. The guard
+admits it as it admits a review, since it is the same dispatch of `redline.yml` on the default
+branch at its tip, and the job checks out that commit, so the probe's script and its list are the
+default branch's. The canary's plant job sends the dispatch (`canary/redline-probe.mjs ask`), and
+its coverage job reads the run it started and fails an enforce run in which that probe did not pass
+on a Redline row. The canary workflow and the probe job are the operator's: a repository that runs
+this canary gives its own `redline.yml` the input and the job.
+
 ## Later, not in this change
 
 - **Network namespace per job.** Removes the shared loopback. Jobs spin up local servers, so each
@@ -258,13 +332,14 @@ that list is inconclusive (exit 2) rather than a pass.
 
 The canary runs two probes at once beside the plant. pitlane has one exec row, so at least one probe
 runs on a pool row, and the coverage job (`canary/probe-coverage.mjs`) fails an enforce run in which no
-passing probe did. A third probe, `probe-redline`, runs on pitlane's Redline row (pitlane-redline-e1)
-and reads its list of expected host files from `canary/expected-readable-redline.txt`: the probe's
-`EXPECTED_READABLE` setting names that file, a file name under `canary/` and not a host path, and
-the file lists the host paths the probe may read (the Redline key files, the second lens's two, and
-both lenses' model pins files among them). Coverage fails an enforce run in which it did not pass on a
-Redline row. Its sibling check covers every other row's `_work`, so a Redline row that could still
-read another Redline row's directory is a finding. It runs daily in enforce mode. The OSS rows are
+passing probe did. A third probe runs on a Redline row of pitlane, inside the dispatch of its
+`redline.yml` (Redline rows run only their dispatch, above), and reads its list of expected host
+files from a second file under `canary/`: the probe's `EXPECTED_READABLE` setting names it, a file
+name under `canary/` and not a host path, and the file lists the host paths that row's account is
+given (the review's key files and the files installed beside them). That list names where a host
+keeps those files, so each host writes its own and this one's is not part of the public edition.
+The coverage job fails an enforce run in which it did not pass on a Redline row. The canary runs
+daily in enforce mode. The OSS rows are
 registered to the sprayberry-code org, which pitlane's jobs cannot reach; a copy of the probe in a
 repository of that org is how those rows get one.
 
@@ -327,5 +402,7 @@ How they stay private:
 Per-row accounts are live for the rows listed in `runners/runners.isolated`: the first-party exec rows
 (the pool rows and the lane rows included), the Redline rows and the OSS rows, each with its tier's
 group where it has one. The root build rows cannot be listed (above). With every exec row on its own
-account the canary enforces, daily, from a pool row and from pitlane's Redline row. gVisor for the OSS
+account the canary enforces, daily, from a pool row and from a Redline row of pitlane (above: the
+guard settles admission, and the Redline probe runs inside the dispatch it admits). The Redline rows
+of one repository run only the dispatch of their `redline.yml`. gVisor for the OSS
 exec rows is designed above and not built.

@@ -41,6 +41,20 @@ const LABELS = /^self-hosted,Linux,X64(,[A-Za-z0-9._-]+)*$/;
 const GROUP = /^[a-z_][a-z0-9_-]{0,31}$/;
 const ACCOUNT = /^gx-[a-z0-9][a-z0-9-]*$/;
 
+/**
+ * A dispatch= branch: the guard's rule characters (letters, digits, `.`, `_`, `/`, `-`; git takes more), and a name git takes as a branch (git
+ * check-ref-format's rules for these characters, plus the two git branch refuses: a leading `-` and
+ * HEAD). apply's valid_branch asks git itself; runner-config.test.mjs holds the two to one table.
+ */
+/** Ephemeral org rows that run without dispatch=, each with the one org it is for (gha-runners-apply.sh's REDLINE_UNGUARDED_ROWS, <row>:<org>). */
+export const REDLINE_UNGUARDED_ROWS = [['oss-lane-redline-e1', 'sprayberry-code']];
+
+export function isBranchName(b) {
+  if (!/^[A-Za-z0-9._/-]+$/.test(b) || b === 'HEAD' || b.startsWith('-')) return false;
+  if (b.includes('..') || b.endsWith('.')) return false;
+  return b.split('/').every((c) => c !== '' && !c.startsWith('.') && !c.endsWith('.lock'));
+}
+
 /** The lines of a config file that carry data: { n, words } with comments and blank lines removed. */
 export function rows(text) {
   return text.split('\n').map((l, i) => ({ n: i + 1, raw: l, words: l.replace(/#.*$/, '').trim().split(/\s+/).filter(Boolean) })).filter((r) => r.words.length);
@@ -117,6 +131,7 @@ export function configProblems(texts) {
     let groups = null;
     let account = `gx-${name}`;
     let accountWords = 0;
+    let dispatchWords = 0;
     for (const o of opts) {
       if (o === 'runas') {
         // A run account (docs/run-accounts.md): apply holds a row it cannot serve, so this says so first.
@@ -142,11 +157,29 @@ export function configProblems(texts) {
         else if (r && r.dir !== `/srv/gha/${name}`) at(f, n, `${name}: review needs the row's own directory, /srv/gha/${name}`);
         continue;
       }
+      const d = /^dispatch=(.*)$/.exec(o);
+      if (d) {
+        // A Redline row that runs only the workflow_dispatch of its repository's redline.yml on this
+        // branch (the job-start guard, docs/isolation.md): apply holds a row it cannot describe.
+        const r = manifest.get(name);
+        if (++dispatchWords === 2) at(f, n, `${name}: dispatch= is given twice`);
+        if (!isBranchName(d[1])) at(f, n, `${name}: dispatch=${d[1]} is not a branch name`);
+        else if (opts.includes('runas') || opts.includes('groups=gha-buildlane') || opts.includes('groups=gha-runas')) at(f, n, `${name}: dispatch= is not for a build-lane row`);
+        else if (r && !/^repo:[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(r.scope)) at(f, n, `${name}: dispatch= needs a repo: row, of one repository`);
+        // Whether a row without the label or the list's gha-redline is a Redline row can depend on its
+        // account's groups on the host, which only apply sees: apply refuses the word on a row that is not.
+        else if (r && r.mode !== 'ephemeral') at(f, n, `${name}: dispatch= is for an ephemeral row`);
+        continue;
+      }
       const m = /^(groups|account)=(.*)$/.exec(o);
-      if (!m) at(f, n, `${name}: ${o} is not groups=, account=, runas or review`);
+      if (!m) at(f, n, `${name}: ${o} is not groups=, account=, dispatch=, runas or review`);
       else if (m[1] === 'groups') {
+        // apply reads the first; a second is refused rather than read two ways.
+        if (groups !== null) { at(f, n, `${name}: groups= is given twice`); continue; }
         groups = m[2];
         if (groups !== 'none' && !GROUP.test(groups)) at(f, n, `${name}: groups=${groups} is not a group name`);
+        // apply gives the Redline metadata token's group itself, to a Redline row with its rule only.
+        if (groups === 'gha-redline-meta') at(f, n, `${name}: groups=gha-redline-meta is given by apply alone, to a Redline row with its rule`);
       } else {
         account = m[2];
         // apply takes the first and counts the last: one identity per row, or the two disagree.
@@ -157,7 +190,29 @@ export function configProblems(texts) {
     if (!ACCOUNT.test(account)) at(f, n, `${name}: account ${account} is not a gx- account name`);
     if (accounts.has(account)) at(f, n, `${name}: account ${account} is also ${accounts.get(account)}'s`);
     accounts.set(account, name);
-    isolated.set(name, { n, groups });
+    isolated.set(name, { n, groups, dispatch: dispatchWords > 0, keyrow: opts.includes('runas') || groups === 'gha-buildlane' || groups === 'gha-runas' });
+  }
+  // A Redline row (labelled redline, run as gha-redline, or given groups=gha-redline) runs only its
+  // review's dispatch, and only as an ephemeral row: apply fails for one without its dispatch= word. Org rows
+  // named in REDLINE_UNGUARDED_ROWS are the known exception (gha-runners-apply.sh).
+  for (const [name, r] of manifest) {
+    const iso = isolated.get(name);
+    // The group the row's unit gets: an isolated row's groups= (none: no group), else its tier account's.
+    const group = !iso || r.mode !== 'ephemeral' || iso.groups === null ? r.user : iso.groups === 'none' ? '' : iso.groups;
+    const red = r.labels.toLowerCase().split(',').includes('redline') || group === 'gha-redline';
+    if (!red) continue;
+    if (r.mode !== 'ephemeral') { at('runners.manifest', r.n, `${name} is a Redline row, which runs only as an ephemeral row (its listener checks its rule at every start)`); continue; }
+    if (iso?.dispatch) continue;
+    const labelled = r.labels.toLowerCase().split(',').includes('redline');
+    // A gha-redline row without the label has its own problem already (give it groups=none).
+    if (iso && !labelled && r.user === 'gha-redline') continue;
+    if (iso && REDLINE_UNGUARDED_ROWS.some(([row, org]) => row === name && r.scope === `org:${org}`)) {
+      // Never a build-lane or runas row (apply's isolated_keyrow).
+      if (iso.keyrow) at('runners.isolated', iso.n, `${name} is in REDLINE_UNGUARDED_ROWS and is never a build-lane or runas row`);
+      continue;
+    }
+    if (!iso) at('runners.manifest', r.n, `${name} is a Redline row: list it in runners.isolated with dispatch=<its default branch>`);
+    else at('runners.isolated', iso.n, `${name} is a Redline row and needs dispatch=<its default branch>`);
   }
   for (const [name, r] of manifest) {
     const iso = isolated.get(name);

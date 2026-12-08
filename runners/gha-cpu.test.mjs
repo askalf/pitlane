@@ -110,7 +110,7 @@ test('a bad option holds the row and writes nothing', () => {
 });
 
 test('the apply loop runs cpu_row for ephemeral rows right after the isolation step', () => {
-  const iso = APPLY.indexOf('isolate_row "$mode" "$name" "$unit" "$user" "$dir" "$scope" || continue');
+  const iso = APPLY.indexOf('isolate_row "$mode" "$name" "$unit" "$user" "$dir" "$scope" || {');
   const cpu = APPLY.indexOf('cpu_row "$mode" "$name" "$unit" "$dir" || continue');
   assert.ok(iso > 0 && cpu > iso, 'cpu_row is called after isolate_row');
 });
