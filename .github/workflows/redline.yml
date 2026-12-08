@@ -1,9 +1,10 @@
 # Redline, the gating code review, as this repository's CI check. The review itself lives in
-# askalf/ci (redline-review.yml): read-only tools, verdict pass or fail. On pull_request it reviews
-# same-repository pull requests that are not drafts. It can also be dispatched on the default branch
-# for a head the pull_request run cannot vouch for (a PR that changes CI, a re-read after a
-# description edit); that run executes the default branch's workflow files, not the PR's, and
-# reviews the head it is given.
+# askalf/ci (redline-review.yml): read-only tools, verdict pass or fail. Every review here is a
+# dispatch of this workflow on the default branch that names the pull request and the head to
+# read: that run executes the default branch's workflow files, not the PR's, and reviews the head
+# it is given. A pull_request run of this workflow starts no job: the review job's condition below
+# takes workflow_dispatch only, so the job is skipped and the run stays on the pull request as a
+# skipped check.
 name: Redline
 # The dispatcher finds its run by this title; keep it exact.
 run-name: ${{ github.event_name == 'workflow_dispatch' && format('Redline review {0}#{1} @ {2}{3}', github.repository, inputs.pr, inputs.head, inputs.reread && ' (re-read)' || '') || github.event.pull_request.title }}
@@ -43,11 +44,12 @@ concurrency:
 
 jobs:
   review:
-    # Same-repository PRs only, and not drafts: gated here as well as in the called workflow, so a
-    # fork's code never reaches the self-hosted runner even if the callee changes. A dispatch is
-    # checked by the called workflow (open, not a draft, head in this repository) before anything
-    # is fetched.
-    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository)
+    # A dispatch only: gated here as well as in the called workflow, which skips a pull_request
+    # call that names a self-hosted runner of this owner's, so no pull request's job is scheduled on
+    # the review's runner even if the callee changes. A dispatch is checked by the called workflow
+    # (on the default branch, the pull request open, not a draft and at the named head) before
+    # anything is fetched.
+    if: github.event_name == 'workflow_dispatch'
     # Pinned so a change to the review workflow reaches this repository only through a reviewed bump here.
     uses: askalf/ci/.github/workflows/redline-review.yml@fbaf53f7768c9d6e7f88fb91144230d56d6d1fc9 # main 2026-12-08, askalf/ci#295
     with:
