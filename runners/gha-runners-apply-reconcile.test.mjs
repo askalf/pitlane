@@ -438,7 +438,25 @@ test("a Redline row gets its repository's redline.yml on its dispatch= branch as
   const still = h.calls().length;
   assert.equal(h.apply('', '--restart-idle').status, 0);
   assert.doesNotMatch(h.calls().slice(still), new RegExp(`systemctl restart ${UNIT2.replace(/[.@]/g, (c) => '\\' + c)}`));
+  // A changed line that cannot be written (the sweep has taken the old one away by then) keeps the
+  // row's restart: the apply that writes it has no old line to compare, and still restarts the row.
   h.write('isolated', `${ROW2} groups=gha-redline dispatch=master\n`);
+  const unwritten = h.apply('write_rule() { return 1; }', '--restart-idle');
+  assert.equal(unwritten.status, 1, unwritten.stdout);
+  assert.match(unwritten.stdout, /hold    \S+: its workflow rule \S+ could not be written/);
+  assert.ok(!existsSync(join(h.root, 'rules', ROW2)), 'the old line is gone and the new one is not written');
+  assert.ok(existsSync(join(h.root, 'lockdir', 'restart', UNIT2)), 'the restart is kept');
+  const retried = h.calls().length;
+  const written = h.apply('', '--restart-idle');
+  assert.equal(written.status, 0, written.stdout);
+  assert.equal(readFileSync(join(h.root, 'rules', ROW2), 'utf8'), 'askalf/web master redline.yml\n');
+  assert.match(h.calls().slice(retried), new RegExp(`systemctl restart ${UNIT2.replace(/[.@]/g, (c) => '\\' + c)}`));
+  assert.ok(!existsSync(join(h.root, 'lockdir', 'restart', UNIT2)), 'and no longer kept');
+  // A first rule that cannot be written keeps no restart: no running listener holds an older line.
+  rmSync(join(h.root, 'rules', ROW2));
+  const first = h.apply('write_rule() { return 1; }', '--restart-idle');
+  assert.equal(first.status, 1, first.stdout);
+  assert.ok(!existsSync(join(h.root, 'lockdir', 'restart', UNIT2)), 'a first rule keeps no restart');
   assert.equal(h.apply().status, 0);
   // A word apply cannot read, from the guarded row: the rule goes, the drop-in still names it.
   for (const [words, why] of [
