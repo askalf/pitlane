@@ -36,6 +36,15 @@ A separate unit, `pitlane-supervisor.service`, root, not a thread of the dispatc
 - Output: `/run/askalf/pitlane/status.json` (the snapshot and every finding) and Prometheus text on
   `127.0.0.1` for the metrics step. The alert path is the one that exists: the host's runner watchdog
   reads `status.json` and turns open findings into its one anomaly line. No new channel.
+- The journal gets one line when a finding appears or changes severity and one (`cleared`, with its
+  class and its row if it has one) when it is gone. A finding may name the part of it that stays the
+  same while it stands (`what` in `status.json`): the detectors name one where the text carries an age,
+  a share of the window, or a count of jobs, of failed exits or of OOM kills. Such a finding is told
+  apart by that part, so the number moving writes no line, and its `cleared` line adds the part in
+  brackets (`cleared queue-wait (p50)`). A finding that names none is told apart by its whole text: any
+  change in the text is a new line and a `cleared` one, and two such findings of one class and row
+  clear with the same line. `status.json` carries the text as of the last tick. A runner-suspect
+  finding names its runners and its kinds of ending, so it is written again when either changes.
 - `status.json`, `metrics.prom` and the dispatcher's files are 0640 to the dashboard reader's group, the
   directory 0711 and the held marks root's alone, so no job reads the runner map (`docs/isolation.md`,
   Host state files).
