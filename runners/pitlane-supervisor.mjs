@@ -53,7 +53,13 @@ export function parseRowPinned(text) {
 /** `systemctl show` key=value output -> the fields the detectors read. */
 export function parseShow(text, now = Date.now()) {
   const kv = Object.fromEntries(text.split('\n').filter((l) => l.includes('=')).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
-  const since = Date.parse(kv.InactiveEnterTimestamp || '');
+  // A unit on its way down has not entered inactive yet, so InactiveEnterTimestamp still names the
+  // stop before this one: a row parked a second ago read as stopping for as long as it had run. Its
+  // age is read from ActiveExitTimestamp, when this stop began; the later of the two, so a unit that
+  // never reached active this time is aged as before.
+  const entered = Date.parse(kv.InactiveEnterTimestamp || '');
+  const left = kv.ActiveState === 'deactivating' ? Date.parse(kv.ActiveExitTimestamp || '') : NaN;
+  const since = Number.isNaN(left) ? entered : Number.isNaN(entered) ? left : Math.max(left, entered);
   return {
     active: kv.ActiveState || 'unknown',
     sub: kv.SubState || '',
@@ -214,7 +220,12 @@ function recentFailures() {
   }
 }
 
-const systemctlShow = (unit) => execFileSync('systemctl', ['show', '-p', 'ActiveState,SubState,Result,ExecMainStatus,NRestarts,UnitFileState,InactiveEnterTimestamp,ControlGroup,User,CPUAffinity', unit], { encoding: 'utf8' });
+// TZ=UTC for this one command: systemctl prints a timestamp with its own zone's abbreviation, and
+// Date.parse reads few of those ("UTC" and the United States ones, not "CET" or "CEST"). On a host in a
+// zone it cannot read every age was zero, so no stopped row ever passed the down grace. The variable
+// and not systemctl's --timestamp=utc, which a systemd before 247 rejects.
+export const showEnv = (env) => ({ ...env, TZ: 'UTC' });
+const systemctlShow = (unit) => execFileSync('systemctl', ['show', '-p', 'ActiveState,SubState,Result,ExecMainStatus,NRestarts,UnitFileState,InactiveEnterTimestamp,ActiveExitTimestamp,ControlGroup,User,CPUAffinity', unit], { encoding: 'utf8', env: showEnv(process.env) });
 
 /** Age in ms of a live Runner.Worker in the unit's cgroup, or null. Process start time comes from /proc. */
 function workerAge(cgroup) {

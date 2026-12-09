@@ -1,7 +1,7 @@
 // node --test runners/pitlane-supervisor.test.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cpuWindows, hostNumbers, journalLine, metricsText, parseAffinity, parseHeldMark, parseIsolated, parsePinned, parseRowPinned, parseShow, parseStat, pauseMs, failuresByUnit, scopeToken, supervisedRows } from './pitlane-supervisor.mjs';
+import { cpuWindows, hostNumbers, journalLine, metricsText, parseAffinity, parseHeldMark, parseIsolated, parsePinned, parseRowPinned, parseShow, parseStat, pauseMs, failuresByUnit, scopeToken, supervisedRows, showEnv } from './pitlane-supervisor.mjs';
 import { hostRowNames, ofHost } from './pitlane-waits.mjs';
 
 test('ticks start a cadence apart whatever the tick took; a tick past the cadence gets a short breath, not the next tick at once', () => {
@@ -34,6 +34,23 @@ test('an inactive unit carries how long it has been inactive; a disabled one is 
   const p = parseShow(out, Date.parse('2026-10-15T15:15:00Z'));
   assert.equal(p.inactiveMs, 5 * 60000);
   assert.equal(p.enabled, false);
+});
+
+test('a unit on its way down is aged from when this stop began, not from the stop before it', () => {
+  const show = (state, extra) => `ActiveState=${state}\nSubState=stop-sigint\nResult=success\nExecMainStatus=0\nNRestarts=0\nUnitFileState=enabled\nInactiveEnterTimestamp=Thu 2026-10-15 15:00:00 UTC\n${extra}`;
+  const now = Date.parse('2026-10-15T15:10:01Z');
+  assert.equal(parseShow(show('deactivating', 'ActiveExitTimestamp=Thu 2026-10-15 15:10:00 UTC\n'), now).inactiveMs, 1000, 'ten minutes of running are not ten minutes of stopping');
+  assert.equal(parseShow(show('deactivating', 'ActiveExitTimestamp=Thu 2026-10-15 14:50:00 UTC\n'), now).inactiveMs, 10 * 60000 + 1000, 'never active this time: aged from the last stop, as before');
+  assert.equal(parseShow(show('deactivating', 'ActiveExitTimestamp=\n'), now).inactiveMs, 10 * 60000 + 1000, 'no exit time: the last stop');
+  assert.equal(parseShow(show('inactive', 'ActiveExitTimestamp=Thu 2026-10-15 15:10:00 UTC\n'), now).inactiveMs, 10 * 60000 + 1000, 'a stopped unit is aged from when it stopped');
+});
+
+test('unit timestamps are asked for in UTC: a zone abbreviation is not a time parseShow can age', () => {
+  assert.deepEqual(showEnv({ PATH: '/usr/bin', TZ: 'Europe/Berlin' }), { PATH: '/usr/bin', TZ: 'UTC' }, 'the rest of the environment is kept');
+  const show = (stamp) => `ActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nNRestarts=0\nUnitFileState=enabled\nInactiveEnterTimestamp=${stamp}\n`;
+  const now = Date.parse('2026-07-08T00:36:09Z');
+  assert.equal(parseShow(show('Wed 2026-07-08 00:31:09 UTC'), now).inactiveMs, 5 * 60000);
+  assert.equal(parseShow(show('Wed 2026-07-08 02:31:09 CEST'), now).inactiveMs, 0, 'the same moment as a host in that zone prints it otherwise: no age');
 });
 
 test('only failed exits are counted: a row that finishes a job and restarts is not a crash loop', () => {
