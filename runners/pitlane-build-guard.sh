@@ -92,7 +92,7 @@ if [ -n "$row_mode" ]; then
   redline_row=''
   [ "${PITLANE_REDLINE_ROW:-}" != 1 ] || redline_row=1
   if my_groups=$(id -Gn 2>/dev/null); then
-    case " $my_groups " in *" ${PITLANE_REDLINE_GROUP:-gha-redline} "*) redline_row=1 ;; esac
+    case " $my_groups " in *" gha-redline "*) redline_row=1 ;; esac
   else row_line=''; fi
   if [ -n "$redline_row" ] && [[ "$row_line" != *" redline.yml" ]]; then row_line=''; fi
   # And the other way: a row that is not a Redline row (a build-lane listener, which may hold the build

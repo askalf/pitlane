@@ -91,7 +91,8 @@ reason about and to audit.
   still be read short, so an update that can overlap an apply replaces the list whole: `install.sh`
   writes each file beside its destination, sets its owner and mode, and renames it over the old one.
 - A restart apply queues and does not do (run without `--restart-idle`, a job running, an enable or a
-  restart that failed) is kept in `/run/gha-runners-apply/restart`, a file per unit, until an apply
+  restart that failed, a changed rule line that could not be written) is kept in
+  `/run/gha-runners-apply/restart`, a file per unit, until an apply
   with `--restart-idle` restarts the unit when it has no job, or finds it stopped (it then reads its
   drop-ins at its next start). Without it, a unit whose drop-in is already on disk would not be queued
   again, and a runner running from before would go on taking jobs as its old account.
@@ -140,7 +141,15 @@ review's dispatch. The lock is in one place, the listener's start
 online to take a job): a row labelled `redline` (any case), or one whose account is in `gha-redline`
 as the system gives it its groups, never runs as root and starts no listener unless its drop-in names
 its one rule (`PITLANE_ROW_ALLOW_FILE`) and that rule is a `redline.yml`; its registration stays
-offline. Only an ephemeral row passes through that start every job, so a Redline row is only ever an
+offline. The two group names (`gha-redline`, and `gha-redline-meta` below) are fixed in apply and
+the listener, and the job-start guard checks the first by the same name. They once had settings
+(`GHA_REDLINE_GROUP`, `GHA_REDLINE_META_GROUP`, `PITLANE_REDLINE_GROUP`, `PITLANE_REDLINE_META_GROUP`),
+which are no longer read. A host that set one does three things before it takes these scripts: it
+moves the review's key files and the metadata token to the two groups, it moves its accounts' own
+memberships of the old groups to them, and it replaces the old key group in its rows' `groups=`
+entries (`runners.isolated`) with `gha-redline`. `gha-redline-meta` is never written there: apply
+gives it to a Redline row that has its rule (below).
+Only an ephemeral row passes through that start every job, so a Redline row is only ever an
 ephemeral one (`runner-config.mjs` and apply refuse a managed or adopted one; none exists). A
 listener already waiting when the guard arrives takes at most one job before its next start.
 `apply --restart-idle` restarts only the units it has queued, when they have no job: a unit whose

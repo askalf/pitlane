@@ -728,6 +728,16 @@ test("a Redline row (in the review keys' group, or labelled redline) starts no l
     assert.notEqual(r.status, 0, groups);
     assert.match(r.text, /and its row names no workflow rule: it starts no listener/, groups);
   }
+  // The two group names are fixed. A setting left over from when each had one, naming another group,
+  // hides neither membership: an unlabelled account in either group still starts no listener without its rule.
+  for (const [groups, env] of [
+    ['gx-app-e1 gha-redline-meta', { PITLANE_REDLINE_META_GROUP: 'some-other-group' }],
+    ['gx-app-e1 gha-redline', { PITLANE_REDLINE_GROUP: 'some-other-group' }],
+  ]) {
+    const r = runStep((dir) => `${dir} self-hosted,app-exec repo askalf/app\n`, { guard: 'exec', uid: 1000, groups, env });
+    assert.notEqual(r.status, 0, groups);
+    assert.match(r.text, /and its row names no workflow rule: it starts no listener/, groups);
+  }
   assert.equal(exempt.status, 0, exempt.text);
   assert.ok(exempt.text.includes('STARTED=unset\n'), exempt.text);
   for (const [scope, mark] of [['repo askalf', 'askalf'], ['pool askalf', 'askalf'], ['', 'askalf'], ['org', 'askalf'], ['org other', 'askalf'], ['org askalf', '']]) {

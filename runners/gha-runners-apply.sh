@@ -69,7 +69,12 @@ REVIEW_BROKER="${GHA_REVIEW_BROKER:-/opt/askalf/pitlane-review.mjs}"
 REVIEW_CLIENT="${GHA_REVIEW_CLIENT:-/opt/askalf/pitlane-review}"   # what a fix lane's FIX_REVIEW_VIA names
 REVIEW_GROUP=gha-review-broker
 REVIEW_ACCOUNT=pitlane-review
-REDLINE_GROUP=gha-redline   # the group of Redline's env file, prompt and model pins
+# The group of Redline's env file, prompt and model pins, and the group of the Redline rows' metadata
+# token. Fixed names, with no setting: the listener (gha-ephemeral-run.sh) tells a Redline row's
+# account by these same two names. The job-start guard (pitlane-build-guard.sh) checks the first
+# name itself and otherwise goes by the mark the listener exports (PITLANE_REDLINE_ROW).
+REDLINE_GROUP=gha-redline
+REDLINE_META_GROUP=gha-redline-meta
 # Where the door's approving reviews go on record for the gate's hold (askalf/ci REDLINE_LOCAL_READS):
 # the one path the door's unit may write outside its own (pitlane-review@.service ReadWritePaths=).
 REVIEW_RECORDS="${GHA_REVIEW_RECORDS:-/var/lib/askalf/redline-approved}"
@@ -158,9 +163,7 @@ pool_of() {  # pool_of <user> -> exec | read | write | redline | first-party | b
 # review's dispatch (dispatch_rule; the listener, gha-ephemeral-run.sh, enforces it at every start), but
 # the rows of a whole org named here, each as <row>:<org>, the one org it is for: a row whose manifest
 # names another org is not the exception (docs/isolation.md).
-REDLINE_GROUP="${GHA_REDLINE_GROUP:-gha-redline}"
 REDLINE_UNGUARDED_ROWS="${GHA_REDLINE_UNGUARDED_ROWS-oss-lane-redline-e1:sprayberry-code}"
-REDLINE_META_GROUP="${GHA_REDLINE_META_GROUP:-gha-redline-meta}"
 EPHEMERAL_TEMPLATES="gha-ephemeral@ gha-ephemeral-read@ gha-ephemeral-write@ gha-ephemeral-redline@ gha-ephemeral-first-party@ gha-ephemeral-build@"
 template_for() {  # template_for <user> -> unit template name without the instance
   case "$(pool_of "$1")" in
@@ -453,7 +456,7 @@ drop_rule() {  # drop_rule <mode> <row> <unit> [<why>]: takes away a row's workf
 }
 
 isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir> [<scope>]; adds to reconcile's changed and to_restart
-  local mode=$1 name=$2 unit=$3 tier_user=$4 dir=$5 scope=${6:-} path acct cache want have grp line="" rule="" repo rc=0 unguarded="" prev_line=""
+  local mode=$1 name=$2 unit=$3 tier_user=$4 dir=$5 scope=${6:-} path acct cache want have grp line="" rule="" repo rc=0 unguarded="" prev_line="" relined=""
   path="$UNIT_DIR/$unit.d/$ISO_DROPIN"
   if is_isolated "$name"; then
     acct=$(isolated_account "$name")
@@ -549,13 +552,20 @@ isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir> [<scope>
       prev_line=$(cat -- "$rule" 2>/dev/null || true)
       if [ "$prev_line" != "$line" ] || [ "$(stat -c '%U %G %a' -- "$rule" 2>/dev/null)" != "root $acct 640" ]; then
         log "  RULE    $rule for $name"
-        if [ "$mode" = apply ] && ! write_rule "$rule" "$line" "$acct"; then
-          log "  hold    $unit: its workflow rule $rule could not be written"; failed=1; return 1
-        fi
         # A listener verifies its rule when it starts: a rule whose line changed under an unchanged
         # drop-in is picked up at the row's next start, so the row is restarted like one whose drop-in
         # changed. (A first rule, or one only re-owned, changes no line a running listener holds.)
-        if [ "$want" = "$have" ] && { { [ -n "$prev_line" ] && [ "$prev_line" != "$line" ]; } || [[ "${RULE_LINE_CHANGED- }" == *" $name "* ]]; }; then
+        relined=""
+        if { [ -n "$prev_line" ] && [ "$prev_line" != "$line" ]; } || [[ "${RULE_LINE_CHANGED- }" == *" $name "* ]]; then relined=1; fi
+        if [ "$mode" = apply ] && ! write_rule "$rule" "$line" "$acct"; then
+          # The sweep has taken the old line away by now, so the apply that does write the new one
+          # finds no old line to tell the change by: the restart is kept for it here.
+          if [ -n "$relined" ] && ! keep_restart "$unit" "$dir"; then
+            log "  ERR     $unit: its restart could not be kept for the next apply ($RESTART_PENDING)"
+          fi
+          log "  hold    $unit: its workflow rule $rule could not be written"; failed=1; return 1
+        fi
+        if [ "$want" = "$have" ] && [ -n "$relined" ]; then
           changed=$((changed + 1)); to_restart+=("$unit|$dir")
         fi
       fi

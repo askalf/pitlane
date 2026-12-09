@@ -5,7 +5,11 @@
 // dispatch instead: redline.yml takes a `probe` input, the canary run's id, and then runs
 // canary/isolation-probe.sh on a Redline row in place of a review. This file is the canary's two ends
 // of it:
-//   ask   the plant job's step: dispatch redline.yml on the default branch for this canary run
+//   ask   the plant job's step: dispatch redline.yml on the default branch for this canary run.
+//         The redline.yml it asks is the operator's own, given the `probe` and `mode` inputs and
+//         the probe job (docs/isolation.md). One without the inputs is refused by GitHub and `ask`
+//         fails; one with the inputs and no probe job takes the dispatch, and an enforce run's
+//         coverage job is what fails then.
 //   the coverage job (probe-coverage.mjs) finds that run by its title and reads its probe job
 import { pathToFileURL } from 'node:url';
 
