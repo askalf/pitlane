@@ -481,11 +481,25 @@ async function tick(state) {
   writePrivate(join(OUT_DIR, 'metrics.prom'), metricsText(status), READ_GID);
   // The numbers shown outside the box (docs/showcase.md): 24 h, every repository together, none named.
   try { writePublic(join(OUT_DIR, 'public'), published); } catch (err) { log(`public numbers not written: ${err?.message ?? err}`); }
-  // One line per finding per change, so the journal stays readable on a steady fault.
-  const keys = new Set(findings.map((f) => `${f.class}|${f.row ?? ''}|${f.msg}`));
-  for (const f of findings) if (!state.logged.has(`${f.class}|${f.row ?? ''}|${f.msg}`)) log(`${f.severity} ${f.class}${f.row ? ` ${f.row}` : ''}: ${f.msg}`);
-  for (const k of state.logged) if (!keys.has(k)) log(`cleared ${k.split('|').slice(0, 2).join(' ')}`);
-  state.logged = keys;
+  const changes = journalChanges(findings, state.logged);
+  for (const line of changes.lines) log(line);
+  state.logged = changes.logged;
+}
+
+/**
+ * One line when a finding appears or changes severity and one when it clears, so the journal stays
+ * readable on a steady fault. A finding is the same finding while its class, row and `what` hold (its
+ * whole text, for one that names no `what`): an age, a share or a count that moves in the text is not
+ * a change. logged maps each standing finding to the severity last written and to the name its
+ * cleared line carries: class, row, and `what` in brackets when the finding names one. Two findings of
+ * one class and row that name no `what` clear with the same line.
+ */
+export function journalChanges(findings, logged) {
+  const standing = new Map(findings.map((f) => [`${f.class}|${f.row ?? ''}|${f.what ?? f.msg}`, f]));
+  const lines = [];
+  for (const [k, f] of standing) if (logged.get(k)?.severity !== f.severity) lines.push(`${f.severity} ${f.class}${f.row ? ` ${f.row}` : ''}: ${f.msg}`);
+  for (const [k, was] of logged) if (!standing.has(k)) lines.push(`cleared ${was.name}`);
+  return { lines, logged: new Map([...standing].map(([k, f]) => [k, { severity: f.severity, name: [f.class, f.row, f.what && `(${f.what})`].filter(Boolean).join(' ') }])) };
 }
 
 /**
@@ -505,7 +519,7 @@ async function main() {
   privateDir(OUT_DIR, 0o711);
   privateDir(join(OUT_DIR, 'held'), 0o700);
   makePrivate([join(OUT_DIR, 'status.json'), join(OUT_DIR, 'metrics.prom')], READ_GID);
-  const state = { seen: {}, logged: new Set(), slices: {}, started: {}, deregistered: {}, recycled: {}, restarted: {}, healsTotal: 0, denied: new Set(), untokened: new Set() };
+  const state = { seen: {}, logged: new Map(), slices: {}, started: {}, deregistered: {}, recycled: {}, restarted: {}, healsTotal: 0, denied: new Set(), untokened: new Set() };
   log(`${MODE === 'heal' ? `heal mode: a down row is started again, a stale registration deleted and a row that will not claim a queued job restarted, once an hour each; a crash-looping row stopped and held for ${HEAL.holdMs / 60000} min; a failed or hung dispatcher restarted once per ${HEAL.dispatcherRenagMs / 60000} min` : 'observe only'}; tick ${TICK_SEC}s, status at ${OUT_DIR}/status.json`);
   for (;;) {
     const started = Date.now();

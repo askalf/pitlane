@@ -1,7 +1,8 @@
 // node --test runners/pitlane-supervisor.test.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cpuWindows, hostNumbers, journalLine, metricsText, parseAffinity, parseHeldMark, parseIsolated, parsePinned, parseRowPinned, parseShow, parseStat, pauseMs, failuresByUnit, scopeToken, supervisedRows, showEnv } from './pitlane-supervisor.mjs';
+import { cpuWindows, hostNumbers, journalLine, metricsText, parseAffinity, parseHeldMark, parseIsolated, parsePinned, parseRowPinned, parseShow, parseStat, pauseMs, failuresByUnit, scopeToken, supervisedRows, showEnv, journalChanges } from './pitlane-supervisor.mjs';
+import { queueWait, slicePressure, down, diskPressure, runnerSuspect } from './pitlane-supervisor-detect.mjs';
 import { hostRowNames, ofHost } from './pitlane-waits.mjs';
 
 test('ticks start a cadence apart whatever the tick took; a tick past the cadence gets a short breath, not the next tick at once', () => {
@@ -51,6 +52,65 @@ test('unit timestamps are asked for in UTC: a zone abbreviation is not a time pa
   const now = Date.parse('2026-07-08T00:36:09Z');
   assert.equal(parseShow(show('Wed 2026-07-08 00:31:09 UTC'), now).inactiveMs, 5 * 60000);
   assert.equal(parseShow(show('Wed 2026-07-08 02:31:09 CEST'), now).inactiveMs, 0, 'the same moment as a host in that zone prints it otherwise: no age');
+});
+
+test('the journal gets one line while a finding stands, whatever its numbers do, and one when it clears', () => {
+  const waits = (n, p50, p90) => queueWait({ waits: { all: { n, p50, p90 } } });
+  let j = journalChanges(waits(36, 6000, 9000), new Map());
+  assert.deepEqual(j.lines, ['warn queue-wait: last hour: p50 6s over 5s (36 jobs)']);
+  j = journalChanges(waits(35, 7000, 9000), j.logged);
+  assert.deepEqual(j.lines, [], 'the same fault with other numbers is no new line and no cleared line');
+  j = journalChanges(waits(35, 7000, 31000), j.logged);
+  assert.deepEqual(j.lines, ['warn queue-wait: last hour: p90 31s over 30s (35 jobs)'], 'p90 over its target is another finding');
+  j = journalChanges(waits(35, 4000, 31000), j.logged);
+  assert.deepEqual(j.lines, ['cleared queue-wait (p50)'], 'p50 is back inside while p90 still stands, and the line says which');
+  j = journalChanges([], j.logged);
+  assert.deepEqual(j.lines, ['cleared queue-wait (p90)']);
+  assert.equal(j.logged.size, 0);
+
+  const slices = (a, b) => slicePressure({ slices: { 'gha.slice': { oomKills: 0, throttledShare: 0, cpuStallShare: a, memStallShare: 0 }, 'gha-exec.slice': { oomKills: 0, throttledShare: 0, cpuStallShare: b, memStallShare: 0 } } });
+  j = journalChanges(slices(0.15, 0.2), new Map());
+  assert.equal(j.lines.length, 2, 'two slices are two findings');
+  j = journalChanges(slices(0.72, 0.21), j.logged);
+  assert.deepEqual(j.lines, []);
+  j = journalChanges(slices(0.72, 0.05), j.logged);
+  assert.deepEqual(j.lines, ['cleared slice-pressure (gha-exec.slice cpu)']);
+
+  const oom = (n) => slicePressure({ slices: { 'gha.slice': { oomKills: n, throttledShare: 0, cpuStallShare: 0, memStallShare: 0 } } });
+  j = journalChanges(oom(2), new Map());
+  assert.deepEqual(j.lines, ['crit slice-pressure: gha.slice: 2 OOM kill(s) in the last 15 min']);
+  j = journalChanges(oom(1), j.logged);
+  assert.deepEqual(j.lines, [], 'a kill that left the window is no new finding and no recovery');
+  j = journalChanges(oom(0), j.logged);
+  assert.deepEqual(j.lines, ['cleared slice-pressure (gha.slice oom)']);
+
+  const suspect = (classes, runners) => runnerSuspect({ outcomes: { lastHour: { n: 30, classes, suspect: { n: Object.values(runners).reduce((a, b) => a + b, 0), runners } } } });
+  j = journalChanges(suspect({ success: 29, 'setup-failed': 1 }, { 'app-e1': 1 }), new Map());
+  assert.equal(j.lines.length, 1);
+  j = journalChanges(suspect({ success: 28, 'setup-failed': 2 }, { 'app-e1': 2 }), j.logged);
+  assert.deepEqual(j.lines, [], 'one more job of the same kind on the same runner is no change');
+  j = journalChanges(suspect({ success: 27, 'setup-failed': 2, 'runner-lost-suspect': 1 }, { 'app-e1': 3 }), j.logged);
+  assert.equal(j.lines.length, 2, 'another kind of ending on the same runner is written');
+  assert.match(j.lines[0], /^warn runner-suspect: .*runner-lost-suspect 1/);
+  j = journalChanges(suspect({ success: 27, 'setup-failed': 2, 'runner-lost-suspect': 1 }, { 'app-e1': 2, 'app-e2': 1 }), j.logged);
+  assert.equal(j.lines.length, 2, 'another runner named is written');
+
+  const r = (o) => ({ name: 'app-e1', unit: 'u@app-e1.service', pool: false, enabled: true, parked: false, held: false, failures5m: 0, result: 'success', execStatus: 0, ...o });
+  j = journalChanges(down({ rows: [r({ active: 'deactivating', inactiveMs: 130000 })] }), new Map());
+  assert.equal(j.lines.length, 1);
+  j = journalChanges(down({ rows: [r({ active: 'deactivating', inactiveMs: 190000 })] }), j.logged);
+  assert.deepEqual(j.lines, [], 'the age of a stop is no change');
+  j = journalChanges(down({ rows: [r({ active: 'failed', inactiveMs: 250000 })] }), j.logged);
+  assert.deepEqual(j.lines, ['warn down app-e1: u@app-e1.service is failed for 250s', 'cleared down app-e1 (deactivating)'], 'another state is another finding');
+
+  j = journalChanges(diskPressure({ disk: { '/srv1': 86, '/srv2': 86 } }), new Map());
+  assert.equal(j.lines.length, 2, 'two paths that differ by a digit are two findings');
+  j = journalChanges(diskPressure({ disk: { '/srv1': 96, '/srv2': 87 } }), j.logged);
+  assert.deepEqual(j.lines, ['crit disk-pressure: /srv1 is 96% full'], 'a finding that turns critical is written again');
+
+  j = journalChanges([{ class: 'cpu-drift', severity: 'warn', msg: '2 row(s) are configured for other CPUs' }], new Map());
+  j = journalChanges([{ class: 'cpu-drift', severity: 'warn', msg: '3 row(s) are configured for other CPUs' }], j.logged);
+  assert.deepEqual(j.lines, ['warn cpu-drift: 3 row(s) are configured for other CPUs', 'cleared cpu-drift'], 'a finding that names no steady part is the same only while its text is');
 });
 
 test('only failed exits are counted: a row that finishes a job and restarts is not a crash loop', () => {

@@ -37,7 +37,11 @@ export const THRESHOLDS = {
   queueFreshMs: 3 * 60000,
 };
 
-const f = (cls, severity, row, msg) => ({ class: cls, severity, ...(row ? { row } : {}), msg });
+// what: the part of a finding that stays the same while it stands, for a finding whose text carries a
+// number that moves from one tick to the next (an age, a share, a count). The journal tells findings
+// apart by class, row and what, and by the whole text for a finding that names no what, so a number
+// left in the identity is a new finding and a cleared one on every tick it moves.
+const f = (cls, severity, row, msg, what) => ({ class: cls, severity, ...(row ? { row } : {}), msg, ...(what ? { what } : {}) });
 
 /**
  * A unit that keeps failing. `status` (the exit status, when that alone names it) and `failures`
@@ -58,7 +62,7 @@ export function crashLoop(s, t = THRESHOLDS) {
     // Failed exits, not restarts: an ephemeral row restarts after every job it finishes.
     const byCount = r.failures5m >= t.crashRestarts;
     if (byStatus || byCount) {
-      out.push({ ...f('crash-loop', 'crit', r.name, `${r.unit}: ${byStatus ? `exit status ${r.execStatus}` : `${r.failures5m} failed exits in 5 min`}`), failures: r.failures5m, status: byStatus ? Number(r.execStatus) : null });
+      out.push({ ...f('crash-loop', 'crit', r.name, `${r.unit}: ${byStatus ? `exit status ${r.execStatus}` : `${r.failures5m} failed exits in 5 min`}`, byStatus ? `exit status ${r.execStatus}` : 'failed exits'), failures: r.failures5m, status: byStatus ? Number(r.execStatus) : null });
     }
   }
   return out;
@@ -75,7 +79,7 @@ export function down(s, t = THRESHOLDS) {
   const crashed = new Set(crashLoop(s, t).map((x) => x.row));
   return s.rows
     .filter((r) => !r.pool && r.enabled && !r.parked && !r.held && !crashed.has(r.name) && r.active !== 'active' && r.active !== 'activating' && r.inactiveMs >= t.downGraceMs)
-    .map((r) => f('down', 'warn', r.name, `${r.unit} is ${r.active} for ${Math.round(r.inactiveMs / 1000)}s`));
+    .map((r) => f('down', 'warn', r.name, `${r.unit} is ${r.active} for ${Math.round(r.inactiveMs / 1000)}s`, r.active));
 }
 
 /**
@@ -94,14 +98,15 @@ export function dispatcherStopped(s, t = THRESHOLDS) {
     return [{ ...f('dispatcher-stopped', 'crit', null, 'gha-ondemand.service is not running'), cause: 'stopped' }];
   }
   if (s.beatAgeMs !== null && s.beatAgeMs > t.beatMaxMs) {
-    return [{ ...f('dispatcher-stopped', 'crit', null, `dispatcher heartbeat is ${Math.round(s.beatAgeMs / 1000)}s old`), cause: s.beatAgeMs > t.beatRestartMs ? 'stale-beat' : 'late-beat' }];
+    const cause = s.beatAgeMs > t.beatRestartMs ? 'stale-beat' : 'late-beat';
+    return [{ ...f('dispatcher-stopped', 'crit', null, `dispatcher heartbeat is ${Math.round(s.beatAgeMs / 1000)}s old`, cause), cause }];
   }
   return [];
 }
 
 export function stuckJob(s, t = THRESHOLDS) {
   return s.rows.filter((r) => r.workerMs !== null && r.workerMs > t.stuckMs)
-    .map((r) => f('stuck-job', 'warn', r.name, `${r.unit}: a worker has run ${Math.round(r.workerMs / 60000)} min`));
+    .map((r) => f('stuck-job', 'warn', r.name, `${r.unit}: a worker has run ${Math.round(r.workerMs / 60000)} min`, 'worker'));
 }
 
 export function staleRegistration(s, t = THRESHOLDS) {
@@ -112,7 +117,7 @@ export function staleRegistration(s, t = THRESHOLDS) {
   const out = [];
   for (const r of s.rows) {
     if (r.offlineMs !== null && r.offlineMs >= t.staleRegMs && r.active !== 'active' && (!r.parked || r.pool)) {
-      out.push({ ...f('stale-registration', 'warn', r.name, `${r.name} offline on GitHub for ${Math.round(r.offlineMs / 60000)} min${r.pool ? ` in ${r.regRepo}` : ''}`), ...(r.pool ? { repo: r.regRepo, id: r.regId } : {}) });
+      out.push({ ...f('stale-registration', 'warn', r.name, `${r.name} offline on GitHub for ${Math.round(r.offlineMs / 60000)} min${r.pool ? ` in ${r.regRepo}` : ''}`, `offline${r.pool ? ` in ${r.regRepo}` : ''}`), ...(r.pool ? { repo: r.regRepo, id: r.regId } : {}) });
     }
     for (const x of r.staleRegs ?? []) {
       out.push({ ...f('stale-registration', 'warn', r.name, `${r.name} has a registration left in ${x.repo} (id ${x.id}) from an earlier claim`), repo: x.repo, id: x.id });
@@ -133,15 +138,15 @@ export function versionDrift(s) {
 
 export function diskPressure(s, t = THRESHOLDS) {
   return Object.entries(s.disk).filter(([, p]) => p >= t.diskWarn)
-    .map(([path, p]) => f('disk-pressure', p >= t.diskCrit ? 'crit' : 'warn', null, `${path} is ${p}% full`));
+    .map(([path, p]) => f('disk-pressure', p >= t.diskCrit ? 'crit' : 'warn', null, `${path} is ${p}% full`, path));
 }
 
 export function queueWait(s, t = THRESHOLDS) {
   const a = s.waits?.all;
   if (!a || a.n < t.waitMinJobs) return [];
   const out = [];
-  if (a.p50 > t.waitP50Ms) out.push(f('queue-wait', 'warn', null, `last hour: p50 ${Math.round(a.p50 / 1000)}s over ${t.waitP50Ms / 1000}s (${a.n} jobs)`));
-  if (a.p90 > t.waitP90Ms) out.push(f('queue-wait', 'warn', null, `last hour: p90 ${Math.round(a.p90 / 1000)}s over ${t.waitP90Ms / 1000}s (${a.n} jobs)`));
+  if (a.p50 > t.waitP50Ms) out.push(f('queue-wait', 'warn', null, `last hour: p50 ${Math.round(a.p50 / 1000)}s over ${t.waitP50Ms / 1000}s (${a.n} jobs)`, 'p50'));
+  if (a.p90 > t.waitP90Ms) out.push(f('queue-wait', 'warn', null, `last hour: p90 ${Math.round(a.p90 / 1000)}s over ${t.waitP90Ms / 1000}s (${a.n} jobs)`, 'p90'));
   return out;
 }
 
@@ -149,9 +154,11 @@ export function queueWait(s, t = THRESHOLDS) {
 export function runnerSuspect(s) {
   const o = s.outcomes?.lastHour;
   if (!o || !o.suspect.n) return [];
-  const classes = Object.entries(o.classes).filter(([c]) => c === 'setup-failed' || c === 'runner-lost-suspect').map(([c, n]) => `${c} ${n}`).join(', ');
+  // One list for the text and for the identity, so a kind the text names is a kind the journal tells apart.
+  const kinds = Object.entries(o.classes).filter(([c]) => c === 'setup-failed' || c === 'runner-lost-suspect');
+  const classes = kinds.map(([c, n]) => `${c} ${n}`).join(', ');
   const rows = Object.entries(o.suspect.runners).map(([r, n]) => `${r} ${n}`).join(', ');
-  return [f('runner-suspect', 'warn', null, `last hour: ${o.suspect.n} of ${o.n} jobs ended in a way that points at the runner (${classes}) on ${rows}`)];
+  return [f('runner-suspect', 'warn', null, `last hour: ${o.suspect.n} of ${o.n} jobs ended in a way that points at the runner (${classes}) on ${rows}`, `${kinds.map(([c]) => c).sort().join(' ')} on ${Object.keys(o.suspect.runners).sort().join(' ')}`)];
 }
 
 /** A slice that is throttled, stalled or out of memory is a reason for queue wait that more rows will not fix. */
@@ -160,10 +167,10 @@ export function slicePressure(s, t = THRESHOLDS) {
   for (const [name, w] of Object.entries(s.slices ?? {})) {
     if (!w) continue;
     const pct = (v) => `${Math.round(v * 100)}%`;
-    if (w.oomKills > 0) out.push(f('slice-pressure', 'crit', null, `${name}: ${w.oomKills} OOM kill(s) in the last 15 min`));
-    if (w.throttledShare > t.throttleWarn) out.push(f('slice-pressure', 'warn', null, `${name}: CPU throttled in ${pct(w.throttledShare)} of periods over the last 15 min`));
-    if (w.cpuStallShare !== null && w.cpuStallShare > t.stallWarn) out.push(f('slice-pressure', 'warn', null, `${name}: tasks waited on CPU ${pct(w.cpuStallShare)} of the last 15 min`));
-    if (w.memStallShare !== null && w.memStallShare > t.stallWarn) out.push(f('slice-pressure', 'warn', null, `${name}: tasks stalled on memory ${pct(w.memStallShare)} of the last 15 min`));
+    if (w.oomKills > 0) out.push(f('slice-pressure', 'crit', null, `${name}: ${w.oomKills} OOM kill(s) in the last 15 min`, `${name} oom`));
+    if (w.throttledShare > t.throttleWarn) out.push(f('slice-pressure', 'warn', null, `${name}: CPU throttled in ${pct(w.throttledShare)} of periods over the last 15 min`, `${name} throttled`));
+    if (w.cpuStallShare !== null && w.cpuStallShare > t.stallWarn) out.push(f('slice-pressure', 'warn', null, `${name}: tasks waited on CPU ${pct(w.cpuStallShare)} of the last 15 min`, `${name} cpu`));
+    if (w.memStallShare !== null && w.memStallShare > t.stallWarn) out.push(f('slice-pressure', 'warn', null, `${name}: tasks stalled on memory ${pct(w.memStallShare)} of the last 15 min`, `${name} memory`));
   }
   return out;
 }
@@ -203,7 +210,7 @@ export function failedAtRest(s) {
  */
 export function unclaimedQueue(s, t = THRESHOLDS) {
   return s.rows.filter((r) => !r.pool && r.unclaimedMs !== null && r.unclaimedMs !== undefined && r.unclaimedMs >= t.unclaimedMs)
-    .map((r) => ({ ...f('unclaimed-queue', 'warn', r.name, `${r.name} is online and idle on GitHub but has not claimed queued job ${r.waitingJob} in ${r.repo} for ${Math.round(r.unclaimedMs / 60000)} min`), job: r.waitingJob }));
+    .map((r) => ({ ...f('unclaimed-queue', 'warn', r.name, `${r.name} is online and idle on GitHub but has not claimed queued job ${r.waitingJob} in ${r.repo} for ${Math.round(r.unclaimedMs / 60000)} min`, `job ${r.waitingJob}`), job: r.waitingJob }));
 }
 
 /**
@@ -218,7 +225,7 @@ export function unclaimedQueue(s, t = THRESHOLDS) {
  */
 export function notEnabled(s, t = THRESHOLDS) {
   return s.rows.filter((r) => !r.pool && r.notEnabledMs !== null && r.notEnabledMs !== undefined && r.notEnabledMs >= t.notEnabledMs)
-    .map((r) => ({ ...f('not-enabled', 'crit', r.name, `${r.unit} is in the manifest but not enabled, so the dispatcher cannot start it, and queued job ${r.notEnabledJob ?? '(no id)'} in ${r.repo} has waited ${Math.round(r.notEnabledMs / 60000)} min; run gha-runners-apply.sh bootstrap, then apply`), job: r.notEnabledJob }));
+    .map((r) => ({ ...f('not-enabled', 'crit', r.name, `${r.unit} is in the manifest but not enabled, so the dispatcher cannot start it, and queued job ${r.notEnabledJob ?? '(no id)'} in ${r.repo} has waited ${Math.round(r.notEnabledMs / 60000)} min; run gha-runners-apply.sh bootstrap, then apply`, `job ${r.notEnabledJob ?? '(no id)'}`), job: r.notEnabledJob }));
 }
 
 /**
