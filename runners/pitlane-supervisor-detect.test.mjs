@@ -145,6 +145,22 @@ test('registrations: offline and absent are timed across ticks and reset when th
   joinRegistrations([row()], none, seen2, 0);
   rows = joinRegistrations([row()], none, seen2, T.lostRegMs);
   assert.equal(registrationLost(snap(rows)).length, 1);
+
+  // A stopped row is absent by design: that time is not counted against the listener its next start runs.
+  const seen3 = {};
+  joinRegistrations([row({ active: 'inactive' })], none, seen3, 0);
+  rows = joinRegistrations([row()], none, seen3, 10 * T.lostRegMs);
+  assert.equal(rows[0].absentMs, 0, 'absence starts with the unit');
+  assert.equal(registrationLost(snap(rows)).length, 0, 'not lost the moment it starts');
+  rows = joinRegistrations([row()], none, seen3, 11 * T.lostRegMs);
+  assert.equal(registrationLost(snap(rows)).length, 1, 'lost once it has run unlisted for the whole grace');
+  rows = joinRegistrations([row({ active: 'inactive' })], none, seen3, 12 * T.lostRegMs);
+  assert.equal(rows[0].absentMs, null, 'a stop ends the count');
+  // The same when that look could not read the listing: the next start is not lost on its first look.
+  joinRegistrations([row()], none, seen3, 13 * T.lostRegMs);
+  joinRegistrations([row({ active: 'inactive' })], { 'askalf/dario': { ok: false, runners: [] } }, seen3, 14 * T.lostRegMs);
+  rows = joinRegistrations([row()], none, seen3, 30 * T.lostRegMs);
+  assert.equal(rows[0].absentMs, 0, 'a stop seen under an unread listing ends the count too');
 });
 
 test('a pool row is joined over every listed repository of its owner: the online registration is its own, offline leftovers are stale at once', () => {

@@ -257,6 +257,11 @@ export function joinRegistrations(rows, gh, seen, now) {
   for (const r of rows) {
     const k = r.name;
     seen[k] ??= { offlineSince: null, absentSince: null };
+    // Absence is counted only over looks that find the unit active. A stopped row has no registration by
+    // design (the dispatcher removes it at park, an ephemeral one goes with its job), so the time it spent
+    // stopped is not time a running listener went unlisted: counted, it made a row lost the moment it
+    // started. A look that finds the unit not active ends the count, read or unread listing alike.
+    if (r.active !== 'active') seen[k].absentSince = null;
     const scopes = r.pool ? Object.keys(gh).filter((x) => x.startsWith(`${r.pool}/`)) : [r.repo];
     const listed = scopes.filter((x) => gh[x]?.ok);
     if (!listed.length) { r.offlineMs = null; r.absentMs = null; r.regId = null; r.regBusy = false; r.regOnline = false; r.regRepo = null; r.staleRegs = []; continue; }
@@ -268,7 +273,7 @@ export function joinRegistrations(rows, gh, seen, now) {
     r.regOnline = reg?.status === 'online';
     r.regRepo = reg?.repo ?? null;
     r.staleRegs = found.filter((y) => y !== reg && y.status !== 'online' && y.busy !== true).map((y) => ({ repo: y.repo, id: y.id }));
-    if (!reg) { seen[k].absentSince ??= now; seen[k].offlineSince = null; }
+    if (!reg) { if (r.active === 'active') seen[k].absentSince ??= now; seen[k].offlineSince = null; }
     else if (reg.status !== 'online') { seen[k].offlineSince ??= now; seen[k].absentSince = null; }
     else { seen[k].offlineSince = null; seen[k].absentSince = null; }
     r.offlineMs = seen[k].offlineSince === null ? null : now - seen[k].offlineSince;
