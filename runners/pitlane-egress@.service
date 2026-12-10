@@ -1,0 +1,52 @@
+# The egress proxy, one connection (pitlane-egress.mjs, docs/run-accounts.md "Upstream rows"): CONNECT
+# to a name on /etc/askalf/egress.allow, port 443, public addresses only. A dynamic user with no
+# capability; the kernel refuses its connections to every address that is not public unicast too
+# (the resolver's stub the one exception), whatever the proxy's own check says.
+[Unit]
+Description=The egress proxy, one connection (docs/run-accounts.md)
+Documentation=file:///opt/askalf/pitlane-egress.mjs
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=pitlane-egress
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+# The list as it is when the connection starts; a list that is missing fails the start.
+LoadCredential=allow:/etc/askalf/egress.allow
+ExecStart=/usr/bin/node /opt/askalf/pitlane-egress.mjs --connection
+KillMode=control-group
+# Under the CI slices' limits: upstream code decides how many connections there are, and their work
+# counts against the CI budget, not the host's.
+Slice=gha-exec.slice
+TasksMax=16
+MemoryMax=96M
+RuntimeMaxSec=1h
+TimeoutStopSec=5s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The host's resolver (systemd-resolved's stub), then every address that is not public.
+IPAddressAllow=127.0.0.53/32 127.0.0.54/32
+IPAddressDeny=0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4 ::/3 4000::/2 8000::/1 2001::/23 2001:db8::/32 2002::/16 3fff::/20

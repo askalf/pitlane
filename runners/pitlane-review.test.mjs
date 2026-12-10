@@ -433,7 +433,7 @@ const fn = (name) => {
   return m[0];
 };
 const PIECES = ['log', 'drop_rule', 'is_isolated', 'isolated_account', 'isolated_groups', 'isolated_account_rows', 'isolated_dispatch', 'isolated_dispatch_words', 'valid_branch', 'redline_fields', 'redline_row_of', 'dispatch_rule', 'isolated_dropin', 'running_uid', 'moves_now',
-  'write_dropin', 'write_rule', 'isolated_keyrow', 'isolated_text', 'isolate_row', 'isolated_runas', 'isolated_review', 'review_rows', 'review_door']
+  'write_dropin', 'write_rule', 'isolated_keyrow', 'isolated_text', 'isolate_row', 'isolated_runas', 'isolated_buildrunas', 'isolated_review', 'review_rows', 'review_door']
   .map((n) => (n === 'log' ? "log() { printf '%s\\n' \"$*\"; }" : fn(n))).join('\n');
 
 /**

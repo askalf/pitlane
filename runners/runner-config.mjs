@@ -132,7 +132,24 @@ export function configProblems(texts) {
     let account = `gx-${name}`;
     let accountWords = 0;
     let dispatchWords = 0;
+    // One run account word: the broker refuses a row with two.
+    if (opts.filter((o) => o === 'runas' || o.startsWith('runas=')).length > 1) at(f, n, `${name}: more than one of runas and runas=`);
     for (const o of opts) {
+      const up = /^runas=(.*)$/.exec(o);
+      if (up) {
+        // An upstream row (docs/run-accounts.md, "Upstream rows"): its run account runs code from outside,
+        // with the egress proxy for a command asked with --net. The broker refuses any row but an ephemeral
+        // one of the named repository's owner (or of that repository alone) in its own directory, and a
+        // build-lane row, whose checkout must not reach the network; this says so first.
+        const r = manifest.get(name);
+        const scopeRepo = /^repo:[^/]+\/(.+)$/.exec(r?.scope ?? '')?.[1];
+        if (!/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(up[1]) || up[1] === '.' || up[1] === '..') at(f, n, `${name}: runas= names no repository`);
+        else if (r && r.mode !== 'ephemeral') at(f, n, `${name}: runas= is for an ephemeral row`);
+        else if (r && !/^org:[^/]+$/.test(r.scope) && scopeRepo !== up[1]) at(f, n, `${name}: runas=${up[1]} needs an org: row or a repo: row of ${up[1]}`);
+        else if (r && (opts.includes('groups=gha-buildlane') || opts.includes('groups=gha-runas') || r.labels.split(',').some((l) => l.toLowerCase().endsWith('-buildlane')))) at(f, n, `${name}: runas= is not for a build-lane row`);
+        else if (r && r.dir !== `/srv/gha/${name}`) at(f, n, `${name}: runas= needs the row's own directory, /srv/gha/${name}`);
+        continue;
+      }
       if (o === 'runas') {
         // A run account (docs/run-accounts.md): apply holds a row it cannot serve, so this says so first.
         const r = manifest.get(name);
@@ -172,7 +189,7 @@ export function configProblems(texts) {
         continue;
       }
       const m = /^(groups|account)=(.*)$/.exec(o);
-      if (!m) at(f, n, `${name}: ${o} is not groups=, account=, dispatch=, runas or review`);
+      if (!m) at(f, n, `${name}: ${o} is not groups=, account=, dispatch=, runas, runas= or review`);
       else if (m[1] === 'groups') {
         // apply reads the first; a second is refused rather than read two ways.
         if (groups !== null) { at(f, n, `${name}: groups= is given twice`); continue; }
@@ -190,7 +207,7 @@ export function configProblems(texts) {
     if (!ACCOUNT.test(account)) at(f, n, `${name}: account ${account} is not a gx- account name`);
     if (accounts.has(account)) at(f, n, `${name}: account ${account} is also ${accounts.get(account)}'s`);
     accounts.set(account, name);
-    isolated.set(name, { n, groups, dispatch: dispatchWords > 0, keyrow: opts.includes('runas') || groups === 'gha-buildlane' || groups === 'gha-runas' });
+    isolated.set(name, { n, groups, dispatch: dispatchWords > 0, keyrow: opts.includes('runas') || opts.some((o) => o.startsWith('runas=')) || groups === 'gha-buildlane' || groups === 'gha-runas' });
   }
   // A Redline row (labelled redline, run as gha-redline, or given groups=gha-redline) runs only its
   // review's dispatch, and only as an ephemeral row: apply fails for one without its dispatch= word. Org rows
@@ -207,7 +224,7 @@ export function configProblems(texts) {
     // A gha-redline row without the label has its own problem already (give it groups=none).
     if (iso && !labelled && r.user === 'gha-redline') continue;
     if (iso && REDLINE_UNGUARDED_ROWS.some(([row, org]) => row === name && r.scope === `org:${org}`)) {
-      // Never a build-lane or runas row (apply's isolated_keyrow).
+      // Never a build-lane, runas or runas= row (apply's isolated_keyrow and isolated_runas).
       if (iso.keyrow) at('runners.isolated', iso.n, `${name} is in REDLINE_UNGUARDED_ROWS and is never a build-lane or runas row`);
       continue;
     }

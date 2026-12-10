@@ -34,6 +34,7 @@ const PIECES = [
   fn(/^moves_now\(\) \{[\s\S]*?^\}$/m),
   fn(/^write_dropin\(\) \{[\s\S]*?^\}$/m),
   fn(/^isolated_runas\(\) \{[\s\S]*?^\}$/m),
+  fn(/^isolated_buildrunas\(\) \{[\s\S]*?^\}$/m),
   fn(/^isolated_review\(\) \{[\s\S]*?^\}$/m),
   fn(/^write_rule\(\) \{[\s\S]*?^\}$/m),
   fn(/^drop_rule\(\) \{[\s\S]*?^\}$/m),

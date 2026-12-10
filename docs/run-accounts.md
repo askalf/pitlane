@@ -12,7 +12,8 @@ row's job has Redline review its fix before the push.
 
 - **The run account** `gr-<row>`: the row's account with `gx-` made `gr-`, so the same 32 character
   limit holds. A system account with no shell, no home and no group but its own. No key file names
-  it. Apply makes it for a row listed with the word `runas` in `runners.isolated`.
+  it. Apply makes it for a row listed with the word `runas` in `runners.isolated` (a build-lane row),
+  or with `runas=<repo>` (an upstream row, below).
 - **The broker**: one socket, `/run/pitlane-runas/broker.sock` (`root:gha-runas` 0660), and a
   per-connection service behind it (`Accept=yes`) that runs as root. A `runas` row's runner gets the
   supplementary group `gha-runas` so it can connect; no run account is in it.
@@ -20,14 +21,15 @@ row's job has Redline review its fix before the push.
   the row's run account, always under the same name per row (`pitlane-run-<row account>`). systemd,
   not a process of the run account, holds the command's processes and reports how it ended.
 - **No network.** A command unit has a loopback of its own and nothing else: no host service, no
-  docker network, no internet. A repository whose install needs a package registry cannot use the
-  lane yet (its install fails, so its test gate does); the first build-lane repository has no
-  dependencies. An egress proxy for the registries is the item that would change that (Later).
+  docker network, no internet. A build-lane repository whose install needs a package registry cannot
+  use the lane yet (its install fails, so its test gate does); the first build-lane repository has
+  no dependencies. The one way out is an upstream row's command asked with `--net`, which reaches the
+  egress proxy and, through it, the names on its list (below).
 
 The runner hands over a command with the client, `/opt/askalf/pitlane-runas [--net] -- <argv>`,
 which behaves like `sudo -n -u <run account> --`: the command's stdout, stderr and exit status come
-back, and nothing else. `--net` is accepted and changes nothing: every command gets the same
-network, none. A client that cannot reach the broker, or gets no status, exits 125.
+back, and nothing else. On a build-lane row `--net` is accepted and changes nothing: every command
+gets the same network, none. A client that cannot reach the broker, or gets no status, exits 125.
 
 ## The broker
 
@@ -158,6 +160,117 @@ A shared env file serves every row of its lane, so every row a lane runs on must
 `runas` before the file names `FIX_RUN_VIA`; a row not listed is refused at the first probe, never
 run without a run account.
 
+## Upstream rows
+
+A row whose jobs run code from outside (an open-source lane's clone of an upstream repository, its
+install and its tests) is listed with `runas=<repo>`, for example `oss-1 groups=gha-oss runas=lane`.
+It gets a run account and the broker as a build-lane row does (apply makes `gr-<row>`, gives the
+runner `gha-runas`, starts the socket, and revokes the same way), with these differences:
+
+- **Who.** The broker admits an ephemeral row in its own directory of the named repository's owner
+  (`org:owner`) or of that repository alone (`repo:owner/<repo>`), and refuses a build-lane row (a
+  label `<name>-buildlane`, or `groups=gha-buildlane`): a build checkout must not reach the network.
+  A row has one run account word; a row with `runas` and `runas=` together, or `runas=` twice, is
+  refused.
+  runner-config.mjs says the same first.
+- **The workspace** is the named repository's, `/srv/gha/<row>/_work/<repo>/<repo>`: a job of
+  another repository on an org row has its workspace elsewhere, so its working directory is refused.
+- **No `.git` mount.** The workspace's checkouts are the runner's own (its lane's scripts among
+  them); the run account cannot write them unless the job grants it, and the job grants it only the
+  directories it makes for the upstream code.
+- **No build-lane guard.** `runas=` makes no build-lane row: apply writes no build rule for it and
+  its jobs are not held to the build workflow. The row keeps its lane's own guards.
+- **`--net` reaches the egress proxy.** A command asked with `--net` gets its run account's own
+  proxy socket directory, `/run/pitlane-egress/<run account>`, bound read-only at
+  `/run/pitlane-egress` into its unit (no other row's), and its first process runs a forwarder on
+  the unit's own loopback, `127.0.0.1:3128`, that hands each connection to the proxy's socket. The
+  command gets `HTTPS_PROXY`, `HTTP_PROXY`, `https_proxy` and `http_proxy` naming it, beside the fixed
+  environment; git, curl, npm, pip, go and cargo read them. A forwarder that cannot listen fails the
+  command before it starts: it never runs without its proxy. Without `--net` an upstream row's
+  command has no network, as every other command.
+
+### The egress proxy
+
+`pitlane-egress.mjs`, behind one socket per upstream row's run account,
+`pitlane-egress@<run account>.socket` (`/run/pitlane-egress/<run account>/proxy.sock`, root's, the
+run account's group, 0660), one process per connection (`Accept=yes`, `pitlane-egress@.service`)
+as a dynamic user with no capability, in `gha-exec.slice`, so its work counts against the CI
+limits. At most 8 connections of one socket at once. The proxy follows the upstream grant: when a
+row is no longer listed with `runas=<repo>` (taken off, or listed with `runas`), apply stops and
+disables its run account's socket, then stops the connections it accepted (systemd names each
+`pitlane-egress@<n>-<pid>-<uid>.service`, the uid the run account's). A command admitted with
+`--net` before the change keeps the socket's directory bound and reaches nothing through it. A row's
+commands reach only their own socket: the broker binds its directory, and no other, into a `--net`
+command's unit, and no account but the run account and root may connect to it. So the listener,
+its backlog and its limits are the row's own, and one row's install, or its burst of short
+connections, cannot take the proxy from another row. The socket has no trigger limit (systemd's
+default would fail it after a burst, until the next apply); a burst only pauses it. A connection
+lives at most an hour. One request per connection:
+`CONNECT <host>:443 HTTP/1.1` and its headers, within 8 KiB and 10 seconds. Then:
+
+1. **The name.** Lower-case labels, two or more, never an address; port 443 and no other.
+2. **The list.** `/etc/askalf/egress.allow`, runner config (root's, 0640, from `install.sh
+   --config`), which systemd hands to each connection as it starts (`LoadCredential=`): a name as it
+   is, or a line `.domain` for the names below that domain. A list that is missing fails the
+   connection's start; one that cannot be read, or has a line of any other shape, allows nothing. It
+   names the registries the lanes' toolchains use (npm, PyPI, the Go module proxy and checksum
+   database, crates.io) and GitHub's clone and download hosts. The shared storage host Go's module
+   proxy redirects to is not on it, so any download the proxy redirects fails: Go's toolchain
+   downloads always (the runner's own Go must be the one a module asks for), and a module zip
+   whenever the proxy sends it there.
+3. **The addresses.** The proxy resolves the name itself (through the host's resolver) and connects
+   only when every address it gives is public unicast, to one of those addresses: never to loopback,
+   private, shared, link-local, multicast, documentation, benchmark or reserved ranges, and in IPv6
+   only inside 2000::/3, outside its protocol assignments (Teredo among them) and 6to4, which carry an
+   IPv4 address of their own. The kernel refuses the service's own connections to exactly those
+   ranges too (`IPAddressDeny=`, the same list as the code's, held together by a test), whatever the
+   check says; the resolver's stub addresses are the one exception (`IPAddressAllow=`).
+4. **The tunnel.** `200`, then the bytes both ways, never read; a tunnel that carries nothing for 5
+   minutes is closed. Anything else is answered `400`, `403` or `502` and the connection dropped,
+   whether or not the client closes its side. One journal line per connection says the name and the
+   answer, never the bytes.
+
+What the proxy guards is the host. The run account holds nothing of ours (no key file, no token,
+no group), so what a command could send out is what it can read: the upstream code, its own output
+and the job's workspace, which must hold no credential. Without the proxy a command reaches nothing;
+with it, it reaches port 443 of the public addresses the listed names resolve to, and the host's own
+services (every loopback and docker address, the browser bridge's among them), the cloud metadata
+address and every other address stay out of reach.
+
+The boundary is those addresses, not the listed names' own services. The tunnel is blind: inside
+it the command chooses the TLS name and the HTTP host. A registry or GitHub host behind a shared
+content network answers for other sites on the same address, and the proxy cannot tell them apart;
+a command can reach such a site through a listed name's address. Every such site is outside the
+host, as is everything the listed names serve; the listed hosts accept uploads as well as
+downloads (a push to GitHub with credentials the code carries). That is accepted, since nothing of
+ours is there to send. Holding a command to the listed services themselves would need a proxy that
+ends TLS, which this is not.
+
+apply starts each upstream row's socket (enabled, so from boot on too) once the row's run account
+is ready, after checking that the proxy, its list and its units are installed. An upstream row
+whose socket is not installed or does not start is not enabled; no other row, upstream or
+build-lane, is held by it. A socket stopped later leaves its directory behind: the row's `--net`
+commands still start, and their first connection through the forwarder fails, until apply starts
+the socket again at its next run. A row no longer listed as an upstream row has its socket closed
+and its connections stopped, as above; a connection a stop leaves running is looked for, by its
+uid, at every apply after.
+
+### How a lane uses it
+
+The job's own steps run as the runner's account; only the upstream code runs as the run account.
+The lane learns the run account's name with `id -un` through the client, grants it write access
+(ACLs) to the directories it makes for the upstream code and to nothing else, hands over the clone
+and the install with `--net`, and every other command (the tests, the model's commands, the lane's
+own git over the clone) without it. The lane must read back what the run account wrote only after
+its command's unit is gone, and only as regular files checked one by one, never following a link it
+left: the runner's account reads the lane's key file, and a link would hand it over.
+
+Rollout: this change, deployed; then the rows listed with `runas=<repo>` (apply makes the accounts
+and starts the broker's socket and each row's proxy socket); then a canary through the client on the host (the proxy's answers for a
+listed name, an unlisted one, a loopback name, an address and a plain request; a command without
+`--net` reaching nothing; the run account unable to read the lane's key file or write its scripts);
+then the lane's change that hands its upstream commands over.
+
 ## Threat model
 
 **Who is trusted.** The attacker is the command, as the run account, and the model's text behind
@@ -179,7 +292,8 @@ against the runner's account.
 | A command's status | The unit's first process, as systemd records its exit | `systemd-run`'s exit code, framed by the broker | The command cannot reach the broker or systemd's record; it can signal the first process, which turns its own status into a failure or a wait |
 | Files a command writes | The command | Read back by the job's script | As with `sudo`: modes reset after every command, a private copy of `.git`, every path checked reachable, nothing read before the next command's unit could start |
 | The checkout's `.git` | Nobody in the unit (read-only mount) | A later step's git, as the runner | Cannot be written, renamed or replaced from the unit |
-| A command's network | The command | Its own loopback | No interface but loopback; no socket of the host's under `/run` |
+| A command's network | The command | Its own loopback | No interface but loopback; no socket of the host's under `/run` but, for an upstream row's `--net` command, the egress proxy's |
+| An egress request | An upstream row's `--net` command | The egress proxy (a dynamic user) | `CONNECT` to a listed name on port 443, every address public, the kernel's own deny list behind the check; the bytes are never read |
 
 What it does not do:
 
@@ -227,9 +341,9 @@ What it does not do:
 - **The broker is shared.** One socket for every `runas` row (64 connections); a row's job that
   opens many idle ones holds them for 5 seconds each.
 - **A gate checkout's `.git` is writable** by the run account; the lane never reads it back (it
-  removes the gate's directories), and only the build checkout's `.git` is mounted read-only. Only a
-  build-lane row may be listed with `runas` for now: the mount is the build workflow's checkout
-  (`work/.git`).
+  removes the gate's directories), and only the build checkout's `.git` is mounted read-only. `runas`
+  is for a build-lane row: the mount is the build workflow's checkout (`work/.git`). An upstream row
+  has no such mount (below).
 - **What a command leaves in the workspace stays until the next cycle**, when the runner's root
   mint step resets the instance directory, whatever modes the run account set.
 
@@ -304,7 +418,7 @@ a job into the host, beside the run account broker: one socket, `/run/pitlane-re
   `gha-review-broker` beside its lane's group. A build-lane row (labelled `<repo>-buildlane`, or in
   the build lane's key file group, `groups=gha-buildlane`) is refused: it holds no fix, and must not
   spend review budget. `runas` alone does not make a build-lane row, so a fix row may have a run
-  account as well (the run account broker admits build-lane rows only, for now).
+  account as well (the run account broker admits build-lane rows and upstream rows).
 - **The client**, `/opt/askalf/pitlane-review`, which a fix lane's env file names as
   `FIX_REVIEW_VIA`: the pack on stdin, the review on stdout, and exit 0 (approve), 1 (request changes)
   or 2 (no review, for any reason: a refusal, no broker, a connection that ends without a status,

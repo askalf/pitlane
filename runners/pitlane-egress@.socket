@@ -1,0 +1,26 @@
+# The egress proxy's socket for one upstream row's run account, the instance (docs/run-accounts.md,
+# "Upstream rows"). Only that account (the socket's group) and root may connect, and only that
+# account's commands asked with --net see it: the broker binds this directory, and no other, into
+# their unit. So the listener, its backlog and its limits are the row's own, and no other row's
+# connections reach them. One proxy process per connection (Accept=yes; systemd names each
+# pitlane-egress@<n>-<pid>-<uid>.service, from the template pitlane-egress@.service), at most 8 at once.
+# No trigger limit: systemd's default fails the socket after a burst of short connections, which
+# would take the proxy from the row until the next apply. A burst only pauses the listener (the
+# default PollLimit), which then serves again.
+[Unit]
+Description=The egress proxy's socket for the run account %i (docs/run-accounts.md)
+Documentation=file:///opt/askalf/pitlane-egress.mjs
+
+[Socket]
+ListenStream=/run/pitlane-egress/%i/proxy.sock
+SocketUser=root
+SocketGroup=%i
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=8
+TriggerLimitIntervalSec=0
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

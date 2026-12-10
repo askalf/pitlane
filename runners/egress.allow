@@ -1,0 +1,26 @@
+# The names an upstream row's run account may reach through the egress proxy, port 443 only
+# (pitlane-egress.mjs, docs/run-accounts.md "Upstream rows"). One name per line; a line that starts
+# with a dot allows every name below that domain, not the domain itself. Only a command asked with
+# --net (the lane's clone and install) reaches the proxy at all. Runner config: install.sh --config
+# puts it at /etc/askalf/egress.allow (root's, 0640), and systemd hands it to each connection.
+# git: the clone and fetch of upstream repositories; go's `direct` modules and uv's Python builds.
+github.com
+codeload.github.com
+objects.githubusercontent.com
+release-assets.githubusercontent.com
+# npm, pnpm and yarn (corepack fetches pnpm and yarn from the npm registry; yarn 2+ from repo.yarnpkg.com).
+registry.npmjs.org
+registry.yarnpkg.com
+repo.yarnpkg.com
+# pip and uv.
+pypi.org
+files.pythonhosted.org
+# go modules and their checksums. A download the module proxy redirects (to a shared storage host,
+# not listed) fails: go's toolchain downloads always, and a module zip whenever the proxy redirects
+# it. So the runner's own Go must be the one a module asks for, and a module fetch can fail.
+proxy.golang.org
+sum.golang.org
+# cargo.
+index.crates.io
+static.crates.io
+crates.io

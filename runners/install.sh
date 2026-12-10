@@ -109,6 +109,7 @@ pitlane-slices.mjs                   /opt/askalf/pitlane-slices.mjs             
 pitlane-public.mjs                   /opt/askalf/pitlane-public.mjs                   644
 pitlane-runas.sh                     /opt/askalf/pitlane-runas                        755
 pitlane-runas.mjs                    /opt/askalf/pitlane-runas.mjs                    644
+pitlane-egress.mjs                   /opt/askalf/pitlane-egress.mjs                   644
 pitlane-review.sh                    /opt/askalf/pitlane-review                       755
 pitlane-review.mjs                   /opt/askalf/pitlane-review.mjs                   644
 RUNNER_VERSION                       /etc/askalf/gha-runner-version                   640
@@ -127,6 +128,8 @@ pitlane-supervisor.service           /etc/systemd/system/pitlane-supervisor.serv
 pitlane-public.service               /etc/systemd/system/pitlane-public.service       644
 pitlane-runas.socket                 /etc/systemd/system/pitlane-runas.socket         644
 pitlane-runas@.service               /etc/systemd/system/pitlane-runas@.service       644
+pitlane-egress@.socket               /etc/systemd/system/pitlane-egress@.socket       644
+pitlane-egress@.service              /etc/systemd/system/pitlane-egress@.service      644
 pitlane-review.socket                /etc/systemd/system/pitlane-review.socket        644
 pitlane-review@.service              /etc/systemd/system/pitlane-review@.service      644
 '
@@ -137,6 +140,7 @@ runners.cpu          /etc/askalf/runners.cpu
 runners.isolated     /etc/askalf/runners.isolated
 runners.retired      /etc/askalf/runners.retired
 runners.build-allow  /etc/askalf/runners.build-allow
+egress.allow         /etc/askalf/egress.allow
 pitlane-build.env    /etc/askalf/pitlane-build.env
 '
 
@@ -183,7 +187,12 @@ install_all() {
     local missing=()
     while read -r src dst; do
       [ -n "$src" ] || continue
-      [ "$src" = pitlane-build.env ] || [ -f "$CONFIG/$src" ] || missing+=("$src")
+      # pitlane-build.env is for hosts that have build rows; egress.allow is required once the config
+      # lists an upstream row (runas=), or the host would keep the list it had.
+      [ -f "$CONFIG/$src" ] && continue
+      [ "$src" = pitlane-build.env ] && continue
+      [ "$src" = egress.allow ] && ! grep -Eq '^[^#]*[[:space:]]runas=' "$CONFIG/runners.isolated" 2>/dev/null && continue
+      missing+=("$src")
     done <<< "$CONFIG_FILES"
     if [ ${#missing[@]} -gt 0 ]; then
       echo "install.sh: $CONFIG has no ${missing[*]} (an empty file is fine); nothing was installed" >&2

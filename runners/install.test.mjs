@@ -158,6 +158,24 @@ test('a config missing a required file installs nothing, on a new host or over a
   assert.equal(readFileSync(at(root, 'opt/askalf/gha-ondemand.mjs'), 'utf8'), '// an older copy\n', 'and so is its code');
 });
 
+test('a config that lists an upstream row brings its allowlist, or nothing is installed', () => {
+  const cfg = staged();
+  cpSync(MINIMAL, cfg, { recursive: true });
+  writeFileSync(join(cfg, 'runners.isolated'), 'app-exec-e1  groups=none runas=your-repo\n');
+  const root = staged();
+  const r = run(['install', '--root', posix(root), '--config', posix(cfg)]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /has no egress\.allow \(an empty file is fine\); nothing was installed/);
+  assert.deepEqual(readdirSync(root), [], 'nothing written');
+  // An empty list is a choice: it installs, and allows nothing.
+  writeFileSync(join(cfg, 'egress.allow'), '');
+  const ok = run(['install', '--root', posix(root), '--config', posix(cfg)]);
+  assert.equal(ok.code, 0, ok.err);
+  assert.equal(readFileSync(at(root, 'etc/askalf/egress.allow'), 'utf8'), '');
+  // A config with no upstream row needs none.
+  assert.equal(run(['install', '--root', posix(staged()), '--config', posix(MINIMAL)]).code, 0);
+});
+
 test('a config that does not hold together installs nothing', () => {
   const cfg = staged();
   cpSync(MINIMAL, cfg, { recursive: true });

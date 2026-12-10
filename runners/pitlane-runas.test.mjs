@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  ARGV_VAR, BASE_ENV, CLIENT_FAILED, FrameReader, MAX_FRAME, MAX_REQUEST, NOT_STARTED, admit, broker, clientArgs, commandUnit,
+  ARGV_VAR, BASE_ENV, CLIENT_FAILED, EGRESS_DIR, FrameReader, NET_ENV, NET_VAR, forwarder, MAX_FRAME, MAX_REQUEST, NOT_STARTED, admit, broker, clientArgs, commandUnit,
   cpuShape, cwdProblem, exitCode, frame, inUnit, innerArgv, innerExit, instancePeer, parseRequest, request, runClient, showUnit, showValues,
   systemdRunArgs, unitFree, isolatedAccount, parseIsolated, parseManifest, rowFromLists, runnerUnitOf,
 } from './pitlane-runas.mjs';
@@ -34,7 +34,13 @@ const LISTS = {
   manifest: `# name scope tier user dir labels mode\n${ROW}  repo:example-org/app  exec  gha-exec  /srv/gha/${ROW}  ${LABELS}  ephemeral\n`
     + `app-fix-e1 repo:example-org/app exec gha-exec /srv/gha/app-fix-e1 self-hosted,app-fix ephemeral\n`,
 };
-const ROWOF = { row: ROW, account: ACCT, repo: 'app', runAs: RUN, workspace: `/srv/gha/${ROW}/_work/app/app`, cache: `/var/lib/gha/toolcache/${ROW}` };
+const ROWOF = { row: ROW, account: ACCT, repo: 'app', runAs: RUN, workspace: `/srv/gha/${ROW}/_work/app/app`, cache: `/var/lib/gha/toolcache/${ROW}`, upstream: false };
+/** An upstream row: an org row listed with runas=<repo>, whose jobs' workspace is that repository's. */
+const UPLISTS = {
+  isolated: 'oss-e1 groups=gha-oss runas=lane   # upstream code\n',
+  manifest: 'oss-e1 org:example-code exec gha-oss /srv/gha/oss-e1 self-hosted,Linux,X64,oss ephemeral\n',
+};
+const UPOF = { row: 'oss-e1', account: 'gx-oss-e1', repo: 'lane', runAs: 'gr-oss-e1', workspace: '/srv/gha/oss-e1/_work/lane/lane', cache: '/var/lib/gha/toolcache/oss-e1', upstream: true };
 const WS = `/srv/gha/${ROW}/_work/app/app`;
 const INSTANCE = '3-4242-1960';
 /** The runner unit's control group, as systemd reports it. */
@@ -56,12 +62,16 @@ test('frames: type, length and payload survive any split, and a bad frame stops 
 });
 
 test('a request is one JSON line: argv of strings and an absolute cwd, at most 64 KiB', () => {
-  assert.deepEqual(parseRequest(request(['id', '-u'], '/w').trim()), { argv: ['id', '-u'], cwd: '/w' });
+  assert.deepEqual(parseRequest(request(['id', '-u'], '/w').trim()), { argv: ['id', '-u'], cwd: '/w', net: false });
+  assert.deepEqual(parseRequest(request(['npm', 'ci'], '/w', true).trim()), { argv: ['npm', 'ci'], cwd: '/w', net: true });
+  assert.ok(!request(['id'], '/w').includes('net'), 'a request without --net is the shape it always was');
+  assert.equal(parseRequest('{"v":1,"argv":["id"],"cwd":"/","net":false}').net, false);
   for (const [line, why] of [
     ['nope', /not JSON/], ['{"v":2,"argv":["id"],"cwd":"/"}', /version 1/], ['null', /version 1/],
     ['{"v":1,"argv":[],"cwd":"/"}', /non-empty/], ['{"v":1,"argv":["id",3],"cwd":"/"}', /non-empty/],
     ['{"v":1,"argv":[""],"cwd":"/"}', /empty command/], [JSON.stringify({ v: 1, argv: ['a\0b'], cwd: '/' }), /NUL/],
     ['{"v":1,"argv":["id"],"cwd":"w"}', /absolute/], ['{"v":1,"argv":["id"]}', /absolute/],
+    ['{"v":1,"argv":["id"],"cwd":"/","net":"yes"}', /net is not/], ['{"v":1,"argv":["id"],"cwd":"/","net":1}', /net is not/],
     [JSON.stringify({ v: 1, argv: ['x'.repeat(MAX_REQUEST)], cwd: '/' }), /size limit/],
   ]) assert.throws(() => parseRequest(line), why, line.slice(0, 60));
 });
@@ -124,6 +134,31 @@ test('a row comes from the deployed lists, read as apply reads them, and only a 
   ]) assert.throws(() => rowFromLists(lists, account), re, why);
   const other = rowFromLists({ isolated: `${ROW} account=gx-app-b runas\n`, manifest: m({}) }, 'gx-app-b');
   assert.equal(other.runAs, 'gr-app-b', 'an account= row\'s run account follows its account');
+});
+
+test('an upstream row: runas=<repo> on an ephemeral row of that repository\'s owner or of it alone, in its own directory, never a build-lane row', () => {
+  assert.deepEqual(rowFromLists(UPLISTS, 'gx-oss-e1'), UPOF);
+  const up = (isolated, manifest = UPLISTS.manifest) => ({ isolated, manifest });
+  const line = (over) => { const f = { name: 'oss-e1', scope: 'org:example-code', dir: '/srv/gha/oss-e1', labels: 'self-hosted,oss', mode: 'ephemeral', ...over }; return `${f.name} ${f.scope} exec gha-oss ${f.dir} ${f.labels} ${f.mode}\n`; };
+  assert.equal(rowFromLists(up('oss-e1 runas=lane\n', line({ scope: 'repo:example-code/lane' })), 'gx-oss-e1').workspace, '/srv/gha/oss-e1/_work/lane/lane', 'a repo: row of that repository');
+  assert.equal(rowFromLists(up('oss-e1 account=gx-up runas=lane\n'), 'gx-up').runAs, 'gr-up');
+  for (const [why, lists, re] of [
+    ['runas= naming nothing', up('oss-e1 runas=\n'), /names no repository/],
+    ['runas= naming a parent', up('oss-e1 runas=..\n'), /names no repository/],
+    ['runas= naming a path', up('oss-e1 runas=a/b\n'), /names no repository/],
+    ['both words', up('oss-e1 runas runas=lane\n'), /more than one run account word/],
+    ['runas= twice', up('oss-e1 runas=lane runas=other\n'), /more than one run account word/],
+    ['a repo: row of another repository', up('oss-e1 runas=lane\n', line({ scope: 'repo:example-code/other' })), /not a row of lane's owner or of lane/],
+    ['a pool row', up('oss-e1 runas=lane\n', line({ scope: 'pool:example' })), /not a row of lane's owner/],
+    ['a build-lane label', up('oss-e1 runas=lane\n', line({ labels: 'self-hosted,lane-buildlane' })), /build-lane row/],
+    ['another repository\'s build-lane label', up('oss-e1 runas=lane\n', line({ labels: 'self-hosted,app-buildlane' })), /build-lane row/],
+    ['the build lane\'s key group', up('oss-e1 groups=gha-buildlane runas=lane\n'), /build-lane row/],
+    ['the broker\'s group, which apply reads as a build-lane row', up('oss-e1 groups=gha-runas runas=lane\n'), /build-lane row/],
+    ['a build-lane label in capitals', up('oss-e1 runas=lane\n', line({ labels: 'self-hosted,Lane-BuildLane' })), /build-lane row/],
+    ['not ephemeral', up('oss-e1 runas=lane\n', line({ mode: 'managed' })), /not an ephemeral row/],
+    ['a directory elsewhere', up('oss-e1 runas=lane\n', line({ dir: '/srv/gha/other' })), /not in its own directory/],
+    ['an empty account=', up('oss-e1 account= runas=lane\n'), /names no single account/],
+  ]) assert.throws(() => rowFromLists(lists, lists.isolated.includes('account=gx-up') ? 'gx-up' : 'gx-oss-e1'), re, why);
 });
 
 test('the runner unit comes from the peer\'s own cgroup: the row\'s ephemeral instance and no other', () => {
@@ -189,6 +224,27 @@ test('systemd-run gets the fixed properties, the row\'s paths, the runner\'s CPU
   assert.ok(!args.join(' ').includes('echo %n'), 'argv never appears unencoded');
   const none = systemdRunArgs(row, { affinity: '', weight: null }, WS, ['true'], `pitlane-runas@${INSTANCE}.service`);
   assert.ok(!none.some((a) => /CPUAffinity|CPUWeight/.test(a)));
+  assert.ok(!props.some((p) => p.includes(EGRESS_DIR)) && !args.some((a) => a.includes(NET_VAR)));
+  const buildNet = systemdRunArgs(row, { affinity: '', weight: null }, WS, ['npm', 'ci'], `pitlane-runas@${INSTANCE}.service`, true);
+  assert.ok(!buildNet.some((a) => a.includes(EGRESS_DIR) || a.includes(NET_VAR)), 'a build-lane row\'s --net changes nothing: no network at all');
+  assert.ok(buildNet.includes('--property=PrivateNetwork=yes'));
+});
+
+test('an upstream row\'s command: no .git mount, and the egress proxy only when asked with --net', () => {
+  const uws = UPOF.workspace;
+  const plain = systemdRunArgs(UPOF, { affinity: '', weight: null }, `${uws}/candidate`, ['npm', 'test'], `pitlane-runas@${INSTANCE}.service`);
+  const props = (args) => args.filter((a) => a.startsWith('--property=')).map((a) => a.slice(11));
+  assert.ok(props(plain).includes(`BindPaths=${uws}`));
+  assert.ok(!props(plain).some((p) => p.includes('.git')), 'the workspace\'s checkouts are the runner\'s own');
+  assert.ok(props(plain).includes('PrivateNetwork=yes'));
+  assert.ok(!plain.some((a) => a.includes(EGRESS_DIR) || a.includes(NET_VAR)), 'no --net, no proxy');
+  const net = systemdRunArgs(UPOF, { affinity: '', weight: null }, `${uws}/candidate`, ['npm', 'ci'], `pitlane-runas@${INSTANCE}.service`, true);
+  assert.ok(props(net).includes('BindReadOnlyPaths=/run/pitlane-egress/gr-oss-e1:/run/pitlane-egress'), 'its run account\'s own socket, where the forwarder looks');
+  assert.deepEqual(props(net).filter((p) => p.includes(EGRESS_DIR)), ['BindReadOnlyPaths=/run/pitlane-egress/gr-oss-e1:/run/pitlane-egress'], 'and no other row\'s');
+  assert.ok(net.includes(`--setenv=${NET_VAR}=1`));
+  assert.ok(props(net).includes('PrivateNetwork=yes'), 'with --net the unit still has no network of its own');
+  assert.ok(props(net).indexOf('TemporaryFileSystem=/run:ro /srv/gha:ro /var/lib/gha:ro /etc/askalf:ro') < props(net).indexOf('BindReadOnlyPaths=/run/pitlane-egress/gr-oss-e1:/run/pitlane-egress'));
+  assert.ok(net.indexOf(`--setenv=${NET_VAR}=1`) < net.indexOf('--'), 'the variable is systemd-run\'s, not the command\'s argv');
 });
 
 /** A stand-in host: every check passes unless one is changed. */
@@ -408,6 +464,45 @@ test('the first process reads argv from its variable and nothing else, and exits
   assert.equal(run(null).status, CLIENT_FAILED);
 });
 
+test('with the proxy, the first process forwards its loopback port to the proxy\'s socket and gives the command the proxy variables', posixOnly, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runas-egress-'));
+  const sockPath = join(dir, 'proxy.sock');
+  const seen = [];
+  const echo = createServer((c) => { c.on('data', (d) => { seen.push(d.toString()); c.write(d); }); });
+  await new Promise((r) => echo.listen(sockPath, r));
+  const fwd = await forwarder({ port: 0, socket: sockPath });
+  const c = createConnection(fwd.address().port, '127.0.0.1');
+  const back = await new Promise((r) => { c.on('data', (d) => r(d.toString())); c.on('connect', () => c.write('CONNECT x')); });
+  assert.equal(back, 'CONNECT x');
+  assert.deepEqual(seen, ['CONNECT x']);
+  c.destroy(); fwd.close(); echo.close();
+  const enc = (argv) => Buffer.from(JSON.stringify(argv)).toString('base64');
+  const run = (argv, extra) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [SELF, '--inner'], { env: { ...process.env, [ARGV_VAR]: enc(argv), ...extra }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = ''; let err = '';
+    child.stdout.on('data', (d) => { out += d; }); child.stderr.on('data', (d) => { err += d; });
+    child.on('close', (status) => resolve({ status, out, err }));
+  });
+  // A command unit has a loopback of its own; here the host's is shared, so the port is taken first:
+  // held, it shows the command never runs without its proxy; let go, it shows the command with it.
+  // A host with something of its own on the port runs neither half.
+  const squat = createServer();
+  const took = await new Promise((r) => { squat.once('error', () => r(false)); squat.listen(3128, '127.0.0.1', () => r(true)); });
+  if (took) {
+    const refused = await run(['sh', '-c', 'echo ran'], { [NET_VAR]: '1' });
+    assert.equal(refused.status, CLIENT_FAILED);
+    assert.ok(!refused.out.includes('ran'));
+    assert.match(refused.err, /egress forwarder did not start/);
+    await new Promise((r) => squat.close(r));
+    const withNet = await run(['sh', '-c', 'env | sort'], { [NET_VAR]: '1' });
+    assert.equal(withNet.status, 0, withNet.err);
+    const names = withNet.out.split('\n').filter((l) => /^[A-Za-z_]+=/.test(l)).map((l) => l.split('=')[0]).filter((k) => !['PWD', 'SHLVL', '_', 'OLDPWD'].includes(k));
+    assert.deepEqual(names.sort(), [...Object.keys(BASE_ENV), ...Object.keys(NET_ENV)].sort(), 'the fixed environment and the proxy, not the broker\'s variables');
+    assert.match(withNet.out, /^HTTPS_PROXY=http:\/\/127\.0\.0\.1:3128$/m);
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
 // ---------- the units and the row files apply keeps ----------
 
 test('the broker\'s socket and service: one socket for gha-runas, root per connection, the peer and its own unit named, small limits', () => {
@@ -428,7 +523,7 @@ const fn = (name) => {
   return m[0];
 };
 const PIECES = ['log', 'die', 'drop_rule', 'scope_kind', 'scope_target', 'is_isolated', 'isolated_account', 'isolated_groups', 'isolated_account_rows', 'isolated_dispatch', 'isolated_dispatch_words', 'valid_branch', 'redline_fields', 'redline_row_of', 'dispatch_rule', 'isolated_dropin', 'running_uid', 'moves_now',
-  'write_dropin', 'write_rule', 'isolated_keyrow', 'rule_line', 'rules_sweep', 'isolated_text', 'isolate_row', 'isolated_runas', 'isolated_review', 'review_rows', 'review_door', 'runas_account', 'runas_is_ready', 'runas_rows', 'runas_accounts', 'reconcile']
+  'write_dropin', 'write_rule', 'isolated_keyrow', 'rule_line', 'rules_sweep', 'isolated_text', 'isolate_row', 'isolated_runas', 'isolated_buildrunas', 'isolated_review', 'review_rows', 'review_door', 'runas_account', 'runas_is_ready', 'runas_rows', 'runas_accounts', 'reconcile']
   .map((n) => (n === 'log' ? "log() { printf '%s\\n' \"$*\"; }" : fn(n))).join('\n');
 
 /**
@@ -437,7 +532,8 @@ const PIECES = ['log', 'die', 'drop_rule', 'scope_kind', 'scope_target', 'is_iso
  * <uid>", else 2000; gid 1000; root/groups adds a group; root/pgroups "<name> <group>" names another
  * primary group). systemctl keeps units in root/systemd-units ("<unit> <state>"): list-units lists
  * them, stop removes one unless root/stuck names it, show says its state, is-active reads it;
- * enable records the unit in root/enabled (and with --now makes it active), is-enabled reads that;
+ * enable records the unit in root/enabled (and with --now makes it active), is-enabled reads that,
+ * disable takes it off (with --now stops it too);
  * root/listfail makes list-units fail.
  */
 function host(isolated, { nodeOk = true } = {}) {
@@ -464,15 +560,17 @@ function host(isolated, { nodeOk = true } = {}) {
   writeFileSync(join(bin, 'systemctl'), `${logs('systemctl')}units='${state}'
 case "$1" in
   list-units) [ -e '${root}/listfail' ] && exit 1; pat="\${@: -1}"; while read -r u st; do [[ $u == $pat ]] && printf '%s loaded %s running x\\n' "$u" "$st"; done < "$units"; exit 0 ;;
-  stop) u="\${@: -1}"; a=\${u#pitlane-run-}; a=\${a%.service}; [ -e '${root}/revoked/'"$a" ] || printf 'stop-without-mark %s\\n' "$u" >> '${calls}'; grep -qxF -- "$u" '${root}/stuck' 2>/dev/null && exit 1; grep -v -- "^$u " "$units" > "$units.n"; mv -f "$units.n" "$units"; exit 0 ;;
+  stop) u="\${@: -1}"; a=\${u#pitlane-run-}; a=\${a%.service}; [[ $u != pitlane-run-* ]] || [ -e '${root}/revoked/'"$a" ] || printf 'stop-without-mark %s\\n' "$u" >> '${calls}'; grep -qxF -- "$u" '${root}/stuck' 2>/dev/null && exit 1; grep -v -- "^$u " "$units" > "$units.n"; mv -f "$units.n" "$units"; exit 0 ;;
   show) u="\${@: -1}"; if [ "$2 $3 $4" = "-p ActiveState --value" ]; then st=$(awk -v u="$u" '$1 == u { print $2 }' "$units"); [ -n "$st" ] || exit 4; echo "$st"; else echo 0; fi; exit 0 ;;
   is-active) u="\${@: -1}"; awk -v u="$u" '$1 == u && $2 == "active" { f = 1 } END { exit !f }' "$units"; exit $? ;;
   is-enabled) grep -qxF -- "\${@: -1}" '${root}/enabled'; exit $? ;;
   enable) u="\${@: -1}"; printf '%s\\n' "$u" >> '${root}/enabled'; [ "$2" = --now ] && printf '%s active\\n' "$u" >> "$units"; exit 0 ;;
+  disable) u="\${@: -1}"; grep -vxF -- "$u" '${root}/enabled' > '${root}/enabled.n'; mv -f '${root}/enabled.n' '${root}/enabled'; [ "$2" = --now ] && { grep -v -- "^$u " "$units" > "$units.n"; mv -f "$units.n" "$units"; }; exit 0 ;;
 esac
 exit 0
 `, { mode: 0o755 });
   const sh = (body) => spawnSync('bash', ['-c', `set -uo pipefail\nUNIT_DIR='${units}'; ISOLATED_FILE='${root}/isolated'; POOL_ROOT=/srv/gha; TOOLCACHE='${root}/toolcache'\n`
+    + `EGRESS_PROXY='${root}/egress.mjs'; EGRESS_ALLOW='${root}/egress.allow'\n`
     + `RUNAS_BROKER='${root}/broker.mjs'; RUNAS_CLIENT='${root}/client'; RUNAS_NODE='${bin}/node'; RUNAS_GROUP=gha-runas; REDLINE_GROUP=gha-redline; REDLINE_UNGUARDED_ROWS=''; REDLINE_META_GROUP=gha-redline-meta; ISO_DROPIN=20-isolated.conf; RUNAS_REVOKED='${root}/revoked'; BUILDLANE_GROUP=gha-buildlane; BUILDLANE_WORKFLOW='main build.yml'; BUILDLANE_RULES='${root}/rules'; APPLY_LOCK_DIR='${root}/lockdir'; APPLY_LOCK_WAIT=5; RESTART_PENDING='${root}/lockdir/restart'\n`
     + `require_slices() { :; }; rows() { :; }\n`
     + `changed=0; to_restart=(); runas_ready=()\n${PIECES}\n${body}`],
@@ -630,6 +728,112 @@ reconcile apply; echo rc=$?`;
   assert.match(held.stdout, /ERR {5}apply failed[\s\S]*rc=1/);
 });
 
+test('an upstream row gets its run account, and is ready once its own egress socket listens; a socket that is not there holds that row alone', posixOnly, () => {
+  const lists = `oss-e1 groups=gha-oss runas=lane\n${ROW} groups=gha-buildlane runas\n`;
+  const ready = 'runas_accounts apply; echo rc=$?; printf "ready %s\\n" "${runas_ready[@]}"';
+  const h = host(lists);
+  h.write('users', `${ACCT}\ngx-oss-e1\n`); h.write('uids', `${ACCT} 1960\ngx-oss-e1 1961\n`);
+  const held = h.sh(ready);
+  assert.match(held.stdout, /ERR {5}the egress proxy is not installed/);
+  assert.match(held.stdout, /rc=1/);
+  assert.match(held.stdout, new RegExp(`^ready ${ACCT}$`, 'm'), 'the build-lane row is ready without the proxy');
+  assert.doesNotMatch(held.stdout, /^ready gx-oss-e1$/m, 'the upstream row is not');
+  assert.match(h.callLog(), /useradd --system --user-group --home-dir \/nonexistent --no-create-home --shell \/usr\/sbin\/nologin gr-oss-e1/);
+  assert.doesNotMatch(h.callLog(), /^systemctl (enable|start)[^\n]*pitlane-egress@/m, 'no egress socket is started');
+  h.write('egress.mjs', '// proxy\n'); h.write('egress.allow', 'github.com\n');
+  for (const u of ['pitlane-egress@.socket', 'pitlane-egress@.service']) writeFileSync(join(h.units, u), '# unit\n');
+  const up = h.sh(ready);
+  assert.match(up.stdout, /LISTEN {2}pitlane-egress@gr-oss-e1\.socket/);
+  assert.match(up.stdout, /rc=0/);
+  assert.match(up.stdout, /^ready gx-oss-e1$/m);
+  assert.match(h.callLog(), /^systemctl enable --now pitlane-egress@gr-oss-e1\.socket$/m);
+  const again = h.sh(ready);
+  assert.doesNotMatch(again.stdout, /LISTEN/, 'a second apply changes nothing');
+  // With no upstream row listed the proxy is not asked for.
+  const b = host(`${ROW} groups=gha-buildlane runas\n`);
+  b.write('users', `${ACCT}\n`); b.write('uids', `${ACCT} 1960\n`);
+  assert.match(b.sh(ready).stdout, /rc=0/);
+  assert.doesNotMatch(b.callLog(), /^systemctl (enable|start|disable|stop)[^\n]*egress/m, 'no egress unit is started or stopped');
+  // A row's socket that does not start holds that row, and no other upstream row.
+  const f = host(`${lists}oss-e2 groups=gha-oss runas=lane\n`);
+  f.write('users', `${ACCT}\ngx-oss-e1\ngx-oss-e2\n`); f.write('uids', `${ACCT} 1960\ngx-oss-e1 1961\ngx-oss-e2 1962\n`); f.write('egress.mjs', ''); f.write('egress.allow', '');
+  for (const u of ['pitlane-egress@.socket', 'pitlane-egress@.service']) writeFileSync(join(f.units, u), '# unit\n');
+  const sc = readFileSync(join(f.root, 'bin', 'systemctl'), 'utf8').replace('  enable) u=', '  enable) [ "${@: -1}" = pitlane-egress@gr-oss-e1.socket ] && exit 1; u=');
+  writeFileSync(join(f.root, 'bin', 'systemctl'), sc, { mode: 0o755 });
+  const failed = f.sh(ready);
+  assert.match(failed.stdout, /ERR {5}pitlane-egress@gr-oss-e1\.socket did not start; gx-oss-e1 is not enabled/);
+  assert.doesNotMatch(failed.stdout, /^ready gx-oss-e1$/m);
+  assert.match(failed.stdout, /^ready gx-oss-e2$/m, 'the other upstream row keeps its own socket');
+  assert.match(f.callLog(), /^systemctl enable --now pitlane-egress@gr-oss-e2\.socket$/m);
+  assert.match(failed.stdout, new RegExp(`^ready ${ACCT}$`, 'm'));
+});
+
+test('a row that is upstream no longer has its egress socket closed and its proxy connections stopped; an upstream row keeps both', posixOnly, () => {
+  const ready = 'runas_accounts apply; echo rc=$?';
+  // oss-e1 was upstream and is a build-lane row now; oss-e3 was upstream and is off the list;
+  // oss-e2 stays upstream.
+  const h = host('oss-e1 groups=gha-oss runas\noss-e2 groups=gha-oss runas=lane\n');
+  h.write('users', 'gx-oss-e1\ngx-oss-e2\ngr-oss-e1\ngr-oss-e2\ngr-oss-e3\n');
+  h.write('uids', 'gx-oss-e1 1961\ngx-oss-e2 1962\ngr-oss-e1 2961\ngr-oss-e2 2962\ngr-oss-e3 2963\n');
+  h.write('egress.mjs', ''); h.write('egress.allow', '');
+  for (const u of ['pitlane-egress@.socket', 'pitlane-egress@.service']) writeFileSync(join(h.units, u), '# unit\n');
+  h.write('enabled', 'pitlane-egress@gr-oss-e1.socket\npitlane-egress@gr-oss-e2.socket\npitlane-egress@gr-oss-e3.socket\n');
+  h.setUnits(['pitlane-egress@gr-oss-e1.socket', 'pitlane-egress@gr-oss-e2.socket', 'pitlane-egress@gr-oss-e3.socket',
+    'pitlane-egress@3-400-2961.service', 'pitlane-egress@4-401-29610.service', 'pitlane-egress@6-403-12961.service',
+    'pitlane-egress@5-402-2962.service', 'pitlane-egress@7-404-2963.service']);
+  const r = h.sh(ready);
+  assert.match(r.stdout, /CLOSE {3}pitlane-egress@gr-oss-e1\.socket: gx-oss-e1 is not listed with runas=<repo> now/);
+  assert.match(r.stdout, /CLOSE {3}pitlane-egress@gr-oss-e3\.socket: gx-oss-e3 is not listed with runas=<repo> now/);
+  assert.match(r.stdout, /STOP {4}pitlane-egress@3-400-2961\.service: a proxy connection of gr-oss-e1/);
+  assert.match(r.stdout, /STOP {4}pitlane-egress@7-404-2963\.service: a proxy connection of gr-oss-e3/);
+  assert.match(r.stdout, /rc=0/);
+  const log = h.callLog();
+  assert.match(log, /^systemctl disable --now pitlane-egress@gr-oss-e1\.socket$/m);
+  // Every socket is closed before the connections are listed: none accepts one after the list.
+  const listedAt = log.indexOf('list-units --all --plain --no-legend --full pitlane-egress@*.service');
+  assert.ok(listedAt > log.indexOf('disable --now pitlane-egress@gr-oss-e1.socket') && listedAt > log.indexOf('disable --now pitlane-egress@gr-oss-e3.socket'),
+    'the connections are listed after the last socket closes');
+  assert.deepEqual(h.unitsLeft().filter((u) => u.startsWith('pitlane-egress@')),
+    ['pitlane-egress@gr-oss-e2.socket', 'pitlane-egress@4-401-29610.service', 'pitlane-egress@6-403-12961.service', 'pitlane-egress@5-402-2962.service'],
+    'the upstream row keeps its socket and connection; a uid that starts or ends with the same digits is not the account');
+  assert.doesNotMatch(h.callLog(), /^systemctl (disable|stop)[^\n]*pitlane-egress@gr-oss-e2\.socket$/m, 'the upstream row keeps its socket');
+  // A plan says what apply would close and changes nothing.
+  const p = host('oss-e1 groups=gha-oss runas\n');
+  p.write('users', 'gx-oss-e1\ngr-oss-e1\n'); p.write('enabled', 'pitlane-egress@gr-oss-e1.socket\n');
+  assert.match(p.sh('runas_accounts plan').stdout, /CLOSE {3}pitlane-egress@gr-oss-e1\.socket/);
+  assert.doesNotMatch(p.callLog(), /systemctl (disable|stop)/);
+  // Taken off the list entirely closes it too; a connection that will not stop fails the apply.
+  const g = host('');
+  g.write('users', 'gx-oss-e1\ngr-oss-e1\n'); g.write('uids', 'gr-oss-e1 2961\n'); g.write('enabled', 'pitlane-egress@gr-oss-e1.socket\n');
+  g.setUnits(['pitlane-egress@gr-oss-e1.socket', 'pitlane-egress@3-400-2961.service']);
+  g.write('stuck', 'pitlane-egress@3-400-2961.service\n');
+  const s = g.sh(ready);
+  assert.match(s.stdout, /CLOSE {3}pitlane-egress@gr-oss-e1\.socket/);
+  assert.match(s.stdout, /ERR {5}pitlane-egress@3-400-2961\.service is active; the next apply stops it again/);
+  assert.match(s.stdout, /rc=1/);
+  // The next apply finds the closed socket's surviving connection by its uid and stops it.
+  g.write('stuck', '');
+  const again = g.sh(ready);
+  assert.doesNotMatch(again.stdout, /CLOSE/, 'the socket is already closed');
+  assert.match(again.stdout, /STOP {4}pitlane-egress@3-400-2961\.service: a proxy connection of gr-oss-e1/);
+  assert.match(again.stdout, /rc=0/);
+  assert.deepEqual(g.unitsLeft().filter((u) => u.startsWith('pitlane-egress@')), []);
+});
+
+test('an upstream row\'s runner gets gha-runas and no build-lane guard: runas= makes no build-lane row', posixOnly, () => {
+  const h = host('oss-e1 groups=gha-oss runas=lane\n');
+  h.write('users', 'gx-oss-e1\n');
+  const r = h.sh('isolate_row apply oss-e1 gha-ephemeral@oss-e1.service gha-exec /srv/gha/oss-e1 org:example-code; echo rc=$?; isolated_keyrow oss-e1 && echo keyrow || echo not-keyrow; isolated_runas oss-e1 && echo runas');
+  assert.match(r.stdout, /rc=0/);
+  assert.match(r.stdout, /^not-keyrow$/m);
+  assert.match(r.stdout, /^runas$/m);
+  const dropin = readFileSync(join(h.units, 'gha-ephemeral@oss-e1.service.d', '20-isolated.conf'), 'utf8');
+  assert.match(dropin, /^SupplementaryGroups=gha-oss gha-runas$/m);
+  assert.doesNotMatch(dropin, /PITLANE_ROW_ALLOW/);
+  assert.ok(!existsSync(join(h.root, 'rules', 'oss-e1')));
+  assert.doesNotMatch(r.stdout, /hold/);
+});
+
 test('a runas row\'s runner gets gha-runas beside its lane\'s group, so it alone may reach the broker', posixOnly, () => {
   const h = host(`${ROW} groups=gha-buildlane runas\napp-fix-e1 groups=gha-fix\n`);
   h.write('users', `${ACCT}\ngx-app-fix-e1\n`);
@@ -694,9 +898,15 @@ test('apply marks revoked accounts where the command unit asserts no mark', () =
 test('install.sh carries the client, its shim and the broker\'s units; the shim runs the client', () => {
   const code = /^CODE='\n([\s\S]*?)\n'$/m.exec(readFileSync(join(HERE, 'install.sh'), 'utf8'))[1];
   for (const [src, dst, mode] of [['pitlane-runas.sh', '/opt/askalf/pitlane-runas', '755'], ['pitlane-runas.mjs', '/opt/askalf/pitlane-runas.mjs', '644'],
-    ['pitlane-runas.socket', '/etc/systemd/system/pitlane-runas.socket', '644'], ['pitlane-runas@.service', '/etc/systemd/system/pitlane-runas@.service', '644']]) {
+    ['pitlane-runas.socket', '/etc/systemd/system/pitlane-runas.socket', '644'], ['pitlane-runas@.service', '/etc/systemd/system/pitlane-runas@.service', '644'],
+    ['pitlane-egress.mjs', '/opt/askalf/pitlane-egress.mjs', '644'],
+    ['pitlane-egress@.socket', '/etc/systemd/system/pitlane-egress@.socket', '644'], ['pitlane-egress@.service', '/etc/systemd/system/pitlane-egress@.service', '644']]) {
     assert.match(code, new RegExp(`^${reEscape(src)}\\s+${reEscape(dst)}\\s+${mode}$`, 'm'), src);
   }
+  // The allowlist is runner config: root's 0640, handed to each connection by systemd, kept across code-only installs.
+  const config = /^CONFIG_FILES='\n([\s\S]*?)\n'$/m.exec(readFileSync(join(HERE, 'install.sh'), 'utf8'))[1];
+  assert.match(config, /^egress\.allow\s+\/etc\/askalf\/egress\.allow$/m);
+  assert.doesNotMatch(code, /egress\.allow/);
   assert.match(readFileSync(join(HERE, 'pitlane-runas.sh'), 'utf8'), /^exec \/usr\/bin\/node \/opt\/askalf\/pitlane-runas\.mjs "\$@"$/m);
 });
 
