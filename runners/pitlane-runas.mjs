@@ -12,13 +12,14 @@
 // argv and working directory come from the request. systemd holds the command's processes and the
 // status is systemd-run's exit code: the exit code of the unit's first process as systemd records it.
 //
-// The wire: the client sends one request line, JSON {"v":1,"argv":[...],"cwd":"/..."}; the broker
+// The wire: the client sends one request line, JSON {"v":1,"argv":[...],"cwd":"/..."}, with "net":true
+// when it was given --net; the broker
 // sends frames of one type byte, a 4-byte big-endian length and the payload: 'o' stdout, 'e' stderr,
 // and last 'x', the status as JSON {"code":n} or {"error":"..."}. A connection that ends without a
 // status is a failure.
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { createConnection, Socket } from 'node:net';
+import { createConnection, createServer, Socket } from 'node:net';
 import { constants } from 'node:os';
 import { posix } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -49,6 +50,21 @@ export const BASE_ENV = Object.freeze({ PATH: '/usr/local/sbin:/usr/local/bin:/u
 export const ARGV_VAR = 'PITLANE_RUNAS_ARGV';
 /** Longest a command unit may live; askalf/ci stops every command by its own deadline before. */
 export const RUNTIME_MAX_S = 3600;
+/**
+ * The egress proxy (pitlane-egress.mjs): the directory of the run account's own socket
+ * (pitlane-egress@<run account>.socket, egressDir), bound at EGRESS_DIR into the unit of an upstream
+ * row's command asked with --net, and the forwarder the first process then runs on the unit's own
+ * loopback, which the command reaches through the proxy variables below.
+ */
+export const EGRESS_DIR = '/run/pitlane-egress';
+/** The socket as a command's unit sees it: its run account's own, bound at EGRESS_DIR. */
+export const EGRESS_SOCKET = `${EGRESS_DIR}/proxy.sock`;
+/** The directory of a run account's socket on the host. Pure. */
+export const egressDir = (runAs) => `${EGRESS_DIR}/${runAs}`;
+export const NET_VAR = 'PITLANE_RUNAS_NET';
+export const FORWARD_PORT = 3128;
+const PROXY_URL = `http://127.0.0.1:${FORWARD_PORT}`;
+export const NET_ENV = Object.freeze({ HTTPS_PROXY: PROXY_URL, https_proxy: PROXY_URL, HTTP_PROXY: PROXY_URL, http_proxy: PROXY_URL });
 
 const ACCOUNT = /^gx-[a-z0-9][a-z0-9-]*$/;
 const ROW = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -88,15 +104,15 @@ export class FrameReader {
   }
 }
 
-/** The request line for argv run in cwd. Pure. */
-export function request(argv, cwd) {
-  return `${JSON.stringify({ v: 1, argv, cwd })}\n`;
+/** The request line for argv run in cwd, with the proxy when `net`. Pure. */
+export function request(argv, cwd, net = false) {
+  return `${JSON.stringify(net ? { v: 1, argv, cwd, net: true } : { v: 1, argv, cwd })}\n`;
 }
 
 /**
- * The request the broker received, as { argv, cwd }; throws with the reason on anything else: not
+ * The request the broker received, as { argv, cwd, net }; throws with the reason on anything else: not
  * JSON, another version, argv not a non-empty array of strings, a NUL anywhere, cwd not an absolute
- * path, or the line over MAX_REQUEST bytes. Pure.
+ * path, net there but not a boolean, or the line over MAX_REQUEST bytes. Pure.
  */
 export function parseRequest(line) {
   if (Buffer.byteLength(line, 'utf8') > MAX_REQUEST) throw new Error('the request is over the size limit');
@@ -107,7 +123,8 @@ export function parseRequest(line) {
   if (!Array.isArray(argv) || !argv.length || !argv.every((a) => typeof a === 'string')) throw new Error('argv is not a non-empty list of strings');
   if (argv.some((a) => a.includes('\0')) || !argv[0]) throw new Error('argv holds an empty command or a NUL');
   if (typeof cwd !== 'string' || !cwd.startsWith('/') || cwd.includes('\0')) throw new Error('cwd is not an absolute path');
-  return { argv, cwd };
+  if ('net' in r && typeof r.net !== 'boolean') throw new Error('net is not true or false');
+  return { argv, cwd, net: r.net === true };
 }
 
 /** The exit code the client ends with for a status frame's payload. Pure. */
@@ -133,7 +150,7 @@ export function clientArgs(args) {
  * rejects: a refused connection, a broken stream or a connection that ends with no status resolves
  * CLIENT_FAILED, with the reason on `err`.
  */
-export function runClient({ path, argv, cwd, out = process.stdout, err = process.stderr, connect = createConnection }) {
+export function runClient({ path, argv, cwd, net = false, out = process.stdout, err = process.stderr, connect = createConnection }) {
   return new Promise((resolve) => {
     let done = false;
     const say = (why) => err.write(Buffer.from(`pitlane-runas: ${why}\n`));
@@ -153,7 +170,7 @@ export function runClient({ path, argv, cwd, out = process.stdout, err = process
       sock.pause();
       stream.once('drain', () => { behind.delete(stream); if (!behind.size && !done) sock.resume(); });
     };
-    sock.on('connect', () => sock.write(request(argv, cwd)));
+    sock.on('connect', () => sock.write(request(argv, cwd, net)));
     sock.on('data', (chunk) => {
       let frames;
       try { frames = reader.push(chunk); } catch (e) { return finish(CLIENT_FAILED, e.message); }
@@ -234,31 +251,53 @@ export function parseManifest(text) {
   });
 }
 
+/** A repository's name as a path part: no `.` or `..`. Pure. */
+const repoName = (r) => /^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(r) && r !== '.' && r !== '..';
+
 /**
- * The row an account may hand commands over for, from the deployed lists: exactly one row of
- * runners.isolated has this account and the word runas, and exactly one manifest row of that name is
- * ephemeral, of one repository (repo:owner/repo), labelled exactly <repo>-buildlane and in /srv/gha/<row>,
- * as runner-config.mjs checks the same lists. Returns { row, account, repo, runAs, workspace, cache },
- * the paths built from the names; throws with the reason. Pure.
+ * The row an account may hand commands over for, from the deployed lists, as runner-config.mjs checks
+ * the same lists: exactly one row of runners.isolated has this account and one run account word, and
+ * exactly one manifest row of that name is ephemeral and in /srv/gha/<row>. The word says the kind:
+ * - `runas`, a build-lane row: of one repository (repo:owner/repo), labelled exactly <repo>-buildlane;
+ * - `runas=<repo>`, an upstream row: of an owner (org:owner) or of that one repository, and no
+ *   build-lane row (no label <name>-buildlane in any case, groups= neither gha-buildlane nor gha-runas);
+ *   its jobs' workspace is <repo>'s.
+ * Returns { row, account, repo, runAs, workspace, cache, upstream }, the paths built from the names;
+ * throws with the reason. Pure.
  */
 export function rowFromLists({ isolated, manifest }, account) {
   if (!ACCOUNT.test(account)) throw new Error('only a row\'s runner account may hand over a command');
-  const mine = parseIsolated(isolated).filter((r) => isolatedAccount(r) === account);
-  if (parseIsolated(isolated).some((r) => r.words.includes('runas') && isolatedAccount(r) === null)) throw new Error('a runas row of runners.isolated names no single account');
+  const listed = parseIsolated(isolated);
+  const runasWords = (words) => words.filter((w) => w === 'runas' || w.startsWith('runas='));
+  if (listed.some((r) => runasWords(r.words).length && isolatedAccount(r) === null)) throw new Error('a runas row of runners.isolated names no single account');
+  const mine = listed.filter((r) => isolatedAccount(r) === account);
   if (mine.length !== 1) throw new Error(`${account} is not the account of exactly one listed row`);
   const { row, words } = mine[0];
-  if (!words.includes('runas')) throw new Error(`${row} is not listed with runas`);
+  const kinds = runasWords(words);
+  if (!kinds.length) throw new Error(`${row} is not listed with runas`);
+  if (kinds.length > 1) throw new Error(`${row} is listed with more than one run account word`);
   if (!ROW.test(row)) throw new Error('the listed row has no name a path can carry');
   const lines = parseManifest(manifest).filter((m) => m.name === row);
   if (lines.length !== 1) throw new Error(`${row} is not exactly one row of the manifest`);
   const m = lines[0];
   if (m.mode !== 'ephemeral') throw new Error(`${row} is not an ephemeral row`);
-  const scope = /^repo:[A-Za-z0-9_.-]+\/([A-Za-z0-9_][A-Za-z0-9._-]*)$/.exec(m.scope);
-  if (!scope || scope[1] === '.' || scope[1] === '..') throw new Error(`${row} is not a repo: row of one repository`);
-  const repo = scope[1];
-  if (!m.labels.split(',').includes(`${repo}-buildlane`)) throw new Error(`${row} is not ${repo}'s build-lane row`);
   if (m.dir !== `/srv/gha/${row}`) throw new Error(`${row} is not in its own directory`);
-  return { row, account, repo, runAs: `gr-${account.slice(3)}`, workspace: `/srv/gha/${row}/_work/${repo}/${repo}`, cache: `/var/lib/gha/toolcache/${row}` };
+  const labels = m.labels.split(',');
+  let repo; let upstream;
+  if (kinds[0] === 'runas') {
+    const scope = /^repo:[A-Za-z0-9_.-]+\/([^/]+)$/.exec(m.scope);
+    if (!scope || !repoName(scope[1])) throw new Error(`${row} is not a repo: row of one repository`);
+    repo = scope[1]; upstream = false;
+    if (!labels.includes(`${repo}-buildlane`)) throw new Error(`${row} is not ${repo}'s build-lane row`);
+  } else {
+    repo = kinds[0].slice('runas='.length); upstream = true;
+    if (!repoName(repo)) throw new Error(`${row}: runas= names no repository`);
+    const scope = /^(?:org:[A-Za-z0-9_.-]+|repo:[A-Za-z0-9_.-]+\/([^/]+))$/.exec(m.scope);
+    if (!scope || (scope[1] !== undefined && scope[1] !== repo)) throw new Error(`${row} is not a row of ${repo}'s owner or of ${repo}`);
+    // apply's own test of a build-lane row (isolated_keyrow) includes the broker's group; GitHub reads labels in any case.
+    if (labels.some((l) => l.toLowerCase().endsWith('-buildlane')) || words.includes('groups=gha-buildlane') || words.includes('groups=gha-runas')) throw new Error(`${row} is a build-lane row, which runas= is not for`);
+  }
+  return { row, account, repo, runAs: `gr-${account.slice(3)}`, workspace: `/srv/gha/${row}/_work/${repo}/${repo}`, cache: `/var/lib/gha/toolcache/${row}`, upstream };
 }
 
 /**
@@ -319,9 +358,13 @@ export function cpuShape(v) {
  * systemd-run's argv for one command: every property fixed here, the run account and the paths
  * from the checked row, the CPU shape the runner's, the working directory checked, argv carried
  * base64 in an environment variable and never expanded, the unit bound to the broker's own
- * connection unit, and its start refused by systemd once apply has marked the account revoked. Pure.
+ * connection unit, and its start refused by systemd once apply has marked the account revoked.
+ * A build-lane row's checkout `.git` is mounted read-only. An upstream row's command asked with
+ * `net` gets its run account's egress socket directory, no other, and the variable that has its first process forward to
+ * it; on a build-lane row `net` changes nothing. Pure.
  */
-export function systemdRunArgs(row, cpu, cwd, argv, brokerUnit) {
+export function systemdRunArgs(row, cpu, cwd, argv, brokerUnit, net = false) {
+  const proxy = net && row.upstream === true;
   const props = [
     'NoNewPrivileges=yes', 'CapabilityBoundingSet=', 'AmbientCapabilities=', 'RestrictSUIDSGID=yes',
     'PrivateTmp=yes', 'PrivateDevices=yes', 'PrivateIPC=yes', 'PrivateNetwork=yes',
@@ -332,7 +375,10 @@ export function systemdRunArgs(row, cpu, cwd, argv, brokerUnit) {
     'SystemCallFilter=~@keyring @debug @mount @module @raw-io @reboot @swap @clock @cpu-emulation @obsolete',
     'SystemCallErrorNumber=EPERM', 'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6',
     'TemporaryFileSystem=/run:ro /srv/gha:ro /var/lib/gha:ro /etc/askalf:ro',
-    `BindPaths=${row.workspace}`, `BindReadOnlyPaths=${row.workspace}/work/.git`, `BindReadOnlyPaths=${row.cache}`,
+    `BindPaths=${row.workspace}`,
+    ...(row.upstream === true ? [] : [`BindReadOnlyPaths=${row.workspace}/work/.git`]),
+    `BindReadOnlyPaths=${row.cache}`,
+    ...(proxy ? [`BindReadOnlyPaths=${egressDir(row.runAs)}:${EGRESS_DIR}`] : []),
     'KillMode=control-group', 'KillSignal=SIGKILL', 'TimeoutStopSec=5s', `RuntimeMaxSec=${RUNTIME_MAX_S}`,
     'TasksMax=1024', 'LimitCORE=0', 'UMask=0022',
     ...(cpu.affinity ? [`CPUAffinity=${cpu.affinity}`] : []),
@@ -347,6 +393,7 @@ export function systemdRunArgs(row, cpu, cwd, argv, brokerUnit) {
     '--pipe', '--wait', '--collect', '--quiet', '--service-type=exec', '--expand-environment=no',
     '--slice=gha-exec.slice', `--working-directory=${cwd}`,
     `--setenv=${ARGV_VAR}=${Buffer.from(JSON.stringify(argv)).toString('base64')}`,
+    ...(proxy ? [`--setenv=${NET_VAR}=1`] : []),
     ...props.map((p) => `--property=${p}`),
     '--', NODE, '--disable-sigusr1', SELF, '--inner',
   ];
@@ -480,7 +527,7 @@ export function broker(sock, { admitted, brokerUnit, host = HOST, spawnImpl = sp
       }, (e) => status({ error: e.message }));
     };
     const run = (req) => {
-      const child = spawnImpl(systemdRun, systemdRunArgs(row, cpu, req.cwd, req.argv, brokerUnit), { stdio: ['ignore', 'pipe', 'pipe'], env: { ...BASE_ENV } });
+      const child = spawnImpl(systemdRun, systemdRunArgs(row, cpu, req.cwd, req.argv, brokerUnit, req.net), { stdio: ['ignore', 'pipe', 'pipe'], env: { ...BASE_ENV } });
       // A slow client holds the command's output back rather than this process's memory filling.
       const relay = (type) => (data) => {
         let ok = true;
@@ -515,6 +562,20 @@ export function innerExit(code, signal) {
   return Number.isInteger(code) ? code : CLIENT_FAILED;
 }
 
+/**
+ * The forwarder on the command unit's own loopback (127.0.0.1:FORWARD_PORT): each connection is handed
+ * to the egress proxy's socket, bytes both ways and nothing read. Resolves once it listens.
+ */
+export function forwarder({ port = FORWARD_PORT, socket = EGRESS_SOCKET } = {}) {
+  const server = createServer((c) => {
+    const up = createConnection(socket);
+    c.on('error', () => up.destroy()); up.on('error', () => c.destroy());
+    c.on('close', () => up.destroy()); up.on('close', () => c.destroy());
+    c.pipe(up); up.pipe(c);
+  });
+  return new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', () => resolve(server)); });
+}
+
 async function main(args) {
   if (args[0] === '--broker') {
     // fd 0 is the connection (StandardInput=socket, Accept=yes); who is asking is read before it.
@@ -531,16 +592,21 @@ async function main(args) {
   if (args[0] === '--inner') {
     let argv;
     try { argv = innerArgv(process.env); } catch (e) { process.stderr.write(`pitlane-runas: ${e.message}\n`); process.exit(CLIENT_FAILED); }
-    const child = spawn(argv[0], argv.slice(1), { stdio: 'inherit', env: { ...BASE_ENV } });
-    child.on('error', (e) => { process.stderr.write(`pitlane-runas: ${argv[0]}: ${e.code || e.message}\n`); process.exit(NOT_STARTED); });
-    // Its exit ends the unit, and systemd kills whatever the command left (KillMode=control-group).
-    child.on('exit', (code, signal) => process.exit(innerExit(code, signal)));
+    const start = (env) => {
+      const child = spawn(argv[0], argv.slice(1), { stdio: 'inherit', env });
+      child.on('error', (e) => { process.stderr.write(`pitlane-runas: ${argv[0]}: ${e.code || e.message}\n`); process.exit(NOT_STARTED); });
+      // Its exit ends the unit, and systemd kills whatever the command left (KillMode=control-group).
+      child.on('exit', (code, signal) => process.exit(innerExit(code, signal)));
+    };
+    if (process.env[NET_VAR] !== '1') return start({ ...BASE_ENV });
+    // The proxy is the command's only way out: no forwarder, no command.
+    forwarder().then(() => start({ ...BASE_ENV, ...NET_ENV }), (e) => { process.stderr.write(`pitlane-runas: the egress forwarder did not start (${e.code || e.message})\n`); process.exit(CLIENT_FAILED); });
     return;
   }
   let parsed;
   try { parsed = clientArgs(args); } catch (e) { process.stderr.write(`${e.message}\n`); process.exitCode = CLIENT_FAILED; return; }
   // Not process.exit: the process ends once every write of the command's output has been flushed.
-  process.exitCode = await runClient({ path: process.env.PITLANE_RUNAS_SOCKET || BROKER_SOCKET, argv: parsed.argv, cwd: process.cwd() });
+  process.exitCode = await runClient({ path: process.env.PITLANE_RUNAS_SOCKET || BROKER_SOCKET, argv: parsed.argv, cwd: process.cwd(), net: parsed.net });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main(process.argv.slice(2));

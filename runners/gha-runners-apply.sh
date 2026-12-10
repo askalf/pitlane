@@ -40,6 +40,9 @@ CPU_FILE="${GHA_CPU:-/etc/askalf/runners.cpu}"
 CPU_DROPIN=30-cpu.conf
 RUNAS_BROKER="${GHA_RUNAS_BROKER:-/opt/askalf/pitlane-runas.mjs}"
 RUNAS_CLIENT="${GHA_RUNAS_CLIENT:-/opt/askalf/pitlane-runas}"   # what a lane's FIX_RUN_VIA names
+# The egress proxy an upstream row's command reaches with --net (pitlane-egress.mjs, docs/run-accounts.md).
+EGRESS_PROXY="${GHA_EGRESS_PROXY:-/opt/askalf/pitlane-egress.mjs}"
+EGRESS_ALLOW="${GHA_EGRESS_ALLOW:-/etc/askalf/egress.allow}"
 # The build lane's key file group: a row in it (or listed with runas) runs only the build lane's one
 # workflow of its repository (pitlane-build-guard.sh). That one job is in a file of the row's own
 # under BUILDLANE_RULES, root's, that only the row's account reads; its drop-in names only the file.
@@ -306,7 +309,7 @@ dispatch_rule() {
     # one the list gives the build lane's key group or the run account broker.
     case " $REDLINE_UNGUARDED_ROWS " in *" $1:${scope#org:} "*)
       if [ "${scope%%:*}" = org ] && [ "$rmode" = ephemeral ] && is_isolated "$1"; then
-        ! isolated_keyrow "$1" || { printf 'a row in REDLINE_UNGUARDED_ROWS is never a build-lane or runas row'; return 1; }
+        if isolated_keyrow "$1" || isolated_runas "$1"; then printf 'a row in REDLINE_UNGUARDED_ROWS is never a build-lane or runas row'; return 1; fi
         # Nor one whose account reads the metadata token: its listener refuses it the exception.
         acct=$(isolated_account "$1")
         if id "$acct" >/dev/null 2>&1; then
@@ -403,7 +406,8 @@ isolated_keyrow() {  # isolated_keyrow <row>: the list gives the row the build l
   local g
   is_isolated "$1" || return 1
   g=$(isolated_groups "$1")
-  [ "$g" = "groups=${BUILDLANE_GROUP:-gha-buildlane}" ] || [ "$g" = "groups=${RUNAS_GROUP:-gha-runas}" ] || isolated_runas "$1"
+  # runas= makes an upstream row, which is no build-lane row (docs/run-accounts.md, "Upstream rows").
+  [ "$g" = "groups=${BUILDLANE_GROUP:-gha-buildlane}" ] || [ "$g" = "groups=${RUNAS_GROUP:-gha-runas}" ] || isolated_buildrunas "$1"
 }
 
 rule_line() {  # rule_line <row> <manifest text>: the one job both lists give a guarded row (build lane, or Redline with dispatch=), `<owner/repo> <branch> <file>`; nothing for any other row
@@ -603,13 +607,17 @@ isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir> [<scope>
 }
 
 # ── a run account per row (docs/run-accounts.md) ─────────────────────────────
-# A row listed with the word `runas` gets a second account, gr-<row>, that the run account broker
-# (pitlane-runas.mjs, socket pitlane-runas.socket) runs the row's commands as. Whether a row may hand
-# over commands is the broker's to decide, at every connection, from the deployed lists and the
-# live runner; apply keeps no state for it. apply makes each listed row's run account, starts the
-# broker's socket, and stops what an account no longer listed still runs. A line in
-# runners.isolated is what isolates a row, so a runas row is always an isolated one.
-isolated_runas() {  # isolated_runas <row>: listed with the word runas
+# A row listed with the word `runas` (a build-lane row) or `runas=<repo>` (an upstream row) gets a
+# second account, gr-<row>, that the run account broker (pitlane-runas.mjs, socket pitlane-runas.socket)
+# runs the row's commands as. Whether a row may hand over commands is the broker's to decide, at every
+# connection, from the deployed lists and the live runner; apply keeps no state for it. apply makes
+# each listed row's run account, starts the broker's socket (and each upstream row's own egress proxy
+# socket), and stops what an account no longer listed still runs. A line in runners.isolated
+# is what isolates a row, so a runas row is always an isolated one.
+isolated_runas() {  # isolated_runas <row>: listed with the word runas or runas=<repo>
+  isolated_text | sed 's/[[:space:]]*#.*$//' | awk -v n="$1" '$1 == n { for (i = 2; i <= NF; i++) if ($i == "runas" || $i ~ /^runas=/) f = 1 } END { exit !f }'
+}
+isolated_buildrunas() {  # isolated_buildrunas <row>: listed with the word runas itself, a build-lane row's
   isolated_text | sed 's/[[:space:]]*#.*$//' | awk -v n="$1" '$1 == n { for (i = 2; i <= NF; i++) if ($i == "runas") f = 1 } END { exit !f }'
 }
 # The run account: the row's account with gx- made gr-, so it is as long and as unique.
@@ -619,32 +627,33 @@ runas_is_ready() {  # runas_is_ready <row account>: runas_accounts found its run
   for v in "${runas_ready[@]}"; do [ "$v" = "$1" ] && return 0; done
   return 1
 }
-runas_rows() {  # runas_rows: "<row> <account>" for every row listed with the word runas; the account "-" when the line names none or several
-  isolated_text | sed 's/[[:space:]]*#.*$//' | awk '{ r = 0; n = 0; a = ""
-    for (i = 2; i <= NF; i++) { if ($i == "runas") r = 1; if ($i ~ /^account=/) { n++; a = substr($i, 9) } }
-    if (!r) next
+runas_rows() {  # runas_rows: "<row> <account> <build|upstream>" for every row listed with runas or runas=<repo>; the account "-" when the line names none or several
+  isolated_text | sed 's/[[:space:]]*#.*$//' | awk '{ r = ""; n = 0; a = ""
+    for (i = 2; i <= NF; i++) { if ($i == "runas") r = r "b"; if ($i ~ /^runas=/) r = r "u"; if ($i ~ /^account=/) { n++; a = substr($i, 9) } }
+    if (r == "") next
     if (n == 0) a = "gx-" $1; else if (n > 1 || a == "") a = "-"
-    print $1, a }'
+    print $1, a, (r == "u" ? "upstream" : "build") }'
 }
 
 # The run accounts, before any row's turn (reconcile calls it first). Status 1 when a run account could not be made or is not
 # as the broker needs it, the broker is not installed or its socket did not start, or a command of
 # an account no longer listed is left running.
 runas_accounts() {  # runas_accounts <plan|apply>
-  local mode=$1 rows name acct run uid u a st rc units v keep pw failed=0
+  local mode=$1 rows name acct kind run uid u a st rc units v keep pw failed=0
   # Candidates for runas_ready: published at the end, once the broker is ready and each one's
   # revoked mark is gone; a return before that leaves runas_ready empty, so no runas row is enabled.
-  local -a listed=() ready=()
+  local -a listed=() ready=() upstream=()
   runas_ready=()
   # One read of the list, and a list that is not there or cannot be read says nothing about which
   # rows are off it: nothing changes. An empty one that reads is an empty list.
   if { [ -z "${ISOLATED_SNAP+x}" ] && [ ! -r "$ISOLATED_FILE" ]; } || ! rows=$(runas_rows); then
     log "  ERR     $ISOLATED_FILE is missing or cannot be read, so no run account changes this time"; return 1
   fi
-  while read -r name acct <&3; do
+  while read -r name acct kind <&3; do
     [ -n "$name" ] || continue
     printf '%s' "$acct" | grep -Eqx 'gx-[a-z0-9][a-z0-9-]*' || { log "  ERR     $name: its account= is empty, doubled or not a gx- account, so it gets no run account"; failed=1; continue; }
     listed+=("$acct")
+    [ "$kind" != upstream ] || upstream+=("$acct")
     run=$(runas_account "$acct")
     if ! id "$run" >/dev/null 2>&1; then
       log "  USER    $run, $name's run account"
@@ -685,6 +694,32 @@ runas_accounts() {  # runas_accounts <plan|apply>
   fi
   # No broker, no ready row: their runners are not enabled below.
   [ "$broker_ok" = 1 ] || ready=()
+  # Each upstream row's run account has its own egress proxy socket, pitlane-egress@<run account>.socket,
+  # listening from boot on too. A row's command asked with --net binds that socket's directory, so
+  # without it the command fails to start: a row whose socket is not there is not ready, and no other
+  # row, upstream or build-lane, is touched by it. Only a ready row's socket is started (its run
+  # account, the socket's group, is there).
+  if [ "${#upstream[@]}" -gt 0 ]; then
+    local sock
+    local -a egress_down=()
+    if ! { [ -r "$EGRESS_PROXY" ] && [ -r "$EGRESS_ALLOW" ] && [ -r "$UNIT_DIR/pitlane-egress@.socket" ] && [ -r "$UNIT_DIR/pitlane-egress@.service" ]; }; then
+      log "  ERR     the egress proxy is not installed (deploy it first); upstream rows are not enabled"; failed=1; egress_down=("${upstream[@]}")
+    else
+      for a in "${upstream[@]}"; do
+        keep=0; for v in "${ready[@]}"; do [ "$v" = "$a" ] && keep=1; done
+        [ "$keep" = 1 ] || continue
+        sock="pitlane-egress@$(runas_account "$a").socket"
+        ! { systemctl is-enabled --quiet "$sock" && systemctl is-active --quiet "$sock"; } 2>/dev/null || continue
+        log "  LISTEN  $sock (the egress proxy for $a's run account)"
+        if [ "$mode" = apply ] && ! systemctl enable --now "$sock"; then
+          log "  ERR     $sock did not start; $a is not enabled"; failed=1; egress_down+=("$a")
+        fi
+      done
+    fi
+    local -a keep_up=()
+    for v in "${ready[@]}"; do keep=1; for a in "${egress_down[@]}"; do [ "$a" = "$v" ] && keep=0; done; [ "$keep" = 0 ] || keep_up+=("$v"); done
+    ready=("${keep_up[@]}")
+  fi
   # Every run account whose row is not listed now is marked revoked before anything is stopped: a
   # broker that admitted it before the list changed can start no unit after this (the unit asserts
   # no mark), and a unit it started before is on the list below. A listed row's mark goes.
@@ -711,6 +746,58 @@ runas_accounts() {  # runas_accounts <plan|apply>
       [ "$mode" != apply ] || : > "$RUNAS_REVOKED/$a" || { log "  ERR     $a: its revoked mark could not be written"; failed=1; }
     fi
   done <<< "$pw"
+  # The egress proxy follows the upstream grant. A run account whose row is not listed with
+  # runas=<repo> now (taken off the list, or listed with runas, a build-lane row) has its socket
+  # stopped and disabled, then the proxy connections it accepted are stopped: a command admitted with
+  # --net before the change still has the socket's directory bound, and reaches nothing through it.
+  # systemd names each connection pitlane-egress@<n>-<pid>-<uid>.service, the uid the client's, so
+  # the run account's uid finds its connections.
+  # Two passes: every such socket is closed first, and only then are the connections listed, so no
+  # socket can accept a connection after the list was taken. Connections are looked for at every
+  # apply, not only when a socket was open: one a stop left running outlives its socket, and the
+  # closed socket no longer marks its account.
+  local esock ruid c conns
+  local -a closed=()
+  while IFS=: read -r u _; do
+    case "$u" in gr-*) ;; *) continue ;; esac
+    a="gx-${u#gr-}"
+    keep=0
+    for v in "${upstream[@]}"; do [ "$v" = "$a" ] && keep=1; done
+    [ "$keep" = 0 ] || continue
+    closed+=("$u")
+    esock="pitlane-egress@$u.socket"
+    if { systemctl is-enabled --quiet "$esock" || systemctl is-active --quiet "$esock"; } 2>/dev/null; then
+      log "  CLOSE   $esock: $a is not listed with runas=<repo> now"
+      if [ "$mode" = apply ] && { ! systemctl disable --now "$esock" >/dev/null 2>&1 || systemctl is-active --quiet "$esock" 2>/dev/null; }; then
+        log "  ERR     $esock is still listening; the next apply closes it again"; failed=1
+      fi
+    fi
+  done <<< "$pw"
+  conns=''
+  if [ "$mode" = apply ] && [ "${#closed[@]}" -gt 0 ]; then
+    if conns=$(systemctl list-units --all --plain --no-legend --full 'pitlane-egress@*.service' 2>/dev/null); then
+      conns=$(printf '%s\n' "$conns" | awk '$1 ~ /^pitlane-egress@[0-9]+-[0-9]+-[0-9]+\.service$/ { print $1 }')
+    else
+      log "  ERR     systemd could not list the egress proxy's connections; the next apply looks again"; failed=1; conns=''
+    fi
+  fi
+  for u in "${closed[@]}"; do
+    [ -n "$conns" ] || break
+    if ! ruid=$(id -u "$u" 2>/dev/null) || [ -z "$ruid" ]; then
+      log "  ERR     $u: its uid could not be read, so its proxy connections are not stopped this time"; failed=1; continue
+    fi
+    while read -r c; do
+      [ -n "$c" ] || continue
+      log "  STOP    $c: a proxy connection of $u"
+      systemctl stop "$c" >/dev/null 2>&1 || true
+      rc=0; st=$(systemctl show -p ActiveState --value "$c" 2>/dev/null) || rc=$?
+      case "$rc" in 0) ;; 4) st=inactive ;; *) st=unknown ;; esac
+      case "$st" in
+        inactive|failed) ;;
+        *) log "  ERR     $c is $st; the next apply stops it again"; failed=1 ;;
+      esac
+    done < <(printf '%s\n' "$conns" | awk -v s="-$ruid.service" 'substr($1, length($1) - length(s) + 1) == s { print $1 }')
+  done
   runas_ready=("${ready[@]}")
   # A command of an account no longer listed is stopped (the broker hands it nothing new already).
   # systemd's own list, so a stop that failed is tried again at the next apply; a list systemd could

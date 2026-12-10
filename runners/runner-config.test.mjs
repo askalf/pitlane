@@ -140,7 +140,7 @@ test('isolated: a known row once, never root, a group name, and an account usera
   assert.ok(problemsWith(i, swap(longName, 'pool-e2          groups=none account=pool-e2')).some((p) => /account pool-e2 is not a gx- account name/.test(p)));
   assert.ok(problemsWith(i, swap(longName, 'pool-e2          groups=none account=gx-pool-e1')).some((p) => /account gx-pool-e1 is also pool-e1's/.test(p)));
   assert.ok(problemsWith(i, swap(longName, 'pool-e2          groups=Bad!')).some((p) => /groups=Bad! is not a group name/.test(p)));
-  assert.ok(problemsWith(i, swap(longName, 'pool-e2          group=none')).some((p) => /group=none is not groups=, account=, dispatch=, runas or review/.test(p)));
+  assert.ok(problemsWith(i, swap(longName, 'pool-e2          group=none')).some((p) => /group=none is not groups=, account=, dispatch=, runas, runas= or review/.test(p)));
 });
 
 test('isolated: runas on a build-lane row of one repository in its own directory, and on no other', () => {
@@ -157,6 +157,38 @@ test('isolated: runas on a build-lane row of one repository in its own directory
   assertOne(problemsWith(i, swap('pool-e1          groups=none', 'pool-e1          groups=none runas')), `${i}:${at('pool-e1')}`, /pool-e1: runas (needs a repo: row|is for a build-lane row)/);
   const problems = withRunas(asBuild('/opt/gha/app-exec-e1'));
   assert.ok(problems.some((p) => p.startsWith(`${i}:${at('app-exec-e1')}: app-exec-e1: runas needs the row's own directory, /srv/gha/app-exec-e1`)), problems.join('\n'));
+});
+
+test('isolated: runas=<repo> on an ephemeral row of that repository or its owner, in its own directory, never a build-lane row, and one run account word', () => {
+  const i = 'runners.isolated';
+  const m = 'runners.manifest';
+  const at = (name) => rows(EXAMPLES[i]).find((r) => r.words[0] === name).n;
+  const words = (w) => swap('app-exec-e1      groups=none', `app-exec-e1      groups=none ${w}`);
+  const withWords = (w, manifest = EXAMPLES[m]) => configProblems({ ...EXAMPLES, [m]: manifest, [i]: words(w)(EXAMPLES[i]) });
+  const line = (name) => `${i}:${at(name)}: ${name}: `;
+  // app-exec-e1 is an ephemeral repo: row of example/app in /srv/gha/app-exec-e1.
+  assert.deepEqual(withWords('runas=app'), []);
+  const asOrg = EXAMPLES[m].replace(/^(app-exec-e1\s+)repo:example\/app/m, '$1org:example');
+  assert.notEqual(asOrg, EXAMPLES[m]);
+  assert.deepEqual(withWords('runas=lane', asOrg), [], 'an org row: any repository of the owner');
+  for (const [w, manifest, re] of [
+    ['runas=other', EXAMPLES[m], /runas=other needs an org: row or a repo: row of other/],
+    ['runas=', EXAMPLES[m], /runas= names no repository/],
+    ['runas=..', EXAMPLES[m], /runas= names no repository/],
+    ['runas=a/b', EXAMPLES[m], /runas= names no repository/],
+    ['runas runas=app', EXAMPLES[m], /more than one of runas and runas=/],
+    ['runas=app runas=app', EXAMPLES[m], /more than one of runas and runas=/],
+    ['runas=app', EXAMPLES[m].replace(/app-exec(\s+ephemeral)$/m, 'app-buildlane$1'), /runas= is not for a build-lane row/],
+    ['runas=app', EXAMPLES[m].replace(/^(app-exec-e1\s+\S+\s+\S+\s+\S+\s+)\/srv\/gha\/app-exec-e1/m, '$1/opt/gha/app-exec-e1'), /runas= needs the row's own directory/],
+    ['runas=app', EXAMPLES[m].replace(/app-exec(\s+)ephemeral$/m, 'app-exec$1adopt'), /runas= is for an ephemeral row/],
+  ]) {
+    const problems = withWords(w, manifest);
+    assert.ok(problems.some((p) => p.startsWith(line('app-exec-e1')) && re.test(p)), `${w}: ${problems.join('\n')}`);
+  }
+  for (const groups of ['gha-buildlane', 'gha-runas']) {
+    assert.ok(configProblems({ ...EXAMPLES, [i]: swap('app-exec-e1      groups=none', `app-exec-e1      groups=${groups} runas=app`)(EXAMPLES[i]) }).some((p) => /runas= is not for a build-lane row/.test(p)), groups);
+  }
+  assert.ok(withWords('runas=app', EXAMPLES[m].replace(/app-exec(\s+ephemeral)$/m, 'App-BuildLane$1')).some((p) => /runas= is not for a build-lane row/.test(p)), 'a build-lane label in another case');
 });
 
 test('isolated: account= once on a row', () => {
@@ -264,6 +296,8 @@ test('isolated: dispatch= names a branch, once, on an ephemeral Redline row of o
   // The org exception is never a build-lane or runas row.
   const org = configProblems({ ...EXAMPLES, 'runners.manifest': `${EXAMPLES['runners.manifest']}oss-lane-redline-e1 org:sprayberry-code read gha-redline /srv/gha/oss-lane-redline-e1 self-hosted,Linux,X64,redline ephemeral\n`, 'runners.isolated': `${EXAMPLES['runners.isolated']}oss-lane-redline-e1 groups=gha-runas\n` });
   assert.ok(org.some((p) => /oss-lane-redline-e1 is in REDLINE_UNGUARDED_ROWS and is never a build-lane or runas row/.test(p)), org.join('\n'));
+  const orgUp = configProblems({ ...EXAMPLES, 'runners.manifest': `${EXAMPLES['runners.manifest']}oss-lane-redline-e1 org:sprayberry-code read gha-redline /srv/gha/oss-lane-redline-e1 self-hosted,Linux,X64,redline ephemeral\n`, 'runners.isolated': `${EXAMPLES['runners.isolated']}oss-lane-redline-e1 groups=gha-redline runas=lane\n` });
+  assert.ok(orgUp.some((p) => /oss-lane-redline-e1 is in REDLINE_UNGUARDED_ROWS and is never a build-lane or runas row/.test(p)), orgUp.join('\n'));
   assert.ok(problemsWith(i, swap('app-exec-e1      groups=none', 'app-exec-e1      groups=gha-redline-meta')).some((p) => /groups=gha-redline-meta is given by apply alone/.test(p)));
   // A Redline row the list does not name at all.
   const m = 'runners.manifest';

@@ -516,6 +516,8 @@ test("a Redline row gets its repository's redline.yml on its dispatch= branch as
   // Never on a build-lane or runas row.
   h.write('isolated', `${ROW2} groups=gha-buildlane\n`);
   failed(h.apply(`REDLINE_UNGUARDED_ROWS='${ROW2}:askalf'`), /a Redline row is given gha-buildlane|is never a build-lane or runas row/, 'named org row, build lane');
+  h.write('isolated', `${ROW2} groups=gha-redline runas=web\n`);
+  failed(h.apply(`REDLINE_UNGUARDED_ROWS='${ROW2}:askalf'`), /is never a build-lane or runas row/, 'named org row, upstream');
   h.write('isolated', `${ROW2} groups=gha-redline\n`);
   // The named org row with its account in the build lane's key group: no mark.
   failed(h.apply(`REDLINE_UNGUARDED_ROWS='${ROW2}:askalf' BUILDLANE_GROUP=2000`), /its account gx-web-exec-e1 is in 2000/, 'named org row, both key groups');
