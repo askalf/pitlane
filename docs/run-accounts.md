@@ -14,9 +14,22 @@ row's job has Redline review its fix before the push.
   limit holds. A system account with no shell, no home and no group but its own. No key file names
   it. Apply makes it for a row listed with the word `runas` in `runners.isolated` (a build-lane row),
   or with `runas=<repo>` (an upstream row, below).
-- **The broker**: one socket, `/run/pitlane-runas/broker.sock` (`root:gha-runas` 0660), and a
-  per-connection service behind it (`Accept=yes`) that runs as root. A `runas` row's runner gets the
-  supplementary group `gha-runas` so it can connect; no run account is in it.
+- **The broker**: one socket per row, `pitlane-runas@<row account>.socket` at
+  `/run/pitlane-runas/<row account>/broker.sock` (root, the row account's own group, 0660), and a
+  per-connection service behind it (`Accept=yes`) that runs as root. Only the row's runner (and root)
+  can connect, no run account can, and a row's connections, backlog and limit (64) are its own: no
+  other row's job can fill the socket a row hands its commands to. The client finds its socket by its
+  own account. While that socket's path is not there and the one socket the rows shared before
+  (`/run/pitlane-runas/broker.sock`) still is, the client uses the shared one: the host deploy
+  installs the client but does not run apply, and apply never closes the shared one: stopping a
+  socket drops the connections queued on it, and a client that has connected cannot retry, since
+  its command may have been sent. A path that is there may not be listening yet, or not yet have
+  the row account's group (systemd binds it as root's, then sets its group, then listens), so when
+  the one it chose refuses, denies access or is gone before its connection opens,
+  the client tries the next in turn: after the shared one, the row's own; after the row's own, the
+  shared one (if its path was there when it chose) and then the row's own again. Each is tried once and nothing was
+  sent, so no command runs twice. A client given `PITLANE_RUNAS_SOCKET` connects there only. The client's error names the socket it
+  last tried.
 - **The command unit**: for each command the broker starts one transient unit with `systemd-run`, as
   the row's run account, always under the same name per row (`pitlane-run-<row account>`). systemd,
   not a process of the run account, holds the command's processes and reports how it ended.
@@ -123,9 +136,15 @@ an empty file that reads is). From that one read:
 - for every row listed with `runas`, it makes the run account `gr-<row>` if there is none (a
   system account, no home, no shell, a group of its own) and reports, failing apply, one the broker
   would refuse (another group, a key file's group as its one group, root, the row's own uid);
-- once a row is listed, it starts the broker's socket (enabled, so from boot on too), after checking
-  that the broker, its client shim and its units are installed and that `/usr/bin/node` takes
-  `--disable-sigusr1`; otherwise it fails apply;
+- for every listed row, it starts that row's broker socket (enabled, so from boot on too), after
+  checking that the broker, its client shim and its units are installed and that `/usr/bin/node`
+  takes `--disable-sigusr1`; otherwise it fails apply. A row whose socket does not start is not ready
+  (its runner is not enabled) and fails apply; no other row is held by it. The socket's group is the
+  row account's, which the row's own turn makes, so a new row's socket starts, and its runner is
+  enabled, at the apply after the one that makes its account;
+- it closes the socket of a row no longer listed. It never closes the one socket the rows shared
+  before (`pitlane-runas.socket`), and says so in a `note` line while that socket is enabled or
+  listening (see below);
 - a `runas` row whose `account=` is empty, given twice or not a `gx-` account gets nothing and
   fails apply;
 - it marks every run account (`gr-*`) whose row is not listed now revoked, in
@@ -139,13 +158,23 @@ connection at once, the deploy that installs the list being the change; the next
 account, so a request admitted just before cannot start a unit after it, and stops a command it
 still has.
 
+**Retiring the shared socket.** Once a row's own socket is there, the client picks it first. A
+runner started while its drop-in still gave it `gha-runas` can still reach `pitlane-runas.socket`,
+though: a request whose client chose it before the row's own path was there may be queued on it,
+and the client falls back to it when the row's own socket refuses before it listens. Stopping the
+socket drops what is queued on it. So it is stopped by hand, once each runas row's runner has been
+restarted since apply rewrote its drop-in (the new one gives no `gha-runas`) and no broker command
+is running: `systemctl list-units 'pitlane-run-*.service'` lists none, then
+`systemctl disable --now pitlane-runas.socket`. A runner started after that apply has no group that
+can reach the shared socket.
+
 A row's token file is read by the mint step's own names and defaults (`GHA_REPO_ENV`, `GHA_ORG_ENV`).
 apply and the mint service run in different environments, so a path other than the default is set in
 both (apply's and the runner units').
 
-apply also adds `gha-runas` to a `runas` row's drop-in; isolation and CPU drop-ins are written whole
-(to a temporary name, then renamed), and a write that fails holds the row in its turn. The broker's
-socket and service are static files the host deploy installs.
+Isolation and CPU drop-ins are written whole (to a temporary name, then renamed), and a write that
+fails holds the row in its turn. A `runas` row's drop-in adds no group for the broker: its socket is
+its own account's. The broker's socket and service are static files the host deploy installs.
 
 ## How askalf/ci uses it
 
@@ -164,8 +193,8 @@ run without a run account.
 
 A row whose jobs run code from outside (an open-source lane's clone of an upstream repository, its
 install and its tests) is listed with `runas=<repo>`, for example `oss-1 groups=gha-oss runas=lane`.
-It gets a run account and the broker as a build-lane row does (apply makes `gr-<row>`, gives the
-runner `gha-runas`, starts the socket, and revokes the same way), with these differences:
+It gets a run account and the broker as a build-lane row does (apply makes `gr-<row>`, starts the
+row's broker socket, and revokes the same way), with these differences:
 
 - **Who.** The broker admits an ephemeral row in its own directory of the named repository's owner
   (`org:owner`) or of that repository alone (`repo:owner/<repo>`), and refuses a build-lane row (a
@@ -266,7 +295,7 @@ its command's unit is gone, and only as regular files checked one by one, never 
 left: the runner's account reads the lane's key file, and a link would hand it over.
 
 Rollout: this change, deployed; then the rows listed with `runas=<repo>` (apply makes the accounts
-and starts the broker's socket and each row's proxy socket); then a canary through the client on the host (the proxy's answers for a
+and starts each row's broker socket and proxy socket); then a canary through the client on the host (the proxy's answers for a
 listed name, an unlisted one, a loopback name, an address and a plain request; a command without
 `--net` reaching nothing; the run account unable to read the lane's key file or write its scripts);
 then the lane's change that hands its upstream commands over.
@@ -284,7 +313,7 @@ against the runner's account.
 
 | Input | Who controls it | Where it goes | Rule |
 |---|---|---|---|
-| The connection's peer | Any local process that may open the socket (`gha-runas`: a `runas` row's runner) | The broker (root) | systemd's reading of the connection (the instance name): a `gx-` account the deployed lists give one row, a process inside that row's running runner unit; anything else is refused before the request is read |
+| The connection's peer | Any local process that may open the row's socket (its runner account, and root) | The broker (root) | systemd's reading of the connection (the instance name): a `gx-` account the deployed lists give one row, a process inside that row's running runner unit; anything else is refused before the request is read |
 | The request: argv and working directory | The job's script (as the row's account), steered by a model and a ticket | `systemd-run` argv and properties | argv: strings, no NUL, 64 KiB, base64 in an environment variable, never parsed by systemd; the directory: absolute, no `.` or `..`, inside the workspace; every other property fixed in the broker |
 | The deployed lists | This repository, installed by the host deploy (`root:root` 0640) | The broker, at every connection | Read whole, as apply reads them; a malformed manifest admits nobody; the row's rules as `runner-config.mjs` checks them; the paths built from the names; the CPU shape and control group the runner unit's own, from systemd |
 | The bind sources' paths | The runner's account (trusted, above) owns the workspace and its parents below the row's directory | systemd's mounts, as root | Built from the row's names; the command cannot reach them (its own view has empty directories above the workspace) |
@@ -338,8 +367,8 @@ What it does not do:
   offline, and the next cycle tries again. apply runs one reconcile at a time, by a lock it takes
   before reading the list, in a directory of root's own (`/run/gha-runners-apply`, 0700) that no
   job's account can open, so two overlapping applies cannot undo each other's revocation.
-- **The broker is shared.** One socket for every `runas` row (64 connections); a row's job that
-  opens many idle ones holds them for 5 seconds each.
+- **A row's socket has 64 connections.** A row's job that opens many idle ones holds them for 5
+  seconds each and blocks its own commands, no other row's.
 - **A gate checkout's `.git` is writable** by the run account; the lane never reads it back (it
   removes the gate's directories), and only the build checkout's `.git` is mounted read-only. `runas`
   is for a build-lane row: the mount is the build workflow's checkout (`work/.git`). An upstream row
@@ -393,8 +422,8 @@ Then:
    any real run, need it. (Its last item, a job of another workflow that the guard must refuse,
    does not.)
 1. This change, with one row listed. bootstrap makes the row's directory; apply then makes its isolated
-   runner account and the run account, gives the directory to the runner account, makes the group and
-   starts the socket;
+   runner account and the run account, gives the directory to the runner account, and (at the next
+   apply, once the runner account is there) starts the row's socket;
    nothing uses them.
 2. The canary, by hand, on that row.
 3. askalf/ci reads `FIX_RUN_VIA`.

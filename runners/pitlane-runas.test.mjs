@@ -14,7 +14,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   ARGV_VAR, BASE_ENV, CLIENT_FAILED, EGRESS_DIR, FrameReader, NET_ENV, NET_VAR, forwarder, MAX_FRAME, MAX_REQUEST, NOT_STARTED, admit, broker, clientArgs, commandUnit,
-  cpuShape, cwdProblem, exitCode, frame, inUnit, innerArgv, innerExit, instancePeer, parseRequest, request, runClient, showUnit, showValues,
+  brokerSocket, clientSocket, clientTargets, cpuShape, cwdProblem, exitCode, frame, inUnit, innerArgv, innerExit, instancePeer, parseRequest, request, runClient, showUnit, showValues,
   systemdRunArgs, unitFree, isolatedAccount, parseIsolated, parseManifest, rowFromLists, runnerUnitOf,
 } from './pitlane-runas.mjs';
 
@@ -314,11 +314,11 @@ async function brokerOn({ admitted = admit(INSTANCE, fakeHost()), host = fakeHos
   return { path, dir, state, argv: () => readFileSync(join(dir, 'argv'), 'utf8').split('\n').filter(Boolean), close: () => new Promise((r) => server.close(r)) };
 }
 
-/** The client against `path`, collecting what it writes. */
-async function client(path, argv, cwd) {
+/** The client against `path` (and `fallbacks`), collecting what it writes. */
+async function client(path, argv, cwd, fallbacks = []) {
   const out = []; const err = [];
   const sink = (list) => Object.assign(new EventEmitter(), { write: (b) => { list.push(Buffer.from(b)); return true; } });
-  const code = await runClient({ path, argv, cwd, out: sink(out), err: sink(err) });
+  const code = await runClient({ path, fallbacks, argv, cwd, out: sink(out), err: sink(err) });
   return { code, out: Buffer.concat(out).toString('utf8'), err: Buffer.concat(err).toString('utf8') };
 }
 
@@ -414,7 +414,7 @@ test('no broker, or one that ends without a status, is a failure of the client',
   const dir = mkdtempSync(join(tmpdir(), 'runas-none-'));
   const none = await client(join(dir, 'none.sock'), ['true'], '/');
   assert.equal(none.code, CLIENT_FAILED);
-  assert.match(none.err, /cannot reach the broker \(ENOENT\)/);
+  assert.match(none.err, new RegExp(`cannot reach the broker at ${reEscape(join(dir, 'none.sock'))} \\(ENOENT\\)`), 'the error names the socket');
   const path = join(dir, 'mute.sock');
   const server = createServer((sock) => { sock.resume(); sock.write(frame('o', 'half')); sock.end(); });
   await new Promise((r) => server.listen(path, r));
@@ -424,6 +424,84 @@ test('no broker, or one that ends without a status, is a failure of the client',
     assert.equal(r.out, 'half');
     assert.match(r.err, /ended without a status/);
   } finally { await new Promise((r) => server.close(r)); }
+});
+
+test('a client that chose the shared socket just before it was retired runs its command through its row\'s own', posixOnly, async () => {
+  // Apply has started the row's socket (b), and the shared one was retired by hand between the client's choice and its connect.
+  const b = await brokerOn();
+  const gone = join(b.dir, 'shared.sock');
+  try {
+    const r = await client(gone, ['npm', 'test'], `${WS}/work`, [b.path]);
+    assert.deepEqual(r, { code: 3, out: 'out', err: 'err' }, 'the row\'s own broker ran it');
+    // Neither there: one try each, and the error names the row's own, the socket apply starts.
+    const none = await client(gone, ['true'], '/', [join(b.dir, 'own-not-yet.sock')]);
+    assert.equal(none.code, CLIENT_FAILED);
+    assert.match(none.err, new RegExp(`cannot reach the broker at ${reEscape(join(b.dir, 'own-not-yet.sock'))} \\(ENOENT\\)`));
+  } finally { await b.close(); }
+});
+
+test('a client that chose its row\'s socket while it was bound but not yet listening runs its command through the shared one', posixOnly, async () => {
+  // A path with no listener behind it: connect() is refused, as for a socket bound before listen().
+  const b = await brokerOn();
+  const bound = join(b.dir, 'bound.sock');
+  writeFileSync(bound, '');
+  try {
+    const r = await client(bound, ['npm', 'test'], `${WS}/work`, [b.path]);
+    assert.deepEqual(r, { code: 3, out: 'out', err: 'err' }, 'the shared broker ran it');
+  } finally { await b.close(); }
+});
+
+test('a connection that opened is never retried on the fallback: the request may have been sent', async () => {
+  const run = (events) => {
+    const tried = []; const socks = []; const sent = [];
+    const sink = () => Object.assign(new EventEmitter(), { write: () => true });
+    const connect = (p) => {
+      tried.push(p);
+      const s = Object.assign(new EventEmitter(), { write: (b) => { sent.push(p); return true; }, pause() {}, resume() {}, destroy() {} });
+      socks.push(s);
+      return s;
+    };
+    const done = runClient({ path: 'chosen.sock', fallbacks: ['other.sock'], argv: ['true'], cwd: '/', out: sink(), err: sink(), connect });
+    events(socks[0]);
+    if (socks[1]) { socks[1].emit('error', Object.assign(new Error('gone'), { code: 'ENOENT' })); socks[1].emit('close'); }
+    return done.then((code) => ({ code, tried, sent }));
+  };
+  const refused = Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
+  // The same refusal before the connection opened is one the fallback takes, so this case is the sent check alone.
+  const before = await run((s) => { s.emit('error', refused); s.emit('close'); });
+  assert.deepEqual(before.tried, ['chosen.sock', 'other.sock'], 'a refusal before the connection opened: the other one is tried');
+  // A socket bound as root's, before systemd gives it the row account's group, denies access: the same.
+  const denied = await run((s) => { s.emit('error', Object.assign(new Error('denied'), { code: 'EACCES' })); s.emit('close'); });
+  assert.deepEqual(denied.tried, ['chosen.sock', 'other.sock'], 'access denied before the connection opened: the other one is tried');
+  assert.deepEqual(denied.sent, [], 'and nothing went out on the first');
+  const after = await run((s) => { s.emit('connect'); s.emit('error', refused); s.emit('close'); });
+  assert.equal(after.code, CLIENT_FAILED);
+  assert.deepEqual(after.sent, ['chosen.sock'], 'the request went out on the first connection');
+  assert.deepEqual(after.tried, ['chosen.sock'], 'and nothing else was tried');
+});
+
+test('a client refused by its row\'s socket that then finds the shared one closed tries its row\'s socket again, and runs its command there', async () => {
+  // Apply finished starting the row's socket, and the shared one was retired by hand, between the client's first two connects.
+  const tried = []; const socks = [];
+  const sink = () => Object.assign(new EventEmitter(), { write: () => true });
+  const sent = [];
+  const connect = (p) => {
+    tried.push(p);
+    const i = socks.length;
+    const s = Object.assign(new EventEmitter(), { write: (b) => { sent.push([i, String(b)]); return true; }, pause() {}, resume() {}, destroy() {} });
+    socks.push(s);
+    return s;
+  };
+  const done = runClient({ path: 'own.sock', fallbacks: ['shared.sock', 'own.sock'], argv: ['npm', 'test'], cwd: '/', out: sink(), err: sink(), connect });
+  socks[0].emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+  socks[1].emit('error', Object.assign(new Error('gone'), { code: 'ENOENT' }));
+  assert.deepEqual(sent, [], 'nothing went out on a connection that never opened');
+  socks[2].emit('connect');
+  assert.ok(sent.length > 0 && sent.every(([i]) => i === 2), 'the request went out on the third connection only');
+  assert.match(sent.map(([, b]) => b).join(''), /npm[\s\S]*test/, 'and it is the command asked');
+  socks[2].emit('data', frame('x', JSON.stringify({ code: 0 })));
+  assert.equal(await done, 0);
+  assert.deepEqual(tried, ['own.sock', 'shared.sock', 'own.sock']);
 });
 
 test('the client executable holds slow readers\' output back and loses none of it before it exits', posixOnly, async () => {
@@ -505,9 +583,24 @@ test('with the proxy, the first process forwards its loopback port to the proxy\
 
 // ---------- the units and the row files apply keeps ----------
 
-test('the broker\'s socket and service: one socket for gha-runas, root per connection, the peer and its own unit named, small limits', () => {
-  const sock = readFileSync(join(HERE, 'pitlane-runas.socket'), 'utf8');
-  for (const k of ['ListenStream=/run/pitlane-runas/broker.sock', 'SocketUser=root', 'SocketGroup=gha-runas', 'SocketMode=0660', 'Accept=yes']) assert.ok(sock.split('\n').includes(k), k);
+test('the broker\'s socket and service: one socket per row\'s runner account, root per connection, the peer and its own unit named, small limits', () => {
+  assert.ok(!existsSync(join(HERE, 'pitlane-runas.socket')), 'no socket the rows share');
+  const sock = readFileSync(join(HERE, 'pitlane-runas@.socket'), 'utf8');
+  for (const k of ['ListenStream=/run/pitlane-runas/%i/broker.sock', 'SocketUser=root', 'SocketGroup=%i', 'SocketMode=0660', 'Accept=yes', 'MaxConnections=64']) assert.ok(sock.split('\n').includes(k), k);
+  assert.equal(brokerSocket('gx-app-e1'), '/run/pitlane-runas/gx-app-e1/broker.sock', 'the client finds its own row\'s socket by its account');
+  // Until apply starts the row's own socket (the deploy installs this client without it), the shared one serves.
+  const own = '/run/pitlane-runas/gx-app-e1/broker.sock';
+  const shared = '/run/pitlane-runas/broker.sock';
+  const there = (...paths) => (p) => paths.includes(p);
+  assert.equal(clientSocket('gx-app-e1', there(own, shared)), own, 'its own, once it is there, even while the shared one is');
+  assert.equal(clientSocket('gx-app-e1', there(own)), own, 'its own, the shared one closed');
+  assert.equal(clientSocket('gx-app-e1', there(shared)), shared, 'the shared one, while its own is not there');
+  assert.equal(clientSocket('gx-app-e1', there()), own, 'neither: its own, so the error names the socket apply starts');
+  assert.equal(clientSocket('gx-other-e1', there(own)), '/run/pitlane-runas/gx-other-e1/broker.sock','another row\'s socket is never one it uses');
+  assert.deepEqual(clientTargets('gx-app-e1', there(shared)), { path: shared, fallbacks: [own] }, 'the shared one, then its own if the shared one is gone by the connect');
+  assert.deepEqual(clientTargets('gx-app-e1', there(own, shared)), { path: own, fallbacks: [shared, own] }, 'its own, the shared one if its own is not listening yet, then its own again');
+  assert.deepEqual(clientTargets('gx-app-e1', there(own)), { path: own, fallbacks: [] }, 'its own alone once the shared one is closed');
+  assert.deepEqual(clientTargets('gx-app-e1', there()), { path: own, fallbacks: [] }, 'neither: its own alone');
   const svc = readFileSync(join(HERE, 'pitlane-runas@.service'), 'utf8');
   for (const k of ['User=root', 'StandardInput=socket', 'StandardOutput=journal', 'ExecStart=/usr/bin/node /opt/askalf/pitlane-runas.mjs --broker %i %n', 'NoNewPrivileges=yes',
     'CapabilityBoundingSet=', 'ProtectSystem=strict', 'PrivateNetwork=yes', 'RestrictAddressFamilies=AF_UNIX', 'CollectMode=inactive-or-failed', 'TasksMax=32', 'MemoryMax=256M']) {
@@ -544,7 +637,7 @@ function host(isolated, { nodeOk = true } = {}) {
   const state = join(root, 'systemd-units');
   for (const f of [calls, state, join(root, 'enabled')]) writeFileSync(f, '');
   writeFileSync(join(root, 'isolated'), isolated);
-  for (const u of ['pitlane-runas.socket', 'pitlane-runas@.service']) writeFileSync(join(units, u), '# unit\n');
+  for (const u of ['pitlane-runas@.socket', 'pitlane-runas@.service']) writeFileSync(join(units, u), '# unit\n');
   writeFileSync(join(root, 'broker.mjs'), '// broker\n');
   writeFileSync(join(root, 'client'), '#!/bin/sh\n', { mode: 0o755 });
   const logs = (name) => `#!/usr/bin/env bash\nprintf '${name} %s\\n' "$*" >> '${calls}'\n`;
@@ -584,18 +677,17 @@ exit 0
 }
 const step = (mode) => `runas_accounts ${mode}; echo rc=$?`;
 
-test('apply makes each listed row\'s run account and starts the broker\'s socket; a second apply changes nothing', posixOnly, () => {
+test('apply makes each listed row\'s run account and starts the row\'s own broker socket; a second apply changes nothing', posixOnly, () => {
   const h = host(`${ROW} groups=gha-buildlane runas\nother-e1 groups=none\n`);
   h.write('users', `${ACCT}\n`); h.write('uids', `${ACCT} 1960\n`);
   const plan = h.sh(step('plan'));
-  assert.match(plan.stdout, new RegExp(`USER {4}${RUN}, ${ROW}'s run account[\\s\\S]*LISTEN {2}pitlane-runas\\.socket[\\s\\S]*rc=0`));
+  assert.match(plan.stdout, new RegExp(`USER {4}${RUN}, ${ROW}'s run account[\\s\\S]*LISTEN {2}pitlane-runas@${ACCT}\\.socket[\\s\\S]*rc=0`));
   assert.doesNotMatch(h.callLog(), /useradd|systemctl enable/, 'plan makes nothing');
   const r = h.sh(step('apply'));
   assert.match(r.stdout, /rc=0/);
   assert.match(h.callLog(), new RegExp(`useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin ${RUN}`));
-  assert.match(h.callLog(), /systemctl enable --now pitlane-runas\.socket/);
-  const calls = h.callLog().split('\n');
-  assert.ok(calls.indexOf('groupadd --system gha-runas') >= 0 && calls.indexOf('groupadd --system gha-runas') < calls.indexOf('systemctl enable --now pitlane-runas.socket'), 'on a clean host the socket\'s group comes first');
+  assert.match(h.callLog(), new RegExp(`^systemctl enable --now pitlane-runas@${ACCT}\\.socket$`, 'm'));
+  assert.doesNotMatch(h.callLog(), /groupadd|^systemctl (enable|start)[^\n]* pitlane-runas\.socket$/m, 'no group, and the socket the rows shared is not started');
   assert.doesNotMatch(h.callLog(), /useradd .*gr-other-e1/, 'a row without runas gets none');
   const again = h.sh(step('apply'));
   assert.match(again.stdout, /^rc=0$/m);
@@ -646,7 +738,7 @@ test('apply stops what an account no longer listed still runs, from systemd\'s o
   assert.match(h.sh(step('apply')).stdout, /rc=0/);
   assert.ok(!existsSync(join(h.root, 'revoked', 'gx-gone-e1')));
   h.write('isolated', `${ROW} groups=gha-buildlane runas\n`);
-  assert.deepEqual(h.unitsLeft().filter((u) => u !== 'pitlane-runas.socket'), [commandUnit(ACCT), 'pitlane-runas@3-4242-1960.service'], 'a listed row\'s command and the broker\'s own units are left');
+  assert.deepEqual(h.unitsLeft().filter((u) => !u.endsWith('.socket')), [commandUnit(ACCT), 'pitlane-runas@3-4242-1960.service'], 'a listed row\'s command and the broker\'s own units are left');
 
   h.write('listfail', '');
   assert.match(h.sh(step('apply')).stdout, /ERR {5}systemd could not list[\s\S]*rc=1/, 'a list systemd could not give is not an empty one');
@@ -662,10 +754,10 @@ test('apply stops what an account no longer listed still runs, from systemd\'s o
   pw.write('users', `${ACCT}\n${RUN}\ngr-gone-e1\n`); pw.write('uids', `${ACCT} 1960\n`);
   pw.setUnits(['pitlane-run-gx-gone-e1.service']); pw.write('pwfail', '');
   assert.match(pw.sh(step('apply')).stdout, /ERR {5}the account list could not be read, so no command is stopped this time[\s\S]*rc=1/);
-  assert.deepEqual(pw.unitsLeft().filter((x) => x !== 'pitlane-runas.socket'), ['pitlane-run-gx-gone-e1.service']);
+  assert.deepEqual(pw.unitsLeft().filter((x) => !x.endsWith('.socket')), ['pitlane-run-gx-gone-e1.service']);
   rmSync(join(pw.root, 'pwfail'));
   assert.match(pw.sh(step('apply')).stdout, /rc=0/);
-  assert.deepEqual(pw.unitsLeft().filter((x) => x !== 'pitlane-runas.socket'), []);
+  assert.deepEqual(pw.unitsLeft().filter((x) => !x.endsWith('.socket')), []);
   // Listed again while its revoked mark cannot be removed: the row is not ready, so its runner is held.
   const m = host(`${ROW} groups=gha-buildlane runas\n`);
   m.write('users', `${ACCT}\n${RUN}\n`); m.write('uids', `${ACCT} 1960\n`);
@@ -714,7 +806,7 @@ reconcile apply; echo rc=$?`;
   const present = h.sh(drive(join(h.root, 'token.env')));
   assert.match(present.stdout, /ENABLE {2}gha-ephemeral-first-party@app-buildlane-e1\.service[\s\S]*rc=0/);
   const calls = h.callLog().split('\n');
-  const socket = calls.lastIndexOf('systemctl enable --now pitlane-runas.socket');
+  const socket = calls.lastIndexOf(`systemctl enable --now pitlane-runas@${ACCT}.socket`);
   assert.ok(calls.indexOf(`useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin ${RUN}`) >= 0, 'the run account is made');
   assert.ok(socket >= 0 && socket < calls.indexOf(`systemctl enable ${UNIT}`), 'and the broker listens, before the runner is enabled');
   // A run account or broker that is not ready holds the runner: it is not enabled.
@@ -820,7 +912,7 @@ test('a row that is upstream no longer has its egress socket closed and its prox
   assert.deepEqual(g.unitsLeft().filter((u) => u.startsWith('pitlane-egress@')), []);
 });
 
-test('an upstream row\'s runner gets gha-runas and no build-lane guard: runas= makes no build-lane row', posixOnly, () => {
+test('an upstream row\'s runner gets its lane\'s group and no build-lane guard: runas= makes no build-lane row', posixOnly, () => {
   const h = host('oss-e1 groups=gha-oss runas=lane\n');
   h.write('users', 'gx-oss-e1\n');
   const r = h.sh('isolate_row apply oss-e1 gha-ephemeral@oss-e1.service gha-exec /srv/gha/oss-e1 org:example-code; echo rc=$?; isolated_keyrow oss-e1 && echo keyrow || echo not-keyrow; isolated_runas oss-e1 && echo runas');
@@ -828,20 +920,72 @@ test('an upstream row\'s runner gets gha-runas and no build-lane guard: runas= m
   assert.match(r.stdout, /^not-keyrow$/m);
   assert.match(r.stdout, /^runas$/m);
   const dropin = readFileSync(join(h.units, 'gha-ephemeral@oss-e1.service.d', '20-isolated.conf'), 'utf8');
-  assert.match(dropin, /^SupplementaryGroups=gha-oss gha-runas$/m);
+  assert.match(dropin, /^SupplementaryGroups=gha-oss$/m);
   assert.doesNotMatch(dropin, /PITLANE_ROW_ALLOW/);
   assert.ok(!existsSync(join(h.root, 'rules', 'oss-e1')));
   assert.doesNotMatch(r.stdout, /hold/);
 });
 
-test('a runas row\'s runner gets gha-runas beside its lane\'s group, so it alone may reach the broker', posixOnly, () => {
+test('each row\'s broker socket is its own: one that does not start holds only its row, and a row whose account is not made yet waits for the next apply', posixOnly, () => {
+  const ready = 'runas_accounts apply; echo rc=$?; for a in gx-a-e1 gx-b-e1 gx-c-e1; do runas_is_ready $a && echo "ready $a"; done';
+  const h = host('a-e1 groups=gha-buildlane runas\nb-e1 groups=gha-buildlane runas\nc-e1 groups=gha-buildlane runas\n');
+  h.write('users', 'gx-a-e1\ngx-b-e1\n'); h.write('uids', 'gx-a-e1 1961\ngx-b-e1 1962\n');
+  h.write('enabled', 'pitlane-runas.socket\n'); h.setUnits(['pitlane-runas.socket']);
+  const sc = readFileSync(join(h.root, 'bin', 'systemctl'), 'utf8').replace('  enable) u=', '  enable) [ "${@: -1}" = pitlane-runas@gx-a-e1.socket ] && exit 1; u=');
+  writeFileSync(join(h.root, 'bin', 'systemctl'), sc, { mode: 0o755 });
+  const r = h.sh(ready);
+  assert.match(r.stdout, /ERR {5}pitlane-runas@gx-a-e1\.socket did not start; gx-a-e1 is not enabled/);
+  assert.match(r.stdout, /hold {4}gx-c-e1: its runner account is not made yet, so pitlane-runas@gx-c-e1\.socket starts at the next apply/);
+  assert.match(r.stdout, /rc=1/);
+  assert.match(r.stdout, /^ready gx-b-e1$/m, 'the other row keeps its own socket');
+  assert.doesNotMatch(r.stdout, /^ready gx-(a|c)-e1$/m);
+  assert.match(h.callLog(), /^systemctl enable --now pitlane-runas@gx-b-e1\.socket$/m);
+  assert.doesNotMatch(h.callLog(), /pitlane-runas@gx-c-e1\.socket/, 'no socket for an account that is not there');
+  // A runner started before its row had a socket of its own may still use the shared one: it stays open.
+  assert.match(r.stdout, /note {4}pitlane-runas\.socket, the broker socket the rows shared, stays open; retire it by hand/);
+  assert.doesNotMatch(h.callLog(), /disable --now pitlane-runas\.socket/);
+  // Its account made, the waiting row gets its socket.
+  writeFileSync(join(h.root, 'bin', 'systemctl'), sc.replace('pitlane-runas@gx-a-e1.socket ] && exit 1', 'nothing ] && exit 1'), { mode: 0o755 });
+  h.write('users', 'gx-a-e1\ngx-b-e1\ngx-c-e1\ngr-a-e1\ngr-b-e1\ngr-c-e1\n'); h.write('uids', 'gx-a-e1 1961\ngx-b-e1 1962\ngx-c-e1 1963\n');
+  const next = h.sh(ready);
+  assert.match(next.stdout, /rc=0/);
+  for (const a of ['gx-a-e1', 'gx-b-e1', 'gx-c-e1']) assert.match(next.stdout, new RegExp(`^ready ${a}$`, 'm'));
+  assert.doesNotMatch(h.callLog(), /disable --now pitlane-runas\.socket/, 'every row\'s own socket listens, and the shared one still stays open');
+});
+
+test('apply closes the socket of a row taken off the list, once, leaves the broker socket the rows shared open, and a listed row keeps its own', posixOnly, () => {
+  const h = host(`${ROW} groups=gha-buildlane runas\n`);
+  h.write('users', `${ACCT}\n${RUN}\ngr-gone-e1\n`); h.write('uids', `${ACCT} 1960\n`);
+  h.write('enabled', 'pitlane-runas.socket\npitlane-runas@gx-gone-e1.socket\n');
+  h.setUnits(['pitlane-runas.socket', 'pitlane-runas@gx-gone-e1.socket']);
+  const plan = h.sh(step('plan'));
+  assert.match(plan.stdout, /note {4}pitlane-runas\.socket, the broker socket the rows shared, stays open/);
+  assert.match(plan.stdout, /CLOSE {3}pitlane-runas@gx-gone-e1\.socket: gx-gone-e1 is not listed with runas now/);
+  assert.doesNotMatch(h.callLog(), /systemctl disable/, 'plan closes nothing');
+  const r = h.sh(step('apply'));
+  assert.match(r.stdout, /rc=0/);
+  assert.doesNotMatch(h.callLog(), /disable --now pitlane-runas\.socket/, 'apply never stops the shared socket');
+  assert.match(h.callLog(), /^systemctl disable --now pitlane-runas@gx-gone-e1\.socket$/m);
+  assert.deepEqual(h.unitsLeft().sort(), ['pitlane-runas.socket', `pitlane-runas@${ACCT}.socket`].sort());
+  const again = h.sh(step('apply'));
+  assert.doesNotMatch(again.stdout, /CLOSE|LISTEN|ERR/, 'a second apply changes nothing');
+  // Enabled but not listening: said so, and apply neither starts nor stops it.
+  const e = host(`${ROW} groups=gha-buildlane runas\n`);
+  e.write('users', `${ACCT}\n${RUN}\n`); e.write('uids', `${ACCT} 1960\n`); e.write('enabled', 'pitlane-runas.socket\n');
+  const er = e.sh(step('apply'));
+  assert.match(er.stdout, /note {4}pitlane-runas\.socket, the broker socket the rows shared, is enabled but not listening, and apply does not start it/);
+  assert.doesNotMatch(er.stdout, /stays open/);
+  assert.doesNotMatch(e.callLog(), /(enable|disable) --now pitlane-runas\.socket/);
+});
+
+test('a runas row\'s runner gets its lane\'s group and no broker group: its broker socket is its own account\'s', posixOnly, () => {
   const h = host(`${ROW} groups=gha-buildlane runas\napp-fix-e1 groups=gha-fix\n`);
   h.write('users', `${ACCT}\ngx-app-fix-e1\n`);
   const dropin = (row) => readFileSync(join(h.units, `gha-ephemeral-first-party@${row}.service.d`, '20-isolated.conf'), 'utf8');
   const r = h.sh(`isolate_row apply ${ROW} gha-ephemeral-first-party@${ROW}.service gha-exec /srv/gha/${ROW} repo:example-org/app; isolate_row apply app-fix-e1 gha-ephemeral-first-party@app-fix-e1.service gha-exec /srv/gha/app-fix-e1 repo:example-org/app`);
-  assert.match(r.stdout, /GROUP\+ {2}gha-runas/);
-  assert.match(h.callLog(), /groupadd --system gha-runas/);
-  assert.match(dropin(ROW), /^SupplementaryGroups=gha-buildlane gha-runas$/m);
+  assert.doesNotMatch(r.stdout, /GROUP\+ {2}gha-runas/);
+  assert.doesNotMatch(h.callLog(), /groupadd --system gha-runas/);
+  assert.match(dropin(ROW), /^SupplementaryGroups=gha-buildlane$/m);
   assert.match(dropin('app-fix-e1'), /^SupplementaryGroups=gha-fix$/m, 'a row without runas gets no such group');
   assert.match(dropin(ROW), new RegExp(`^Environment=PITLANE_ROW_ALLOW_FILE=${h.root.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}/rules/${ROW}$`, 'm'), 'and the file with the one job it runs');
   assert.doesNotMatch(dropin(ROW), /app main|build\.yml/, 'the drop-in, which every account reads, names no job');
@@ -898,7 +1042,7 @@ test('apply marks revoked accounts where the command unit asserts no mark', () =
 test('install.sh carries the client, its shim and the broker\'s units; the shim runs the client', () => {
   const code = /^CODE='\n([\s\S]*?)\n'$/m.exec(readFileSync(join(HERE, 'install.sh'), 'utf8'))[1];
   for (const [src, dst, mode] of [['pitlane-runas.sh', '/opt/askalf/pitlane-runas', '755'], ['pitlane-runas.mjs', '/opt/askalf/pitlane-runas.mjs', '644'],
-    ['pitlane-runas.socket', '/etc/systemd/system/pitlane-runas.socket', '644'], ['pitlane-runas@.service', '/etc/systemd/system/pitlane-runas@.service', '644'],
+    ['pitlane-runas@.socket', '/etc/systemd/system/pitlane-runas@.socket', '644'], ['pitlane-runas@.service', '/etc/systemd/system/pitlane-runas@.service', '644'],
     ['pitlane-egress.mjs', '/opt/askalf/pitlane-egress.mjs', '644'],
     ['pitlane-egress@.socket', '/etc/systemd/system/pitlane-egress@.socket', '644'], ['pitlane-egress@.service', '/etc/systemd/system/pitlane-egress@.service', '644']]) {
     assert.match(code, new RegExp(`^${reEscape(src)}\\s+${reEscape(dst)}\\s+${mode}$`, 'm'), src);

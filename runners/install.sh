@@ -126,7 +126,7 @@ gha-ephemeral-build@.service         /etc/systemd/system/gha-ephemeral-build@.se
 gha-ondemand.service                 /etc/systemd/system/gha-ondemand.service         644
 pitlane-supervisor.service           /etc/systemd/system/pitlane-supervisor.service   644
 pitlane-public.service               /etc/systemd/system/pitlane-public.service       644
-pitlane-runas.socket                 /etc/systemd/system/pitlane-runas.socket         644
+pitlane-runas@.socket                /etc/systemd/system/pitlane-runas@.socket        644
 pitlane-runas@.service               /etc/systemd/system/pitlane-runas@.service       644
 pitlane-egress@.socket               /etc/systemd/system/pitlane-egress@.socket       644
 pitlane-egress@.service              /etc/systemd/system/pitlane-egress@.service      644
@@ -301,6 +301,9 @@ Installed. Nothing is running yet. Next, as root:
      settings files to keep it elsewhere). gha-repo.env and gha-org.env are already there, empty.
   2. /opt/askalf/gha-runners-apply.sh bootstrap        accounts, /srv/gha, the pinned runner
      /opt/askalf/gha-runners-apply.sh apply --restart-idle
+     /opt/askalf/gha-runners-apply.sh apply --restart-idle
+                                              again: a runas row's account is made in the first
+                                              apply, its broker socket and runner come in the second
   3. systemctl enable --now gha-ondemand.service pitlane-supervisor.service
      journalctl -u gha-ondemand -f            dry mode: it says what it would start and park
   4. The webhook, for starts without the poll wait: in the repository or organization settings,
