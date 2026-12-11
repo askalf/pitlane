@@ -35,13 +35,13 @@ function job({ repo = 'askalf/app', branch = 'main', file = 'web-deploy.yml', ev
 /**
  * Run the guard for a job with `vars` (an undefined value leaves that variable unset). `list` is the allow
  * list (null: no file, 'link': a symlink to LIST), `bootstrap` the bootstrap deploy (null: unset),
- * `cgroup` the line it reads as its own cgroup, and
+ * `cgroup` the line it reads as its own cgroup (by default a unit no host has), and
  * `parent: true` runs it under a stub worker named pl-test-worker (Linux only). Otherwise the worker it looks
  * for is a name no process has, so a refusal never reaches the Runner.Worker of a CI job running this test.
  * Returns the outcome, the output and what the stubs saw, or null when the box cannot make a symlink.
  */
 const TIP = 'a'.repeat(40);
-function guard(vars, { list = LIST, bootstrap = BOOTSTRAP, cgroup = '0::/system.slice/ssh.service', parent = false, row = 'app-build-e1', rule, ruleMode = 0o640, inUnit = false, unitPids = [], idFails = false, liveDefault = undefined, liveTip = TIP } = {}) {
+function guard(vars, { list = LIST, bootstrap = BOOTSTRAP, cgroup = '0::/system.slice/pl-no-such-unit.service', parent = false, row = 'app-build-e1', rule, ruleMode = 0o640, inUnit = false, unitPids = [], idFails = false, liveDefault = undefined, liveTip = TIP } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'guard-')).split(sep).join('/');
   mkdirSync(`${dir}/bin`);
   for (const name of ['logger', 'systemctl', 'sleep']) writeFileSync(`${dir}/bin/${name}`, `#!/bin/sh\necho "$*" >> '${dir}/${name}.calls'\n`, { mode: 0o755 });
@@ -67,6 +67,9 @@ function guard(vars, { list = LIST, bootstrap = BOOTSTRAP, cgroup = '0::/system.
     PITLANE_BUILD_ALLOW: `${dir}/allow`,
     PITLANE_REDLINE_META_ENV: `${dir}/meta.env`,
     PITLANE_CGROUP: `${dir}/cgroup`,
+    // A row's refusal kills every pid of its unit's cgroup.procs under this root: always the stand-in,
+    // never the host's /sys/fs/cgroup, which as root would kill the host unit the cgroup line names.
+    PITLANE_CGROUP_ROOT: `${dir}/cg`,
     PITLANE_RUNNER_WORKER: parent ? 'pl-test-worker' : 'pl-no-such-proc',
     RUNNER_NAME: row,
   });
@@ -87,7 +90,6 @@ function guard(vars, { list = LIST, bootstrap = BOOTSTRAP, cgroup = '0::/system.
     // and the step it would run after the hook.
     const procs = `${dir}/cg${cgroup.slice(3)}/cgroup.procs`;
     mkdirSync(dirname(procs), { recursive: true });
-    env.PITLANE_CGROUP_ROOT = `${dir}/cg`;
     writeFileSync(procs, unitPids.map((p) => `${p}\n`).join(''));
     writeFileSync(`${dir}/pl-job-step`, `#!/bin/bash\necho $$ >> '${procs}'\nbash -e "$1"\necho step-ran\n`, { mode: 0o755 });
     r = spawnSync(`${dir}/pl-job-step`, [GUARD], { env, encoding: 'utf8' });
@@ -99,7 +101,8 @@ function guard(vars, { list = LIST, bootstrap = BOOTSTRAP, cgroup = '0::/system.
     r = spawnSync('bash', ['-e', GUARD], { env, encoding: 'utf8' });
   }
   const calls = (name) => (existsSync(`${dir}/${name}.calls`) ? readFileSync(`${dir}/${name}.calls`, 'utf8') : '');
-  const res = { status: r.status, signal: r.signal, text: `${r.stdout}${r.stderr}`, logger: calls('logger'), systemctl: calls('systemctl'), sleep: calls('sleep') };
+  // cgroupRoot is the root the guard was launched with, standIn this call's own: a test compares them.
+  const res = { status: r.status, signal: r.signal, text: `${r.stdout}${r.stderr}`, logger: calls('logger'), systemctl: calls('systemctl'), sleep: calls('sleep'), cgroupRoot: env.PITLANE_CGROUP_ROOT, standIn: `${dir}/cg` };
   rmSync(dir, { recursive: true, force: true });
   return res;
 }
@@ -287,7 +290,7 @@ test('with no worker among its parents a refusal kills its build unit, and never
   assertRefused(r, notListed('askalf/app', 'evil.yml', 'main'));
   assert.equal(r.systemctl, `kill --signal=SIGKILL -- ${unit}\n`);
   for (const cgroup of [
-    '0::/system.slice/ssh.service',
+    '0::/system.slice/pl-no-such-unit.service',
     '0::/gha.slice/gha-exec.slice/gha-ephemeral-first-party@pitlane-exec-e1.service',
     '0::/gha.slice/gha-build.slice/gha-ephemeral-build@x;y.service',
     '',
@@ -365,6 +368,14 @@ test('a rule file that is missing, empty, a symlink or unreadable, or a line of 
   }
   assertRefused(guard({ ...rd(), PITLANE_ROW_ALLOW_FILE: '' }), refused, 'a rule file named as empty');
   if (process.getuid?.() !== 0) assertRefused(guard(rd(), { rule: 'askalf/app main web-deploy.yml\n', ruleMode: 0o000 }), refused, 'an unreadable rule');
+});
+
+test('a refusal on a rule row outside a runner unit is launched with the test\'s own cgroup root, never the host\'s', () => {
+  // Its refusal reads the unit's cgroup.procs under that root and kills what it lists: under the host's
+  // /sys/fs/cgroup, as root, that would be the host unit the cgroup line names.
+  const r = guard(rd({ file: 'evil.yml' }), { rule: 'askalf/app main web-deploy.yml\n', cgroup: '0::/system.slice/pl-no-such-unit.service' });
+  assertRefused(r, notListed('askalf/app', 'evil.yml', 'main'));
+  assert.equal(r.cgroupRoot, r.standIn, 'launched with the stand-in root');
 });
 
 test('with no worker among its parents, a refusal on a rule row kills every process of its own unit: the listener and the rest, and the job\'s, so no step after the hook runs', linux, async () => {

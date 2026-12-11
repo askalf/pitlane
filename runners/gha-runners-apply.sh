@@ -63,7 +63,7 @@ RESTART_PENDING="$APPLY_LOCK_DIR/restart"
 # (pitlane-runas.mjs REVOKED_DIR), which the broker does not take from here.
 RUNAS_REVOKED=/run/pitlane-runas-revoked
 RUNAS_NODE="${GHA_RUNAS_NODE:-/usr/bin/node}"   # the node the broker's units run
-RUNAS_GROUP=gha-runas   # the group that may connect to the broker's socket: a runas row's runner
+RUNAS_GROUP=gha-runas   # a groups= word that makes a build-lane row (once the shared broker socket's group)
 # The review door (docs/run-accounts.md): a row listed with the word `review` asks it for Redline's
 # review of a fix before the push. Its broker runs as REVIEW_ACCOUNT, never root, with Redline's group
 # added by its unit (pitlane-review@.service); only a review row's runner is in REVIEW_GROUP, the
@@ -491,14 +491,6 @@ isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir> [<scope>
         fi
         ;;
     esac
-    # A runas row's runner hands its commands to the broker, whose socket only gha-runas opens.
-    if isolated_runas "$name"; then
-      if ! getent group "$RUNAS_GROUP" >/dev/null 2>&1; then
-        log "  GROUP+  $RUNAS_GROUP for the run account broker's socket"
-        if [ "$mode" = apply ] && ! groupadd --system "$RUNAS_GROUP"; then log "  hold    $unit: could not create group $RUNAS_GROUP"; return 1; fi
-      fi
-      grp="${grp:+$grp }$RUNAS_GROUP"
-    fi
     # A Redline row with its rule reads the metadata token the job-start guard asks GitHub with, whose
     # group (REDLINE_META_GROUP) no other row gets: not the org exception, which runs pull requests.
     if dispatch_rule "$name" "${MANIFEST_SNAP-}" >/dev/null 2>&1; then
@@ -608,11 +600,12 @@ isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir> [<scope>
 
 # ── a run account per row (docs/run-accounts.md) ─────────────────────────────
 # A row listed with the word `runas` (a build-lane row) or `runas=<repo>` (an upstream row) gets a
-# second account, gr-<row>, that the run account broker (pitlane-runas.mjs, socket pitlane-runas.socket)
+# second account, gr-<row>, that the run account broker (pitlane-runas.mjs, one socket per row,
+# pitlane-runas@<row account>.socket)
 # runs the row's commands as. Whether a row may hand over commands is the broker's to decide, at every
 # connection, from the deployed lists and the live runner; apply keeps no state for it. apply makes
-# each listed row's run account, starts the broker's socket (and each upstream row's own egress proxy
-# socket), and stops what an account no longer listed still runs. A line in runners.isolated
+# each listed row's run account, starts each row's broker socket (and each upstream row's own egress
+# proxy socket), and stops what an account no longer listed still runs. A line in runners.isolated
 # is what isolates a row, so a runas row is always an isolated one.
 isolated_runas() {  # isolated_runas <row>: listed with the word runas or runas=<repo>
   isolated_text | sed 's/[[:space:]]*#.*$//' | awk -v n="$1" '$1 == n { for (i = 2; i <= NF; i++) if ($i == "runas" || $i ~ /^runas=/) f = 1 } END { exit !f }'
@@ -673,27 +666,49 @@ runas_accounts() {  # runas_accounts <plan|apply>
       ready+=("$acct")
     fi
   done 3<<< "$rows"
-  local broker_ok=1
-  # The broker listens, from boot on too, once a row is listed. Its socket's group comes first: a
-  # socket whose SocketGroup= does not exist does not start.
-  if [ "${#listed[@]}" -gt 0 ] && ! getent group "$RUNAS_GROUP" >/dev/null 2>&1; then
-    log "  GROUP+  $RUNAS_GROUP for the run account broker's socket"
-    if [ "$mode" = apply ] && ! groupadd --system "$RUNAS_GROUP"; then log "  ERR     could not create group $RUNAS_GROUP"; failed=1; broker_ok=0; fi
-  fi
+  local broker_ok=1 bsock
   if [ "${#listed[@]}" -gt 0 ]; then
-    if ! { [ -r "$RUNAS_BROKER" ] && [ -x "$RUNAS_CLIENT" ] && [ -r "$UNIT_DIR/pitlane-runas.socket" ] && [ -r "$UNIT_DIR/pitlane-runas@.service" ]; }; then
+    if ! { [ -r "$RUNAS_BROKER" ] && [ -x "$RUNAS_CLIENT" ] && [ -r "$UNIT_DIR/pitlane-runas@.socket" ] && [ -r "$UNIT_DIR/pitlane-runas@.service" ]; }; then
       log "  ERR     the run account broker is not installed (deploy it first); listed rows' commands are refused"; failed=1; broker_ok=0
     elif ! "$RUNAS_NODE" --disable-sigusr1 -e 0 >/dev/null 2>&1; then
-      log "  ERR     $RUNAS_NODE does not take --disable-sigusr1, so the broker's socket is not started"; failed=1; broker_ok=0
-    elif ! { systemctl is-enabled --quiet pitlane-runas.socket && systemctl is-active --quiet pitlane-runas.socket; } 2>/dev/null; then
-      log "  LISTEN  pitlane-runas.socket (the run account broker)"
-      if [ "$mode" = apply ] && ! systemctl enable --now pitlane-runas.socket; then
-        log "  ERR     pitlane-runas.socket did not start"; failed=1; broker_ok=0
-      fi
+      log "  ERR     $RUNAS_NODE does not take --disable-sigusr1, so no broker socket is started"; failed=1; broker_ok=0
     fi
   fi
   # No broker, no ready row: their runners are not enabled below.
   [ "$broker_ok" = 1 ] || ready=()
+  # Each ready row's runner has its own broker socket, pitlane-runas@<row account>.socket
+  # (/run/pitlane-runas/<row account>/broker.sock, root and the row account's own group, 0660),
+  # listening from boot on too: a row's connections, backlog and limit are its own, so no other row's
+  # job can fill the socket a row hands its commands to. A row whose socket does not start is not
+  # ready, and no other row is touched by it. The socket's group is the row account's, which the
+  # row's own turn makes: a new row's socket starts at the apply after the one that makes its account.
+  local -a broker_down=()
+  for a in "${ready[@]}"; do
+    bsock="pitlane-runas@$a.socket"
+    if ! id -u "$a" >/dev/null 2>&1; then
+      log "  hold    $a: its runner account is not made yet, so $bsock starts at the next apply"; broker_down+=("$a"); continue
+    fi
+    ! { systemctl is-enabled --quiet "$bsock" && systemctl is-active --quiet "$bsock"; } 2>/dev/null || continue
+    log "  LISTEN  $bsock (the run account broker for $a's runner)"
+    if [ "$mode" = apply ] && ! systemctl enable --now "$bsock"; then
+      log "  ERR     $bsock did not start; $a is not enabled"; failed=1; broker_down+=("$a")
+    fi
+  done
+  if [ "${#broker_down[@]}" -gt 0 ]; then
+    local -a keep_b=()
+    for v in "${ready[@]}"; do keep=1; for a in "${broker_down[@]}"; do [ "$a" = "$v" ] && keep=0; done; [ "$keep" = 0 ] || keep_b+=("$v"); done
+    ready=("${keep_b[@]}")
+  fi
+  # The one socket every runas row shared before, pitlane-runas.socket, is never closed by apply. A
+  # runner started before its row had a socket of its own may still hand its commands to it, and
+  # stopping a socket drops the connections queued on it, which a client that has connected cannot
+  # retry (the command may have been sent). It is retired by hand once no such runner is left: see
+  # docs/run-accounts.md.
+  if systemctl is-active --quiet pitlane-runas.socket 2>/dev/null; then
+    log "  note    pitlane-runas.socket, the broker socket the rows shared, stays open; retire it by hand (docs/run-accounts.md)"
+  elif systemctl is-enabled --quiet pitlane-runas.socket 2>/dev/null; then
+    log "  note    pitlane-runas.socket, the broker socket the rows shared, is enabled but not listening, and apply does not start it; disable it by hand (docs/run-accounts.md)"
+  fi
   # Each upstream row's run account has its own egress proxy socket, pitlane-egress@<run account>.socket,
   # listening from boot on too. A row's command asked with --net binds that socket's directory, so
   # without it the command fails to start: a row whose socket is not there is not ready, and no other
@@ -745,6 +760,19 @@ runas_accounts() {  # runas_accounts <plan|apply>
       log "  REVOKE  $a: not listed with runas, so systemd starts no command of it"
       [ "$mode" != apply ] || : > "$RUNAS_REVOKED/$a" || { log "  ERR     $a: its revoked mark could not be written"; failed=1; }
     fi
+  done <<< "$pw"
+  # A row taken off the list has its broker socket closed too. The broker refuses it at every
+  # connection either way; this leaves no listener behind for it.
+  while IFS=: read -r u _; do
+    case "$u" in gr-*) ;; *) continue ;; esac
+    a="gx-${u#gr-}"
+    keep=0
+    for v in "${listed[@]}"; do [ "$v" = "$a" ] && keep=1; done
+    [ "$keep" = 0 ] || continue
+    bsock="pitlane-runas@$a.socket"
+    { systemctl is-enabled --quiet "$bsock" || systemctl is-active --quiet "$bsock"; } 2>/dev/null || continue
+    log "  CLOSE   $bsock: $a is not listed with runas now"
+    if [ "$mode" = apply ] && ! systemctl disable --now "$bsock"; then log "  ERR     $bsock could not be closed"; failed=1; fi
   done <<< "$pw"
   # The egress proxy follows the upstream grant. A run account whose row is not listed with
   # runas=<repo> now (taken off the list, or listed with runas, a build-lane row) has its socket

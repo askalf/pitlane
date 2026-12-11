@@ -5,7 +5,11 @@
 //   inner:   node pitlane-runas.mjs --inner              the run account, the command unit's first process
 //
 // The client behaves like `sudo -n -u <run account> --`: the command's stdout, stderr and exit status
-// come back, and nothing else. It connects to the broker's socket (root:gha-runas 0660). The broker
+// come back, and nothing else. It connects to its own row's broker socket,
+// /run/pitlane-runas/<its account>/broker.sock (root and that account's own group, 0660), or, while
+// that is not there and the socket the rows shared before is, to that one; when the one it chose
+// cannot be reached before the connection opens (no path, no listener, or no access yet), it tries
+// the others in turn (clientTargets). The broker
 // learns who is asking from the connection itself, finds that account's row in the deployed runner
 // lists (runners.isolated and the manifest, as gha-runners-apply.sh reads them), and runs the command with systemd-run as
 // the row's run account in a transient unit of fixed name and fixed properties. Only the command's
@@ -18,13 +22,45 @@
 // and last 'x', the status as JSON {"code":n} or {"error":"..."}. A connection that ends without a
 // status is a failure.
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createConnection, createServer, Socket } from 'node:net';
-import { constants } from 'node:os';
+import { constants, userInfo } from 'node:os';
 import { posix } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const BROKER_SOCKET = '/run/pitlane-runas/broker.sock';
+export const BROKER_DIR = '/run/pitlane-runas';
+/** A row's broker socket, by its runner account: pitlane-runas@<account>.socket listens there. Pure. */
+export const brokerSocket = (account) => `${BROKER_DIR}/${account}/broker.sock`;
+/**
+ * The socket every row shared before each had its own (pitlane-runas.socket, root:gha-runas 0660).
+ * The host deploy installs this client but does not run apply, and apply is what starts a row's own
+ * socket; until it has, a row's commands still reach the broker here. apply never closes this one:
+ * it is retired by hand (docs/run-accounts.md).
+ */
+export const SHARED_SOCKET = `${BROKER_DIR}/broker.sock`;
+/**
+ * The socket the client connects to: its row's own once its path is there, the shared one only while
+ * the row's own is not and the shared one is, otherwise its own. A path that is there is bound, not
+ * always listening yet: systemd binds a socket's path just before it listens, and removes it when the
+ * socket stops (RemoveOnStop). runClient's fallback covers a bound path with no listener.
+ */
+export function clientSocket(account, exists = existsSync) {
+  const own = brokerSocket(account);
+  return !exists(own) && exists(SHARED_SOCKET) ? SHARED_SOCKET : own;
+}
+/**
+ * Where the client connects, { path, fallbacks }: clientSocket's choice, then the sockets it tries in
+ * turn when one has no listener. Apply never closes the shared socket; it is retired by hand, after
+ * the rows' own sockets listen. So the shared one gone means the row's own listens: after the shared
+ * one, the row's own. The row's own refusing means it is bound but not yet listening: after the row's
+ * own, the shared one (while its path is there), then the row's own again.
+ */
+export function clientTargets(account, exists = existsSync) {
+  const own = brokerSocket(account);
+  const path = clientSocket(account, exists);
+  if (path !== own) return { path, fallbacks: [own] };
+  return { path, fallbacks: exists(SHARED_SOCKET) ? [SHARED_SOCKET, own] : [] };
+}
 /** The deployed runner lists (install.sh puts them there, root:root 0640). */
 export const ISOLATED = '/etc/askalf/runners.isolated';
 export const MANIFEST = '/etc/askalf/gha-runners.manifest';
@@ -144,15 +180,17 @@ export function clientArgs(args) {
 }
 
 /**
- * The client: connects to `path`, sends the request, writes 'o' to `out` and 'e' to `err` as they
+ * The client: connects to `path` (or, when that cannot be reached before the connection is made, to
+ * each of `fallbacks` in turn, once), sends the request, writes 'o' to `out` and 'e' to `err` as they
  * come, and resolves with the exit code. While either destination is behind (its write returned
  * false), the connection is paused, and it resumes only once every one of them has drained. Never
  * rejects: a refused connection, a broken stream or a connection that ends with no status resolves
- * CLIENT_FAILED, with the reason on `err`.
+ * CLIENT_FAILED, with the reason (and the socket it tried) on `err`.
  */
-export function runClient({ path, argv, cwd, net = false, out = process.stdout, err = process.stderr, connect = createConnection }) {
+export function runClient({ path, fallbacks = [], argv, cwd, net = false, out = process.stdout, err = process.stderr, connect = createConnection }) {
   return new Promise((resolve) => {
     let done = false;
+    let sock;
     const say = (why) => err.write(Buffer.from(`pitlane-runas: ${why}\n`));
     const finish = (code, why) => {
       if (done) return;
@@ -162,7 +200,6 @@ export function runClient({ path, argv, cwd, net = false, out = process.stdout, 
       resolve(code);
     };
     const reader = new FrameReader();
-    const sock = connect(path);
     const behind = new Set();
     const write = (stream, data) => {
       if (stream.write(data) !== false || behind.has(stream)) return;
@@ -170,26 +207,42 @@ export function runClient({ path, argv, cwd, net = false, out = process.stdout, 
       sock.pause();
       stream.once('drain', () => { behind.delete(stream); if (!behind.size && !done) sock.resume(); });
     };
-    sock.on('connect', () => sock.write(request(argv, cwd, net)));
-    sock.on('data', (chunk) => {
-      let frames;
-      try { frames = reader.push(chunk); } catch (e) { return finish(CLIENT_FAILED, e.message); }
-      for (const f of frames) {
-        if (f.type === 'o') write(out, f.payload);
-        else if (f.type === 'e') write(err, f.payload);
-        else {
-          let status = null;
-          try { status = JSON.parse(f.payload.toString('utf8')); } catch { /* not a status */ }
-          if (status && typeof status.error === 'string') return finish(CLIENT_FAILED, `the broker: ${status.error.slice(0, 300)}`);
-          // A command's own 125 is its status; only a frame that carries no code is the client's failure.
-          const code = status === null || typeof status !== 'object' ? null : status.code;
-          if (Number.isInteger(code) && code >= 0 && code <= 255) return finish(code, '');
-          return finish(CLIENT_FAILED, 'the status frame is not one');
+    const open = (target, rest) => {
+      const s = connect(target);
+      sock = s;
+      let sent = false;
+      s.on('connect', () => { sent = true; s.write(request(argv, cwd, net)); });
+      s.on('data', (chunk) => {
+        let frames;
+        try { frames = reader.push(chunk); } catch (e) { return finish(CLIENT_FAILED, e.message); }
+        for (const f of frames) {
+          if (f.type === 'o') write(out, f.payload);
+          else if (f.type === 'e') write(err, f.payload);
+          else {
+            let status = null;
+            try { status = JSON.parse(f.payload.toString('utf8')); } catch { /* not a status */ }
+            if (status && typeof status.error === 'string') return finish(CLIENT_FAILED, `the broker: ${status.error.slice(0, 300)}`);
+            // A command's own 125 is its status; only a frame that carries no code is the client's failure.
+            const code = status === null || typeof status !== 'object' ? null : status.code;
+            if (Number.isInteger(code) && code >= 0 && code <= 255) return finish(code, '');
+            return finish(CLIENT_FAILED, 'the status frame is not one');
+          }
         }
-      }
-    });
-    sock.on('error', (e) => finish(CLIENT_FAILED, `cannot reach the broker (${e.code || e.message})`));
-    sock.on('close', () => finish(CLIENT_FAILED, 'the command ended without a status'));
+      });
+      s.on('error', (e) => {
+        if (s !== sock) return;
+        // Nothing was sent on a connection that never opened, so trying the next socket cannot run a command twice.
+        // EACCES: systemd binds a socket's path root's before it gives it the row account's group.
+        if (!sent && rest.length && !done && (e.code === 'ENOENT' || e.code === 'ECONNREFUSED' || e.code === 'EACCES')) {
+          s.removeAllListeners('close');
+          s.destroy();
+          return open(rest[0], rest.slice(1));
+        }
+        finish(CLIENT_FAILED, `cannot reach the broker at ${target} (${e.code || e.message})`);
+      });
+      s.on('close', () => { if (s === sock) finish(CLIENT_FAILED, 'the command ended without a status'); });
+    };
+    open(path, fallbacks);
   });
 }
 
@@ -604,9 +657,12 @@ async function main(args) {
     return;
   }
   let parsed;
-  try { parsed = clientArgs(args); } catch (e) { process.stderr.write(`${e.message}\n`); process.exitCode = CLIENT_FAILED; return; }
+  let target;
+  // An explicit socket is the only one tried, and needs no account lookup.
+  const override = process.env.PITLANE_RUNAS_SOCKET;
+  try { parsed = clientArgs(args); target = override ? { path: override, fallbacks: [] } : clientTargets(userInfo().username); } catch (e) { process.stderr.write(`pitlane-runas: ${e.message}\n`); process.exitCode = CLIENT_FAILED; return; }
   // Not process.exit: the process ends once every write of the command's output has been flushed.
-  process.exitCode = await runClient({ path: process.env.PITLANE_RUNAS_SOCKET || BROKER_SOCKET, argv: parsed.argv, cwd: process.cwd(), net: parsed.net });
+  process.exitCode = await runClient({ ...target, argv: parsed.argv, cwd: process.cwd(), net: parsed.net });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main(process.argv.slice(2));
