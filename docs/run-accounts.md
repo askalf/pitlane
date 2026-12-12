@@ -94,7 +94,10 @@ The command cannot reach the broker: a different uid (root), no shared socket or
 the broker runs nothing of the command's. A process of the run account exists only inside a
 command unit (systemd starts none elsewhere, and the run account has no login), and a command unit
 exists only while the broker that started it does (`BindsTo=`, then the control group's `SIGKILL`).
-The broker's own unit is small (`TasksMax=32`, `MemoryMax=256M`) and root without a capability.
+The broker's own unit is small (`TasksMax=32`, `MemoryMax=256M`) and root without a capability,
+and it runs in `gha-exec.slice`, as the egress proxy does: each connection starts a node process
+before any request is read, so the connections a row's job opens count against the CI budget
+rather than the host's.
 
 ## The command unit
 

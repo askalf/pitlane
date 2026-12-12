@@ -17,6 +17,9 @@ StandardError=journal
 # %n is this unit, which the command unit is bound to, so it stops when this one does.
 ExecStart=/usr/bin/node /opt/askalf/pitlane-runas.mjs --broker %i %n
 KillMode=control-group
+# Each connection is a node process before any request is read; in the CI slice, as the egress
+# proxy's are, what a row's job opens counts against the CI budget, not the host's.
+Slice=gha-exec.slice
 # One connection holds little: a request comes within 5 s or it is answered and closed.
 TasksMax=32
 MemoryMax=256M
