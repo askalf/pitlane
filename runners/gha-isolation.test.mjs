@@ -616,6 +616,18 @@ test('an upstream write row with no group of its own is refused, never put in th
   }
 });
 
+test('an upstream exec row registers only in its own runner group, and with none is refused', () => {
+  const r = groupSection({ name: 'oss-1', tierUser: 'gha-oss', lines: ['GH_RUNNER_GROUP_ID=3', 'GH_RUNNER_GROUP_ID_OSS_1=4'] });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /^group=4$/m);
+  for (const lines of [[], ['GH_RUNNER_GROUP_ID=3'], ['GH_RUNNER_GROUP_ID_OSS_2=4']]) {
+    const n = groupSection({ name: 'oss-1', tierUser: 'gha-oss', lines });
+    assert.equal(n.status, 1, n.out);
+    assert.match(n.out, /fail: oss-1 is an upstream exec row and GH_RUNNER_GROUP_ID_OSS_1 is not set/);
+    assert.doesNotMatch(n.out, /^group=/m);
+  }
+});
+
 test('a row group that is not a number is refused', () => {
   const r = groupSection({ name: 'oss-write-1', tierUser: 'gha-oss-write', lines: ['GH_RUNNER_GROUP_ID_OSS_WRITE_1=7;x'] });
   assert.equal(r.status, 1, r.out);

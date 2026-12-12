@@ -211,7 +211,10 @@ row's broker socket, and revokes the same way), with these differences:
   them); the run account cannot write them unless the job grants it, and the job grants it only the
   directories it makes for the upstream code.
 - **No build-lane guard.** `runas=` makes no build-lane row: apply writes no build rule for it and
-  its jobs are not held to the build workflow. The row keeps its lane's own guards.
+  its jobs are not held to the build workflow. The row keeps its lane's own guards. So the lane's
+  workflow is no gate to the broker either: once apply opens the row's socket, any step of a job on
+  the row can hand it a command, whether or not the lane's script does yet. It gets the run account,
+  which has less than the step. What keeps other workflows off the row is its runner group.
 - **`--net` reaches the egress proxy.** A command asked with `--net` gets its run account's own
   proxy socket directory, `/run/pitlane-egress/<run account>`, bound read-only at
   `/run/pitlane-egress` into its unit (no other row's), and its first process runs a forwarder on

@@ -262,6 +262,8 @@ GH_RUNNER_GROUP_ID=$(grep -m1 '^GH_RUNNER_GROUP_ID=' "$ENV_FILE" | cut -d= -f2- 
 # GitHub limits to one repository and one workflow. The upstream write tier's rows (gha-oss-write)
 # must: they hold the token that writes upstream, and the Default group admits any
 # workflow of any repository it allows, so without their own group they are not registered at all.
+# So must the upstream exec rows (gha-oss): they run upstream code, and their group is what keeps
+# every other workflow of the org off them.
 row_group_key="GH_RUNNER_GROUP_ID_$(printf '%s' "$NAME" | tr 'a-z-' 'A-Z_')"
 row_group=$(grep -m1 "^$row_group_key=" "$ENV_FILE" | cut -d= -f2- | tr -d '"' || true)
 if [ -n "$row_group" ]; then
@@ -269,6 +271,8 @@ if [ -n "$row_group" ]; then
   GH_RUNNER_GROUP_ID=$row_group
 elif [ "$tier_user" = gha-oss-write ]; then
   fail "$NAME is an upstream write row and $row_group_key is not set in $ENV_FILE; refusing the Default group"
+elif [ "$tier_user" = gha-oss ]; then
+  fail "$NAME is an upstream exec row and $row_group_key is not set in $ENV_FILE; refusing the Default group"
 fi
 # The runner GitHub App's installation token for the target's owner, when the App is configured
 # and installed there (gha-app-token.sh): its calls count against the App's installation, not the
