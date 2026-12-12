@@ -211,21 +211,23 @@ export function runClient({ path, fallbacks = [], argv, cwd, net = false, out = 
       const s = connect(target);
       sock = s;
       let sent = false;
+      // Every failure of a connection that opened names the socket it was opened to.
+      const at = (why) => `${why} (broker at ${target})`;
       s.on('connect', () => { sent = true; s.write(request(argv, cwd, net)); });
       s.on('data', (chunk) => {
         let frames;
-        try { frames = reader.push(chunk); } catch (e) { return finish(CLIENT_FAILED, e.message); }
+        try { frames = reader.push(chunk); } catch (e) { return finish(CLIENT_FAILED, at(e.message)); }
         for (const f of frames) {
           if (f.type === 'o') write(out, f.payload);
           else if (f.type === 'e') write(err, f.payload);
           else {
             let status = null;
             try { status = JSON.parse(f.payload.toString('utf8')); } catch { /* not a status */ }
-            if (status && typeof status.error === 'string') return finish(CLIENT_FAILED, `the broker: ${status.error.slice(0, 300)}`);
+            if (status && typeof status.error === 'string') return finish(CLIENT_FAILED, at(`the broker: ${status.error.slice(0, 300)}`));
             // A command's own 125 is its status; only a frame that carries no code is the client's failure.
             const code = status === null || typeof status !== 'object' ? null : status.code;
             if (Number.isInteger(code) && code >= 0 && code <= 255) return finish(code, '');
-            return finish(CLIENT_FAILED, 'the status frame is not one');
+            return finish(CLIENT_FAILED, at('the status frame is not one'));
           }
         }
       });
@@ -240,7 +242,7 @@ export function runClient({ path, fallbacks = [], argv, cwd, net = false, out = 
         }
         finish(CLIENT_FAILED, `cannot reach the broker at ${target} (${e.code || e.message})`);
       });
-      s.on('close', () => { if (s === sock) finish(CLIENT_FAILED, 'the command ended without a status'); });
+      s.on('close', () => { if (s === sock) finish(CLIENT_FAILED, at('the command ended without a status')); });
     };
     open(path, fallbacks);
   });

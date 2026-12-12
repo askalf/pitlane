@@ -423,7 +423,16 @@ test('no broker, or one that ends without a status, is a failure of the client',
     assert.equal(r.code, CLIENT_FAILED);
     assert.equal(r.out, 'half');
     assert.match(r.err, /ended without a status/);
+    assert.match(r.err, new RegExp(`ended without a status \\(broker at ${reEscape(path)}\\)`), 'the error names the socket');
   } finally { await new Promise((r) => server.close(r)); }
+  const odd = join(dir, 'odd.sock');
+  const bad = createServer((sock) => { sock.resume(); sock.end(frame('x', 'not json')); });
+  await new Promise((r) => bad.listen(odd, r));
+  try {
+    const r = await client(odd, ['true'], '/');
+    assert.equal(r.code, CLIENT_FAILED);
+    assert.match(r.err, new RegExp(`the status frame is not one \\(broker at ${reEscape(odd)}\\)`), 'the error names the socket');
+  } finally { await new Promise((r) => bad.close(r)); }
 });
 
 test('a client that chose the shared socket just before it was retired runs its command through its row\'s own', posixOnly, async () => {
