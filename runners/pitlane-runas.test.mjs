@@ -603,7 +603,7 @@ test('the broker\'s socket and service: one socket per row\'s runner account, ro
   assert.deepEqual(clientTargets('gx-app-e1', there()), { path: own, fallbacks: [] }, 'neither: its own alone');
   const svc = readFileSync(join(HERE, 'pitlane-runas@.service'), 'utf8');
   for (const k of ['User=root', 'StandardInput=socket', 'StandardOutput=journal', 'ExecStart=/usr/bin/node /opt/askalf/pitlane-runas.mjs --broker %i %n', 'NoNewPrivileges=yes',
-    'CapabilityBoundingSet=', 'ProtectSystem=strict', 'PrivateNetwork=yes', 'RestrictAddressFamilies=AF_UNIX', 'CollectMode=inactive-or-failed', 'TasksMax=32', 'MemoryMax=256M']) {
+    'CapabilityBoundingSet=', 'ProtectSystem=strict', 'PrivateNetwork=yes', 'RestrictAddressFamilies=AF_UNIX', 'CollectMode=inactive-or-failed', 'Slice=gha-exec.slice', 'TasksMax=32', 'MemoryMax=256M']) {
     assert.ok(svc.split('\n').includes(k), k);
   }
 });
