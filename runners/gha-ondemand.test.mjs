@@ -855,7 +855,43 @@ test('repoJobs: a run of two pages gives the queue and the runner names of both,
   } finally { globalThis.fetch = real; }
 });
 
-test('recordEnded: a finished job is recorded and closed; one still running, one not asked about, one whose request fails, one finished with no completion time, one answered with another job and one no longer kept when its answer comes stay as they are; one GitHub no longer has is closed with no outcome', async () => {
+test('unseenJobs: a job a listing showed before the watch saw its worker is not looked for; a registration shown is remembered for keepMs', () => {
+  let t = 1000000;
+  const u = unseenJobs({ keepMs: 600000, soonMs: 30000, slackMs: 60000, oldMs: 86400000, now: () => t });
+  const row = { row: 'app-exec-e1', unit: 'x@app-exec-e1.service', repo: 'Example/App' };
+  // The poll's listing recorded the job, then the watch saw the worker under that registration.
+  u.shown(501);
+  u.took(501, row);
+  assert.equal(u.sought('Example/App'), null);
+  assert.deepEqual([...u.pressing(new Map([['x@app-exec-e1.service', 501]]))], []);
+  // Another registration's job is looked for as before, and found once: listings go on showing it.
+  u.took(502, row);
+  assert.deepEqual([...u.sought('Example/App').regs], [502]);
+  u.shown(502);
+  u.shown(502);
+  assert.equal(u.sought('Example/App'), null);
+  // Remembered for keepMs from its last showing, then forgotten at the next settle.
+  u.shown(503);
+  t += 599999;
+  u.settle(() => false);
+  u.took(503, row);
+  assert.equal(u.sought('Example/App'), null);
+  u.shown(504);
+  t += 600000;
+  assert.deepEqual(u.settle(() => false), []);
+  u.took(504, row);
+  assert.deepEqual([...u.sought('Example/App').regs], [504]);
+  // From its last showing: a listing that shows the job again starts the keepMs again.
+  u.shown(505);
+  t += 300000;
+  u.shown(505);
+  t += 599999;
+  u.settle(() => false);
+  u.took(505, row);
+  assert.deepEqual([...u.sought('Example/App').regs], [504]);
+});
+
+test('recordEnded: a finished job is recorded and closed; one still running, one not asked about, one whose request fails, one finished with no completion time, one answered with another job and one no longer kept when its answer comes stay as they are; one GitHub answers 404 for stays open and is put off; one that is gone (410) is closed with no outcome', async () => {
   const done = { id: 71, status: 'completed', conclusion: 'success', labels: ['self-hosted', 'ci-exec'], runner_name: 'ci-exec-e1', created_at: '2026-10-15T19:00:00Z', started_at: '2026-10-15T19:00:03Z', completed_at: '2026-10-15T19:01:03Z', steps: [] };
   const fails = (status) => () => { throw Object.assign(new Error(`GitHub ${status} on x`), { status }); };
   const answers = {
@@ -865,18 +901,20 @@ test('recordEnded: a finished job is recorded and closed; one still running, one
   };
   const outcomes = [];
   const closed = [];
+  const absent = [];
   const lines = [];
   const asked = [];
   // 79 is kept when its request goes out and not when its answer is in; 80 is no longer kept before its request.
   const kept79 = [true, false];
   await recordEnded([71, 72, 73, 74, 75, 76, 77, 78, 79, 80].map((id) => ({ id, repo: 'askalf/ci', runner: 'ci-exec-e1' })), {
-    ask: async (j) => { asked.push(j.id); return answers[j.id](); }, keeps: (id) => (id === 79 ? kept79.shift() : id !== 80), onOutcome: (e) => outcomes.push(e), close: (id, at) => closed.push([id, at]), log: (l) => lines.push(l),
+    ask: async (j) => { asked.push(j.id); return answers[j.id](); }, keeps: (id) => (id === 79 ? kept79.shift() : id !== 80), onOutcome: (e) => outcomes.push(e), close: (id, at) => closed.push([id, at]), absent: (id) => absent.push(id), log: (l) => lines.push(l),
   });
   assert.deepEqual(outcomes.map((e) => [e.id, e.repo, e.runner, e.class, e.waitMs, e.runMs]), [[71, 'askalf/ci', 'ci-exec-e1', 'success', 3000, 60000]]);
-  assert.deepEqual(closed, [[71, Date.parse('2026-10-15T19:01:03Z')], [75, undefined], [76, undefined]]);
+  assert.deepEqual(closed, [[71, Date.parse('2026-10-15T19:01:03Z')], [76, undefined]]);
+  assert.deepEqual(absent, [75], 'a 404 closes nothing: a token that lost sight of a private repository gets one for a job that is there');
   assert.deepEqual(lines, [
     'outcome of job 74 in askalf/ci: GitHub 502 on x',
-    'job 75 in askalf/ci is gone from GitHub: no outcome for it',
+    'GitHub answered 404 for job 75 in askalf/ci: it is asked about again later',
     'job 76 in askalf/ci is gone from GitHub: no outcome for it',
     'outcome of job 77 in askalf/ci: GitHub shows it finished with no outcome to read',
     'outcome of job 78 in askalf/ci: GitHub answered with job 71',

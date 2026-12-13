@@ -309,6 +309,8 @@ function readOpen(file) {
 
 /** How long a recorded job's id is kept: the 24 h the numbers cover (docs/method.md). */
 export const RECORD_KEEP_MS = 86400000;
+/** How long a job GitHub answered 404 for is left before it is asked about again. */
+export const ABSENT_RETRY_MS = 600000;
 /** How often the kept ids are gone through for the ones past RECORD_KEEP_MS. */
 const SWEEP_MS = 600000;
 
@@ -319,6 +321,8 @@ const SWEEP_MS = 600000;
  *  - its wait entry (recordWait), once per job id. The ids are read back from the entries on start,
  *    so a job recorded before a restart gets no second entry after it. An entry from before ids were
  *    kept is matched by its repository, runner and start instead: a row starts one job at a time.
+ *    The repository is matched in any case: a delivery spells it GitHub's way, a listing the
+ *    manifest's.
  *    An entry that could not be written is written at the job's next sighting;
  *  - its row's record (writeJobRecord), which reads from the file whether it is still to write.
  * Ids are kept for keepMs. A delivery for a job older than that is recorded again, as it was before
@@ -329,24 +333,35 @@ const SWEEP_MS = 600000;
  * from (`asks(repo)`, docs/outcomes.md): each job it is shown on a row of this host that carries
  * its id and its runner's registration, from its first sighting until close(). The set is written
  * whole to `openFile` (root's alone, 0600) at each change and read back on start, so a restart
- * keeps it; a write that fails is said through `log` and the set stays in memory. A file that is
+ * keeps it; a write that fails is said through `log` once, the set stays in memory, the file
+ * stays as it was (a restart then would miss a job opened since and ask again about one closed
+ * since), and the write
+ * is tried again at each record(), listed() and ended() until it goes through, with or without a
+ * change since. A file that is
  * there and cannot be read on start is said too and never written by this process, so the jobs in
  * it are there for the next start to read. ended() gives
- * the ones to ask about; a closed job is not opened again by a listing that still shows it. A job
+ * the ones to ask about; a closed job is not opened again by a listing that still shows it. One
+ * GitHub answered 404 for (absent()) is left out of ended() for absentMs, then asked about again:
+ * a 404 is also what a token that has lost sight of a private repository gets. A restart asks at
+ * once. A job
  * that started more than keepMs ago is dropped, with no outcome: ended() and keeps() read its age
  * at each call, not at the sweep. So is one whose repository `asks` no longer names: its
  * deliveries bring the outcomes. `now` is for tests.
  */
-export function jobRecorder({ waits, jobs, rowsRoot, gid = readerGid(), now = Date.now, keepMs = RECORD_KEEP_MS, openFile = null, asks = () => true, log = () => {} }) {
+export function jobRecorder({ waits, jobs, rowsRoot, gid = readerGid(), now = Date.now, keepMs = RECORD_KEEP_MS, absentMs = ABSENT_RETRY_MS, openFile = null, asks = () => true, log = () => {} }) {
   /** job id -> its start, for every job with a wait entry inside keepMs. */
   const known = new Map();
-  /** job id -> { repo, runner, runnerId, startedAt }: a job of a row here whose outcome is still to ask for. */
+  /**
+   * job id -> { repo, runner, runnerId, startedAt }: a job of a row here whose outcome is still to
+   * ask for. `askAt`, in memory only, is when one GitHub answered 404 for is asked about again.
+   */
   const open = new Map();
+  const fields = ({ repo, runner, runnerId, startedAt }) => ({ repo, runner, runnerId, startedAt });
   /** job id -> when it ended, for every job closed inside keepMs. */
   const closed = new Map();
   /** "<repo> <runner> <start>" of the entries on start that carry no job id. */
   const legacy = new Set();
-  const legacyKey = (repo, runner, at) => `${repo} ${runner} ${at}`;
+  const legacyKey = (repo, runner, at) => `${String(repo).toLowerCase()} ${runner} ${at}`;
   const born = now();
   let swept = born;
   for (const e of readWaits(waits)) {
@@ -365,16 +380,26 @@ export function jobRecorder({ waits, jobs, rowsRoot, gid = readerGid(), now = Da
       log(`the jobs still to ask about were not read from ${openFile} (${err?.message ?? err}): the file is left as it is for the next start, and the jobs seen from here on are kept in memory only`);
     }
   }
+  /** Whether the last write of the set failed: what is on disk is not the set. */
+  let unsaved = false;
   const save = () => {
     if (!kept) return;
     try {
       mkdirSync(dirname(openFile), { recursive: true, mode: 0o700 });
-      writePrivate(openFile, `${JSON.stringify([...open].map(([id, j]) => ({ id, ...j })))}\n`, null);
-    } catch (err) { log(`the jobs still to ask about were not written to ${openFile} (${err?.message ?? err}): a restart now would lose them`); }
+      writePrivate(openFile, `${JSON.stringify([...open].map(([id, j]) => ({ id, ...fields(j) })))}\n`, null);
+      if (unsaved) log(`the jobs still to ask about are written to ${openFile} again`);
+      unsaved = false;
+    } catch (err) {
+      if (!unsaved) log(`the jobs still to ask about were not written to ${openFile} (${err?.message ?? err}): a restart now would start from what the file held before; the write is tried again until it goes through`);
+      unsaved = true;
+    }
   };
   // Every id past keepMs, whatever order the jobs were seen in; at most once per SWEEP_MS, from
   // record(), listed() and ended(), so a host whose listings show no job still drops them.
+  // A write of the set that failed is tried again first, at every call: the job it was for is in
+  // the set already, so no later change may come to write it.
   const sweep = () => {
+    if (unsaved) save();
     const t = now();
     if (t - swept < SWEEP_MS) return;
     swept = t;
@@ -420,11 +445,13 @@ export function jobRecorder({ waits, jobs, rowsRoot, gid = readerGid(), now = Da
       sweep();
       const out = [];
       let dropped = false;
-      const old = now() - keepMs;
+      const t = now();
+      const old = t - keepMs;
       for (const [id, j] of open) {
         if (!asks(j.repo) || j.startedAt <= old) { dropped = open.delete(id); continue; }
+        if (j.askAt > t) continue;
         if (registered(jobs, j.runner, j.runnerId) && working(j.runner)) continue;
-        out.push({ id, ...j });
+        out.push({ id, ...fields(j) });
       }
       if (dropped) save();
       return out;
@@ -441,6 +468,11 @@ export function jobRecorder({ waits, jobs, rowsRoot, gid = readerGid(), now = Da
       open.delete(id);
       save();
       return false;
+    },
+    /** GitHub answered 404 for the job: it stays open, and ended() leaves it out for absentMs. */
+    absent(id) {
+      const j = open.get(id);
+      if (j) j.askAt = now() + absentMs;
     },
     /** A job whose outcome is recorded, or that has none to record: it is not asked about again. */
     close(id, at = now()) {

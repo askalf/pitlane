@@ -18,12 +18,19 @@ not wait for it, so GitHub answering slowly holds no start or park; the next rou
 first tick after the last one has ended. A job GitHub shows finished is recorded from the answer,
 which has the delivery's fields. One it still shows running is asked about again in the next round,
 as is one whose request failed, one the rate floor held back and one shown finished with no
-completion time; one GitHub no longer has (404, 410) gets no line. A repository whose listing
-failed at the last tick is not asked about until a tick lists it again: a token that cannot see a
-private repository gets 404 for a job in it, which would read as a job that is gone.
+completion time. One GitHub answers 404 for is left for ten minutes and then asked about again,
+and so on until it is 24 h old: a token that cannot see a private repository gets 404 for a job
+in it, and a round's request can meet that after the tick's listing went through. The ten minutes
+are kept in memory, not in the file: a dispatcher that restarts asks about the job in its first
+round. One that is gone (410) gets no line. A repository whose listing failed at the last tick is not asked about until a tick
+lists it again.
 
 The jobs still to ask about are kept in `open-jobs.json` beside the outcome files, written whole at
-each change and read back when the dispatcher starts, so a restart loses none. A file that is
+each change and read back when the dispatcher starts, so a restart loses none. A write that fails
+leaves the file as it was, so a restart then starts from the jobs it held before: one opened since
+is not in it, and one closed since still is. The write is tried again until it goes through, with or without a change to write: each time a delivery
+shows a started job, each time a listing or a search reads a page of a run's jobs, and each time
+a round of requests starts. A file that is
 there and cannot be read at a start is left as it is for the next one. A job neither a
 listing nor that search found gets no line, and neither does one that started more than 24 h ago,
 whenever its answer comes. A
