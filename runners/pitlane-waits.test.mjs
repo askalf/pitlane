@@ -1,11 +1,11 @@
 // node --test runners/pitlane-waits.test.mjs
 import assert from 'node:assert/strict';
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { jobTiming } from './pitlane-kick.mjs';
-import { ROTATE_BYTES, TARGETS, appendPrivate, badgeDoc, fmtWait, hourly, makePrivate, ownJobRecords, percentile, privateDir, privateMode, publicStats, readWaits, readerGid, recordWait, summarize, summaryText, writeJobRecord, writePrivate, writePublic } from './pitlane-waits.mjs';
+import { jobTiming, startedJob } from './pitlane-kick.mjs';
+import { RECORD_KEEP_MS, ROTATE_BYTES, TARGETS, appendPrivate, badgeDoc, fmtWait, hourly, jobRecorder, makePrivate, ownJobRecords, percentile, privateDir, privateMode, publicStats, readWaits, readerGid, recordWait, regsDir, summarize, summaryText, writeJobRecord, writePrivate, writePublic } from './pitlane-waits.mjs';
 
 const body = (o = {}) => JSON.stringify({
   action: 'in_progress',
@@ -71,6 +71,18 @@ test('jobTiming carries the run id and attempt, or null for a value that is not 
   assert.deepEqual([u.runId, u.runAttempt], [null, null]);
 });
 
+test('a started job reads the same from its delivery and from a listing, and carries its job id and its registration (null when not an integer)', () => {
+  const job = { id: 71, run_id: 18000000001, run_attempt: 2, runner_id: 501, labels: ['self-hosted', 'Linux'], runner_name: 'dario-exec-e1', created_at: '2026-10-15T19:00:00Z', started_at: '2026-10-15T19:00:03Z' };
+  const fromListing = startedJob('askalf/dario', job);
+  assert.deepEqual(fromListing, { id: 71, repo: 'askalf/dario', runner: 'dario-exec-e1', labels: ['self-hosted', 'Linux'], startedAt: Date.parse('2026-10-15T19:00:03Z'), waitMs: 3000, runId: 18000000001, runAttempt: 2, runnerId: 501 });
+  assert.deepEqual(jobTiming('workflow_job', body(job)), fromListing);
+  assert.equal(jobTiming('workflow_job', body()).id, null);
+  assert.equal(startedJob('askalf/dario', { ...job, id: '71' }).id, null);
+  assert.equal(startedJob('askalf/dario', { ...job, runner_id: null }).runnerId, null);
+  assert.equal(startedJob('askalf/dario', { ...job, labels: ['ubuntu-latest'] }), null);
+  assert.equal(startedJob(undefined, job), null);
+});
+
 test('fmtWait is whole seconds, minutes past two', () => {
   for (const [ms, text] of [[0, 'under 1 s'], [499, 'under 1 s'], [2049, '2 s'], [16000, '16 s'], [119400, '119 s'], [119600, '2 min 0 s'], [125000, '2 min 5 s']]) {
     assert.equal(fmtWait(ms), text, String(ms));
@@ -86,29 +98,173 @@ function jobDirs() {
   mkdirSync(join(rows, 'r1'), { recursive: true });
   return { base, dir: join(base, 'jobs'), rows };
 }
-const started = (o = {}) => ({ repo: 'o/r', runner: 'r1', waitMs: 2049, runId: 18000000001, runAttempt: 1, ...o });
+const started = (o = {}) => ({ repo: 'o/r', runner: 'r1', waitMs: 2049, runId: 18000000001, runAttempt: 1, runnerId: 501, ...o });
+/** What a row's mint step leaves before its registration's job: the registration's id (gha-isolation.test.mjs holds the mint step to this). */
+function minted(dir, runner, runnerId) {
+  mkdirSync(regsDir(dir), { recursive: true });
+  writeFileSync(join(regsDir(dir), runner), `${runnerId}\n`);
+}
 
-test('writeJobRecord writes the run, attempt and wait for the row, readable by the row group only', () => {
+test('writeJobRecord writes the job of the row\'s current registration, once, readable by the row group only', () => {
   const { dir, rows } = jobDirs();
+  // No registration left for the row: it was minted before the mint step left one. Nothing is made.
+  assert.equal(writeJobRecord(dir, rows, started()), null);
+  assert.equal(existsSync(dir), false);
+  minted(dir, 'r1', 501);
   const file = writeJobRecord(dir, rows, started());
   assert.equal(file, join(dir, 'r1'));
-  assert.equal(readFileSync(file, 'utf8'), '18000000001 1 2049 2 s\n');
+  assert.equal(readFileSync(file, 'utf8'), '18000000001 1 2049 2 s\n501\n');
   if (POSIX) {
     assert.equal(statSync(file).mode & 0o777, 0o640);
     assert.equal(statSync(file).gid, statSync(join(rows, 'r1')).gid);
     assert.equal(statSync(dir).mode & 0o777, 0o711);
   }
-  // The row's next job replaces the record whole; no temp file is left beside it.
-  writeJobRecord(dir, rows, started({ runId: 18000000002, waitMs: 125000 }));
-  assert.equal(readFileSync(file, 'utf8'), '18000000002 1 125000 2 min 5 s\n');
+  // Written: the same job seen again changes nothing, and is not written a second time.
+  assert.equal(writeJobRecord(dir, rows, started()), null);
+  assert.equal(writeJobRecord(dir, rows, started({ runId: 18000000009, waitMs: 5 })), null);
+  assert.equal(readFileSync(file, 'utf8'), '18000000001 1 2049 2 s\n501\n');
   assert.deepEqual(readdirSync(dir), ['r1']);
+});
+
+test('two jobs in a row on one row: the first, seen late, never replaces the second\'s record, before the second is seen or after', () => {
+  const { dir, rows } = jobDirs();
+  const first = started();
+  const second = started({ runnerId: 502, waitMs: 125000 });   // the same run and attempt
+  minted(dir, 'r1', 501);
+  writeJobRecord(dir, rows, first);
+  minted(dir, 'r1', 502);
+  // The second job has not been seen. The first one's record stays as it is: the hook reads its registration (pitlane-job-summary.test.mjs).
+  assert.equal(writeJobRecord(dir, rows, first), null);
+  assert.equal(readFileSync(join(dir, 'r1'), 'utf8'), '18000000001 1 2049 2 s\n501\n');
+  assert.ok(writeJobRecord(dir, rows, second));
+  assert.equal(readFileSync(join(dir, 'r1'), 'utf8'), '18000000001 1 125000 2 min 5 s\n502\n');
+  assert.equal(writeJobRecord(dir, rows, first), null);
+  assert.equal(readFileSync(join(dir, 'r1'), 'utf8'), '18000000001 1 125000 2 min 5 s\n502\n');
+  // A registration file that names none (the mint answer carried no id) takes no record.
+  minted(dir, 'r1', '-');
+  assert.equal(writeJobRecord(dir, rows, second), null);
+  assert.equal(writeJobRecord(dir, rows, started({ runnerId: 503 })), null);
+});
+
+/** A recorder over a fresh record dir, rows root (r1, its current registration 501) and waits file, on a clock the test moves. */
+function recorderDirs() {
+  const { base, dir, rows } = jobDirs();
+  minted(dir, 'r1', 501);
+  const waits = join(base, 'run', 'waits.jsonl');
+  const clock = { now: Date.parse('2026-10-15T19:00:10Z') };
+  const make = () => jobRecorder({ waits, jobs: dir, rowsRoot: rows, gid: null, now: () => clock.now });
+  return { base, dir, rows, waits, clock, make, row: () => readFileSync(join(dir, 'r1'), 'utf8') };
+}
+/** A started job on r1 as a delivery or a listing gives it. */
+const seenJob = (id, secondsAgo, o = {}) => started({ id, runId: 18000000000 + id, startedAt: Date.parse('2026-10-15T19:00:10Z') - secondsAgo * 1000, ...o });
+
+test('jobRecorder: a job its delivery and a listing both show gets one wait entry, with its id, and one row record', () => {
+  const d = recorderDirs();
+  const rec = d.make();
+  const a = seenJob(71, 5);
+  rec.record(a);
+  rec.record(a);
+  assert.deepEqual(readWaits(d.waits).map((e) => [e.job, e.runner, e.waitMs]), [[71, 'r1', 2049]]);
+  assert.equal(d.row(), '18000000071 1 2049 2 s\n501\n');
+  // A timing with no job id cannot be told from itself: an entry every time, as before ids were kept.
+  rec.record(seenJob(null, 4));
+  rec.record(seenJob(null, 4));
+  assert.equal(readWaits(d.waits).length, 3);
+  assert.equal(readWaits(d.waits).at(-1).job, undefined);
+});
+
+test('jobRecorder: after a restart a job with an entry gets no second one, by its id or, for an entry from before ids were kept, by its repository, runner and start; a job with none is recorded', () => {
+  const d = recorderDirs();
+  const a = seenJob(71, 5);
+  d.make().record(a);
+  d.make().record(a);
+  // By its id: this sighting names no runner, so nothing else about it matches the entry.
+  d.make().record({ ...a, runner: null });
+  assert.equal(readWaits(d.waits).length, 1);
+  // An entry as it was written before ids were kept, for a job still running.
+  const b = seenJob(72, 3);
+  appendFileSync(d.waits, `${JSON.stringify({ at: b.startedAt, repo: b.repo, runner: b.runner, waitMs: b.waitMs })}\n`);
+  const after = d.make();
+  after.record(b);
+  assert.equal(readWaits(d.waits).length, 2);
+  // Not the same start, runner or repository: another job.
+  after.record(seenJob(73, 2));
+  after.record(seenJob(74, 3, { runner: 'r2' }));
+  after.record(seenJob(75, 3, { repo: 'o/other' }));
+  assert.deepEqual(readWaits(d.waits).map((e) => e.job), [71, undefined, 73, 74, 75]);
+  // A job that started before this process did and has no entry is recorded: nothing else will.
+  d.make().record(seenJob(76, 600));
+  assert.equal(readWaits(d.waits).at(-1).job, 76);
+});
+
+test('jobRecorder: a write that fails is done at the job\'s next sighting, before or after a restart, and the one that succeeded is not repeated', () => {
+  const d = recorderDirs();
+  const rec = d.make();
+  const a = seenJob(71, 5);
+  // The waits file cannot be made: its directory's name is taken by a file. The row record is still written.
+  writeFileSync(join(d.base, 'run'), '');
+  assert.throws(() => rec.record(a));
+  assert.equal(d.row(), '18000000071 1 2049 2 s\n501\n');
+  rmSync(join(d.base, 'run'));
+  rec.record(a);
+  rec.record(a);
+  assert.equal(readWaits(d.waits).length, 1);
+  // The row record cannot be written: its temp file's name is taken by a directory. The wait entry is written, once.
+  minted(d.dir, 'r1', 502);
+  const b = seenJob(72, 2, { runnerId: 502 });
+  mkdirSync(join(d.dir, `r1.${process.pid}.tmp`));
+  assert.throws(() => rec.record(b));
+  assert.throws(() => rec.record(b));
+  assert.equal(readWaits(d.waits).length, 2);
+  assert.equal(d.row(), '18000000071 1 2049 2 s\n501\n', 'the last job\'s record is still there');
+  rmSync(join(d.dir, `r1.${process.pid}.tmp`), { recursive: true });
+  // After a restart the entry is known and the record is still to write: the next listing writes it.
+  const after = d.make();
+  for (const t of after.listed([b])) after.record(t);
+  assert.equal(readWaits(d.waits).length, 2);
+  assert.equal(d.row(), '18000000072 1 2049 2 s\n502\n');
+});
+
+test('jobRecorder: an older job seen late, in this process or after a restart, gets its wait entry and never the row\'s current record', () => {
+  const d = recorderDirs();
+  const rec = d.make();
+  const older = seenJob(71, 9);
+  minted(d.dir, 'r1', 502);
+  const newer = seenJob(72, 1, { runnerId: 502 });
+  rec.record(newer);
+  rec.record(older);
+  assert.equal(d.row(), '18000000072 1 2049 2 s\n502\n');
+  assert.deepEqual(readWaits(d.waits).map((e) => e.job), [72, 71]);
+  d.make().record(seenJob(70, 20, { runnerId: 500 }));
+  assert.equal(d.row(), '18000000072 1 2049 2 s\n502\n');
+});
+
+test('jobRecorder: a listing records a job with an id that started inside the day; ids a day old are dropped whatever order the jobs were seen in', () => {
+  const d = recorderDirs();
+  const rec = d.make();
+  const a = seenJob(71, 5);
+  const dayOld = seenJob(69, RECORD_KEEP_MS / 1000);
+  assert.deepEqual(rec.listed([a, dayOld, seenJob(null, 5)]), [a], 'not one that started a day ago, or with no id');
+  // A newer start first, then an older one seen late: the older id still goes first.
+  const late = seenJob(70, RECORD_KEEP_MS / 1000 - 60);
+  rec.record(a);
+  rec.record(late);
+  assert.equal(readWaits(d.waits).length, 2);
+  d.clock.now += 11 * 60000;
+  rec.record(a);
+  assert.equal(readWaits(d.waits).length, 2, 'inside the day: still known');
+  assert.deepEqual(rec.listed([late]), [], 'the job is a day old now: the listing leaves it alone');
+  rec.record(late);
+  assert.equal(readWaits(d.waits).length, 3, 'its id went: a delivery sent again a day on gets an entry, as before ids were kept');
 });
 
 test('ownJobRecords gives a record its row group and mode again, root-only for a row that is gone, and leaves a write in progress alone', () => {
   const { dir, rows } = jobDirs();
   mkdirSync(join(rows, 'r2'), { recursive: true });
-  writeJobRecord(dir, rows, started());
-  writeJobRecord(dir, rows, started({ runner: 'r2' }));
+  minted(dir, 'r1', 501);
+  minted(dir, 'r2', 501);
+  assert.ok(writeJobRecord(dir, rows, started()));
+  assert.ok(writeJobRecord(dir, rows, started({ runner: 'r2' })));
   // A record written before its row had a group of its own: readable by a group the row no longer has, here by everyone.
   chmodSync(join(dir, 'r1'), 0o644);
   // A record of a row whose directory is gone, and a temp file beside the records.
@@ -128,9 +284,10 @@ test('ownJobRecords gives a record its row group and mode again, root-only for a
   assert.equal(ownJobRecords(join(dir, 'missing'), rows), 0);
 });
 
-test('writeJobRecord writes nothing for a name that is not a row, a row that is not a directory, or no run id', () => {
+test('writeJobRecord writes nothing for a name that is not a row, a row that is not a directory, no run id or no registration', () => {
   const { base, dir, rows } = jobDirs();
   writeFileSync(join(rows, 'plain'), '');
+  for (const name of ['r1', 'r2', 'plain', 'link']) minted(dir, name, 501);
   for (const [what, t] of [
     ['a path', started({ runner: '../r1' })],
     ['a dot name', started({ runner: '.hidden' })],
@@ -139,13 +296,14 @@ test('writeJobRecord writes nothing for a name that is not a row, a row that is 
     ['no run id', started({ runId: null })],
     ['no attempt', started({ runAttempt: null })],
     ['no wait', started({ waitMs: NaN })],
-  ]) assert.equal(writeJobRecord(dir, rows, t), null, what);
+    ['no registration', started({ runnerId: null })],
+  ]) {
+    assert.equal(writeJobRecord(dir, rows, t), null, what);
+  }
   let linked = true;
   try { symlinkSync(join(base, 'elsewhere'), join(rows, 'link'), 'dir'); mkdirSync(join(base, 'elsewhere')); } catch { linked = false; }   // no symlink right on this box
   if (linked) assert.equal(writeJobRecord(dir, rows, started({ runner: 'link' })), null, 'a symlinked row');
-  let left = [];
-  try { left = readdirSync(dir); } catch { /* never made */ }
-  assert.deepEqual(left, []);
+  assert.equal(existsSync(dir), false);
 });
 
 const AT = Date.parse('2026-10-30T23:00:00Z');
