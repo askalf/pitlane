@@ -196,8 +196,16 @@ rows (isolation.md, Key files).
 
 1. Take the row out of `runners.manifest`, `runners.cpu` and `runners.isolated`, and add it to
    `runners.retired` (name, the day, why). `gha-runners-apply.test.mjs` and the host repository's
-   manifest check fail when a retired row is still in one of the three.
-2. Merge, bump `PITLANE_REF` in the host repository, run the host deploy. The dispatcher and the
+   manifest check fail when a retired row is still in one of the three. A name on that list stays
+   reserved to this host: the report counts jobs by runner name (method.md, What is left out), so a
+   runner another host registered under a listed name would be counted here. To use the name
+   anywhere else, take its line off this host's list first, after step 3 and once the row's last
+   job is a day old.
+2. Merge, bump `PITLANE_REF` in the host repository, run the host deploy. The row has to be on the
+   installed `runners.retired` before it leaves the installed manifest, so that it is in one of the
+   two files throughout and the report keeps the jobs it took: `install.sh` puts the list in place
+   holding both its old rows and its new ones, then the manifest, then the list as the config has
+   it, and a host that installs the files its own way keeps that order. The dispatcher and the
    supervisor read the manifest every tick, so the row leaves the grid at the next tick. `apply`
    never removes a unit (a manifest typo must not delete runners), so the unit stays enabled and
    parked; at the next boot it would start, fail its mint step (no row) and restart to the start
@@ -211,6 +219,8 @@ rows (isolation.md, Key files).
 
 Rollback: take the row off `runners.retired`, put it back in the three files, deploy, run
 `gha-runners-apply.sh bootstrap` (directory, account) and `apply --restart-idle` (drop-ins, unit).
+The same order covers it: the row is back in the installed manifest before it is off the installed
+list.
 
 ## Later
 

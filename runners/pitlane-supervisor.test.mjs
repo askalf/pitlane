@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { cpuWindows, hostNumbers, journalLine, metricsText, parseAffinity, parseHeldMark, parseIsolated, parsePinned, parseRowPinned, parseShow, parseStat, pauseMs, failuresByUnit, scopeToken, supervisedRows, showEnv, journalChanges } from './pitlane-supervisor.mjs';
 import { queueWait, slicePressure, down, diskPressure, runnerSuspect } from './pitlane-supervisor-detect.mjs';
-import { hostRowNames, ofHost } from './pitlane-waits.mjs';
+import { hostRowNames, ofHost, readReportRowNames, reportRowNames } from './pitlane-waits.mjs';
 
 test('ticks start a cadence apart whatever the tick took; a tick past the cadence gets a short breath, not the next tick at once', () => {
   assert.equal(pauseMs(0, 60), 60000);
@@ -285,6 +285,66 @@ test('hostNumbers: a job another self-hosted pool took is in none of the publish
   const mine = hostNumbers(waits, [...outcomes, { id: 5, at, repo: 'example/app', runner: 'pool-e1', conclusion: 'failure', class: 'runner-lost-suspect', waitMs: 3000, runMs: 5000 }], rows, now);
   assert.equal(mine.published.runnerSuspect, 1);
   assert.equal(mine.published.finished, 3);
+});
+
+test('hostNumbers with reportRowNames: a retired row keeps its jobs in the windows, a row of another host stays out', () => {
+  const now = Date.parse('2026-12-12T23:00:00Z');
+  const at = now - 10 * 60000;
+  const retired = '# retired rows\nold-exec-e1   2026-12-12  moved to the second runner host\n\n';
+  const waits = [
+    { at, repo: 'example/app', runner: 'app-exec-e1', waitMs: 2000 },
+    { at, repo: 'example/app', runner: 'old-exec-e1', waitMs: 3000 },
+    { at, repo: 'example/app', runner: 'other-exec-n1', waitMs: 9000 },
+  ];
+  const outcomes = [
+    { id: 1, at, repo: 'example/app', runner: 'old-exec-e1', conclusion: 'failure', class: 'runner-lost-suspect', waitMs: 3000, runMs: 5000 },
+    { id: 2, at, repo: 'example/app', runner: 'other-exec-n1', conclusion: 'failure', class: 'runner-lost-suspect', waitMs: 9000, runMs: 5000 },
+  ];
+  const names = reportRowNames(HOST_MANIFEST, retired);
+  assert.deepEqual([...names].sort(), ['app-exec-e1', 'old-exec-e1', 'old-root', 'pool-e1']);
+  const { published, waits: w1 } = hostNumbers(waits, outcomes, names, now);
+  assert.equal(w1.all.n, 2, 'the last hour: the active row and the retired one');
+  assert.equal(published.jobs, 2);
+  assert.equal(published.runnerSuspect, 1, "the retired row's failure stays in its hour; the other host's does not count");
+  assert.equal(reportRowNames(HOST_MANIFEST, '').size, hostRowNames(HOST_MANIFEST).size, 'no list: the manifest rows alone');
+});
+
+test('readReportRowNames: the manifest is read again after the retired list, so a row an install moves either way is in one of the reads', () => {
+  const row = (name) => `${name}  repo:example/app  exec  gha-exec  /srv/gha/${name}  app-exec  ephemeral\n`;
+  const order = [];
+  const reads = (files) => (file) => {
+    order.push(file);
+    if (!(file in files)) throw Object.assign(new Error(`ENOENT: ${file}`), { code: 'ENOENT' });
+    return files[file];
+  };
+  // Brought back: the tick read the manifest before the row was in it, and reads the list after the row left it.
+  const back = readReportRowNames(row('app-exec-e1'), 'manifest', 'retired', reads({ manifest: row('app-exec-e1') + row('old-exec-e2'), retired: '' }));
+  assert.deepEqual([...back].sort(), ['app-exec-e1', 'old-exec-e2']);
+  assert.deepEqual(order, ['retired', 'manifest'], 'the list, then the manifest again');
+  // Retired: the tick read the manifest after the row left it, and the row was on the list before that.
+  const out = readReportRowNames(row('app-exec-e1'), 'manifest', 'retired', reads({ manifest: row('app-exec-e1'), retired: 'old-exec-e2  2026-12-12  moved\n' }));
+  assert.deepEqual([...out].sort(), ['app-exec-e1', 'old-exec-e2']);
+  // A row the tick's own read had and the later reads do not is still counted.
+  const left = readReportRowNames(row('app-exec-e1') + row('old-exec-e2'), 'manifest', 'retired', reads({ manifest: row('app-exec-e1'), retired: '' }));
+  assert.ok(left.has('old-exec-e2'));
+  assert.deepEqual([...readReportRowNames(row('app-exec-e1'), 'manifest', 'retired', reads({ manifest: row('app-exec-e1') }))], ['app-exec-e1'], 'no list on the host: the manifest rows alone');
+  // The tick's own read ends with no newline: its last row does not run into the second read's first.
+  const joined = readReportRowNames(row('app-exec-e1').trimEnd(), 'manifest', 'retired', reads({ manifest: row('old-exec-e2'), retired: '' }));
+  assert.deepEqual([...joined].sort(), ['app-exec-e1', 'old-exec-e2']);
+  const unread = readReportRowNames(row('app-exec-e1'), 'manifest', 'retired', reads({ retired: 'old-exec-e2  2026-12-12  moved\n' }));
+  assert.deepEqual([...unread].sort(), ['app-exec-e1', 'old-exec-e2'], "a manifest that cannot be read again: the tick's own read and the list");
+});
+
+test('hostNumbers with reportRowNames: the name is all that is matched, so a listed name is reserved to this host', () => {
+  const now = Date.parse('2026-12-12T23:00:00Z');
+  const at = now - 10 * 60000;
+  const retired = 'old-exec-e1   2026-12-12  moved to the second runner host\n';
+  // The same name, registered again on another host for a repository this host records.
+  const waits = [{ at, repo: 'example/app', runner: 'old-exec-e1', waitMs: 7000 }];
+  const listed = hostNumbers(waits, [], reportRowNames(HOST_MANIFEST, retired), now);
+  assert.equal(listed.published.jobs, 1, 'while the name is listed its jobs count here, whichever host ran them');
+  const off = hostNumbers(waits, [], reportRowNames(HOST_MANIFEST, ''), now);
+  assert.equal(off.published.jobs, 0, 'with the line taken off the list the name is another host\'s');
 });
 
 test('cpuWindows: the i-th cpus= row gets CPUs i .. i+N-1 wrapping, as gha-runners-apply.sh cpu_window does', () => {

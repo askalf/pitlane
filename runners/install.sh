@@ -21,6 +21,10 @@
 # gha-runners-apply.sh's and yours. Run it again after a git pull to upgrade the code in place.
 set -euo pipefail
 
+# The retired list holding both the rows it had and the rows it gets (install_all), until it is in place.
+RETIRED_BOTH=""
+trap '[ -z "$RETIRED_BOTH" ] || rm -f -- "$RETIRED_BOTH"' EXIT
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$(cd "$HERE/.." && pwd)"
 
@@ -134,14 +138,15 @@ pitlane-review.socket                /etc/systemd/system/pitlane-review.socket  
 pitlane-review@.service              /etc/systemd/system/pitlane-review@.service      644
 '
 # <file in --config DIR> <destination>; all root:root 640 (they name repositories and accounts).
+# runners.retired is last: the manifest is in place before a row leaves that list (install_all).
 CONFIG_FILES='
 runners.manifest     /etc/askalf/gha-runners.manifest
 runners.cpu          /etc/askalf/runners.cpu
 runners.isolated     /etc/askalf/runners.isolated
-runners.retired      /etc/askalf/runners.retired
 runners.build-allow  /etc/askalf/runners.build-allow
 egress.allow         /etc/askalf/egress.allow
 pitlane-build.env    /etc/askalf/pitlane-build.env
+runners.retired      /etc/askalf/runners.retired
 '
 
 CHANGED=0
@@ -222,10 +227,35 @@ install_all() {
 
   if [ -n "$CONFIG" ]; then
     echo "config:"
+    # The report counts a job by its runner's name in the manifest or in runners.retired
+    # (docs/method.md), and one install can move a row from either to the other. So a list that is
+    # new or changed goes in twice: here, before the manifest, holding the rows the host's list had
+    # (none, on a host with no list) and the rows the config's has; and as the config has it, last
+    # (CONFIG_FILES). A row moving either way is then in one of the two files at every moment, and
+    # still is when this stops partway. The list is said and counted once, at its place below.
+    local had="$ROOT/etc/askalf/runners.retired" list=same count
+    if [ ! -e "$had" ]; then list=new
+    elif ! cmp -s "$CONFIG/runners.retired" "$had"; then list=changed; fi
+    if [ "$list" != same ]; then
+      RETIRED_BOTH=$(mktemp) || { echo "install.sh: could not make a temporary file" >&2; exit 1; }
+      # awk 1 ends a last line that has no newline, so the two lists never join into one line.
+      { awk 1 < "$CONFIG/runners.retired" && { [ ! -f "$had" ] || awk 1 < "$had"; }; } > "$RETIRED_BOTH" || { echo "install.sh: could not read the retired lists" >&2; exit 1; }
+      put "$RETIRED_BOTH" /etc/askalf/runners.retired 640 > /dev/null
+      rm -f -- "$RETIRED_BOTH"; RETIRED_BOTH=""
+    fi
     CHANGED=0
     while read -r src dst; do
       [ -n "$src" ] || continue
-      [ ! -f "$CONFIG/$src" ] || put "$CONFIG/$src" "$dst" 640
+      [ -f "$CONFIG/$src" ] || continue
+      if [ "$src" = runners.retired ] && [ "$list" != same ]; then
+        # This put may find the bytes already there: a host's list with no line in it adds nothing above.
+        count=$CHANGED
+        put "$CONFIG/$src" "$dst" 640 > /dev/null
+        CHANGED=$((count + 1))
+        printf '  %-8s %s\n' "$list" "$dst"
+      else
+        put "$CONFIG/$src" "$dst" 640
+      fi
     done <<< "$CONFIG_FILES"
     echo "  ($CHANGED changed)"
   fi

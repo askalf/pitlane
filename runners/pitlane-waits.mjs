@@ -145,6 +145,35 @@ export function hostRowNames(manifestText) {
 }
 
 /**
+ * The names the report windows count as this host's: its rows (hostRowNames of the manifest) and the
+ * first field of every line of runners.retired. A row that left the manifest keeps the jobs it took in
+ * the hour and day they ran in. A row of another host is in neither file, so its jobs stay out.
+ * The name is all that is matched: a job a runner of a listed name takes on another host counts here
+ * too, so a name on the list is given to no other runner (docs/pools.md, Retiring a row).
+ */
+export function reportRowNames(manifestText, retiredText) {
+  const names = hostRowNames(manifestText);
+  for (const name of hostRowNames(retiredText)) names.add(name);
+  return names;
+}
+
+/**
+ * reportRowNames while an install may be replacing the two files (runners/install.sh): the manifest
+ * as the tick read it, then the retired list, then the manifest again. install.sh has a row on the
+ * list before it takes it out of the manifest, and in the manifest before it takes it off the list,
+ * so a row moving either way is in one of the three reads wherever they fall. A host with no list
+ * has no retired rows, and a manifest that cannot be read again adds none to the tick's own read:
+ * the tick goes on to its heals either way. `read` is for tests.
+ */
+export function readReportRowNames(manifestText, manifestFile, retiredFile, read = (file) => readFileSync(file, 'utf8')) {
+  let retiredText = '';
+  try { retiredText = read(retiredFile); } catch { /* no list: no retired rows */ }
+  let again = '';
+  try { again = read(manifestFile); } catch { /* the tick's own read stands */ }
+  return reportRowNames(`${manifestText}\n${again}`, retiredText);
+}
+
+/**
  * The entries (waits or outcomes) a job one of this host's rows took: the self-hosted label alone also
  * matches a job another self-hosted pool ran for the same repositories, and one no runner took has no
  * runner name. The published numbers count only these (docs/method.md).

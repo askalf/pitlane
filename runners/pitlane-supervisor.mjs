@@ -20,7 +20,7 @@ import { DISPATCHER_UNIT, HEAL, planHeals } from './pitlane-supervisor-heal.mjs'
 import { THRESHOLDS, detect, joinQueue, joinRegistrations, queuedFrom } from './pitlane-supervisor-detect.mjs';
 import { readOutcomes, summarizeOutcomes } from './pitlane-outcomes.mjs';
 import { SLICES, pushSample, sampleSlice, windowRates } from './pitlane-slices.mjs';
-import { hostRowNames, hourly, makePrivate, ofHost, privateDir, publicStats, readWaits, readerGid, summarize, writePrivate, writePublic } from './pitlane-waits.mjs';
+import { hourly, makePrivate, ofHost, privateDir, publicStats, readReportRowNames, readWaits, readerGid, summarize, writePrivate, writePublic } from './pitlane-waits.mjs';
 
 const env = process.env;
 const TICK_SEC = Math.max(30, Number(env.TICK_SEC) || 60);
@@ -36,6 +36,7 @@ const READ_GID = readerGid();
 const CGROUP_ROOT = env.CGROUP_ROOT || '/sys/fs/cgroup';
 const ISOLATED_FILE = env.GHA_ISOLATED || '/etc/askalf/runners.isolated';
 const CPU_FILE = env.GHA_CPU || '/etc/askalf/runners.cpu';
+const RETIRED_FILE = env.GHA_RETIRED || '/etc/askalf/runners.retired';
 const RUNNERS_ROOT = env.GHA_ROOT || '/srv/gha';
 const log = (msg) => console.log(`pitlane-supervisor: ${msg}`);
 
@@ -130,7 +131,7 @@ export function parseIsolated(text) {
  */
 /**
  * Every number the tick reports and publishes, from the recorded waits and outcomes of the jobs this
- * host's rows took (ofHost against the manifest's row names): a job another self-hosted pool ran for
+ * host's rows took (ofHost against reportRowNames: the manifest's rows and the retired ones): a job another self-hosted pool ran for
  * the same repositories carries the self-hosted label too, and is left out here, so the published
  * start, run, queued-to-done and suspect counts are this host's alone. Pure, exported for tests.
  */
@@ -403,7 +404,8 @@ async function tick(state) {
   let dispatcherState = { active: 'unknown', result: '' };
   try { const d = parseShow(systemctlShow(DISPATCHER_UNIT), now); dispatcherState = { active: d.active, result: d.result }; } catch { /* no unit */ }
   const dispatcherActive = dispatcherState.active === 'active';
-  const { waits, waits24, outcomes, published } = hostNumbers(readWaits(join(OUT_DIR, 'waits.jsonl')), readOutcomes(OUTCOMES_DIR, now - 24 * 3600000, now), hostRowNames(manifestText), now);
+  // The windows also count rows that left the manifest; dispatch and heals read the manifest alone.
+  const { waits, waits24, outcomes, published } = hostNumbers(readWaits(join(OUT_DIR, 'waits.jsonl')), readOutcomes(OUTCOMES_DIR, now - 24 * 3600000, now), readReportRowNames(manifestText, MANIFEST, RETIRED_FILE), now);
   const slices = {};
   for (const name of SLICES) {
     const smp = sampleSlice(CGROUP_ROOT, name, now);
