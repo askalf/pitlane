@@ -51,24 +51,36 @@ export function kickJob(event, body) {
 }
 
 /**
- * One started self-hosted job's queue wait, from a workflow_job `in_progress` delivery: created_at is
- * when the job queued, started_at when a runner took it. Null for any other delivery, a job that is
- * not self-hosted, or timestamps that do not parse or run backwards. Exported for tests.
+ * One started self-hosted job's queue wait, from a workflow_job `in_progress` delivery (startedJob).
+ * Null for any other delivery. Exported for tests.
  */
 export function jobTiming(event, body) {
   if (event !== 'workflow_job') return null;
   let p;
   try { p = JSON.parse(body); } catch { return null; }
-  const j = p?.workflow_job;
-  if (p?.action !== 'in_progress' || !Array.isArray(j?.labels) || !j.labels.includes('self-hosted')) return null;
+  if (p?.action !== 'in_progress') return null;
+  return startedJob(p?.repository?.full_name, p?.workflow_job);
+}
+
+/**
+ * The queue wait of a self-hosted job a runner has started, from the job as GitHub gives it: in an
+ * `in_progress` delivery, or in a listing of a run's jobs, where the caller picks the jobs whose status
+ * is in_progress. created_at is when the job queued, started_at when a runner took it. Null for a job
+ * that is not self-hosted, or timestamps that do not parse or run backwards.
+ */
+export function startedJob(repo, j) {
+  if (!Array.isArray(j?.labels) || !j.labels.includes('self-hosted')) return null;
   const created = parseTime(j.created_at);
   const started = parseTime(j.started_at);
-  const repo = p?.repository?.full_name;
   if (!Number.isFinite(created) || !Number.isFinite(started) || started < created || typeof repo !== 'string') return null;
+  // The job id is how the dispatcher records a job once when both a delivery and a listing show it.
+  const id = Number.isSafeInteger(j.id) ? j.id : null;
   // runId and runAttempt let the job's own completed hook find its record (writeJobRecord).
   const runId = Number.isSafeInteger(j.run_id) ? j.run_id : null;
   const runAttempt = Number.isSafeInteger(j.run_attempt) ? j.run_attempt : null;
-  return { repo, runner: plainText(j.runner_name), labels: j.labels, startedAt: started, waitMs: started - created, runId, runAttempt };
+  // The registration that runs the job: its record goes only into that registration's slot (writeJobRecord).
+  const runnerId = Number.isSafeInteger(j.runner_id) ? j.runner_id : null;
+  return { id, repo, runner: plainText(j.runner_name), labels: j.labels, startedAt: started, waitMs: started - created, runId, runAttempt, runnerId };
 }
 
 /**

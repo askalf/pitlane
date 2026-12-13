@@ -42,6 +42,11 @@
 #      claims the oldest, registers for that job's repository with that job's labels, and goes on
 #      as a repository row of it. With nothing to claim it lingers for the next entry, then parks
 #      the unit itself (the functions below).
+#   6. leaves this registration's id at /run/askalf/pitlane/regs/<name>. The dispatcher writes a
+#      started job's queue wait to jobs/<name> there with the registration that ran it, and the
+#      job's completed hook shows it only when that registration is the one named here
+#      (writeJobRecord in pitlane-waits.mjs, pitlane-job-summary.sh). A registration takes one job,
+#      so the record the row's previous job left is never shown on the next one.
 # The unit templates run this step as their ExecCondition=, so its exit decides the start: 1 to 254
 # ends it with the unit inactive, not failed, and Restart= does not apply (a pool row with nothing
 # queued, PARK_EXIT); 255, or a signal, fails the unit and Restart=always starts it again, so every
@@ -347,7 +352,7 @@ mint() {
   # ("object is missing required key: runner_group_id").
   gh api -X POST "$api/actions/runners/generate-jitconfig" \
     -f "name=$NAME" -F "runner_group_id=$GH_RUNNER_GROUP_ID" -f "work_folder=_work" "${label_args[@]}" \
-    -q .encoded_jit_config 2>&1
+    -q '"\(.runner.id) \(.encoded_jit_config)"' 2>&1
 }
 # Mint first, look for a stale registration only when GitHub refuses the name. An ephemeral runner
 # that took a job deregisters itself, so most cycles have nothing to remove, and listing the
@@ -365,6 +370,11 @@ if ! jit=$(mint); then
     *) fail "JIT config request failed: ${jit:0:200}" ;;
   esac
 fi
+# The answer is "<registration id> <config>". Step 6 leaves the id for the job's record; with no id
+# in the answer it leaves `-`, which no record matches, so the job's run page leaves its wait out.
+reg=${jit%% *}
+jit=${jit#* }
+[[ "$reg" =~ ^[0-9]+$ ]] || reg=-
 [ -n "$jit" ] || fail "empty JIT config"
 # A pool row that served another repository last and took no job there left an offline registration
 # behind (see the pool functions); one listing of that repository removes it. A repository switch
@@ -388,6 +398,22 @@ if [ -n "${PITLANE_ROW_ALLOW_FILE:-}" ] && [ "${scope_word:-}" = repo ]; then
   fi
 fi
 unset GH_TOKEN RUNNER_TOKEN
+
+# ── 6. this registration, for its job's record ─────────────────────────────
+# Before the config is delivered, so before this registration's job can start. The file is made
+# beside its place and moved in with rename(2): a reader finds the last registration or this one,
+# never half of one. The row's account reads it (the hook), so it takes the instance directory's
+# group at 0640, as the record does, in a directory no job can list. It is made under umask 077:
+# the unit's umask would make it readable by every account until the chmod, and a job on another
+# row can open a name it can guess. A file that cannot be left never stops the cycle: the last one
+# is removed, so no record matches, and it is said here.
+PITLANE_DIR="${PITLANE_DIR:-/run/askalf/pitlane}"
+regfile="$PITLANE_DIR/regs/$NAME"
+{ install -d -m 711 "$PITLANE_DIR" "$PITLANE_DIR/regs" \
+  && ( umask 077 && printf '%s\n' "$reg" >"$regfile.$$.tmp" ) && chgrp --reference="$dir" "$regfile.$$.tmp" && chmod 640 "$regfile.$$.tmp" \
+  && mv -f -- "$regfile.$$.tmp" "$regfile"; } 2>/dev/null \
+  || { rm -f -- "$regfile" "$regfile.$$.tmp" 2>/dev/null || true; log "registration not left at $regfile: this job's run page leaves its queue wait out"; }
+# ── end of step 6 ──────────────────────────────────────────────────────────
 
 # Staging is root-only and never job-visible; the final step is a rename into the sticky dir.
 mkdir -p "$STAGE"; chown root:root "$STAGE"; chmod 700 "$STAGE"

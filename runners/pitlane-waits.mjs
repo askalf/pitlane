@@ -97,12 +97,14 @@ export function makePrivate(paths, gid) {
 
 /**
  * Append one job's timing, private (appendPrivate). When the file passes ROTATE_BYTES it becomes
- * `<file>.1`, replacing the last; the rename keeps its owner and mode.
+ * `<file>.1`, replacing the last; the rename keeps its owner and mode. A timing that carries the job's
+ * id leaves it in the entry (`job`): jobRecorder reads the ids back when the dispatcher starts.
  */
 export function recordWait(file, t, gid = readerGid()) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o711 });
   if (existsSync(file) && statSync(file).size > ROTATE_BYTES) renameSync(file, `${file}.1`);
-  appendPrivate(file, `${JSON.stringify({ at: t.startedAt, repo: t.repo, runner: t.runner, waitMs: t.waitMs })}\n`, gid);
+  const job = Number.isSafeInteger(t.id) ? { job: t.id } : {};
+  appendPrivate(file, `${JSON.stringify({ at: t.startedAt, repo: t.repo, runner: t.runner, waitMs: t.waitMs, ...job })}\n`, gid);
 }
 
 /** Lines of both files (older first) as entries; a damaged line is skipped, not fatal. */
@@ -192,24 +194,45 @@ export function fmtWait(ms) {
 /** A runner name as a row gets it; anything else is never made into a path here. */
 const ROW_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
+/** Where the mint step leaves each row's current registration, beside the record directory. */
+export const regsDir = (jobsDir) => join(dirname(jobsDir), 'regs');
+
 /**
- * The record a job's completed hook reads (pitlane-job-summary.sh), at <dir>/<runner>:
- * "<runId> <runAttempt> <waitMs> <wait as text>". Only a runner with an instance directory under
- * rowsRoot gets one. The file takes that directory's group at 0640, so the row's own account can read
- * it and no other row's can; the directory is 0711, so no job can list the rows in it. A row takes one
- * job at a time, so the record a hook finds is its own job's unless this delivery came late, and the
- * run id and attempt are how the hook tells. Returns the path, or null when there is nothing to write.
+ * The record a job's completed hook reads (pitlane-job-summary.sh), at <dir>/<runner>. Its first line
+ * is "<runId> <runAttempt> <waitMs> <wait as text>"; its second is the id of the runner registration
+ * that ran the job.
+ *
+ * A row's registration takes one job, and its mint step (gha-ephemeral-mint.sh) leaves the new
+ * registration's id at regs/<runner> before that job can start. The hook shows a record only when the
+ * record's registration is the one in that file, so the record the row's previous job left is never
+ * the next job's, even one of the same run and attempt, whatever was written here and when. Two
+ * rules here keep the right record in place for the hook to find:
+ *  - only the job of the row's current registration is written, so an older job seen late (a
+ *    delivery sent again, a listing after a restart) does not replace the current job's record;
+ *  - a record already carrying the job's registration is not written again, and that is read from
+ *    the file: a write that failed is done at the job's next sighting, before or after a restart.
+ * A registration minted before the mint step left the file has none, and its job gets no record.
+ *
+ * Only a runner with an instance directory under rowsRoot gets one. The file takes that directory's
+ * group at 0640, so the row's own account can read it and no other row's can; the directory is 0711,
+ * so no job can list the rows in it. Returns the path when it wrote the record, else null.
  */
 export function writeJobRecord(dir, rowsRoot, t) {
-  if (!ROW_NAME.test(String(t?.runner ?? '')) || !Number.isSafeInteger(t.runId) || !Number.isSafeInteger(t.runAttempt) || !Number.isFinite(t.waitMs)) return null;
+  if (!ROW_NAME.test(String(t?.runner ?? '')) || !Number.isSafeInteger(t.runId) || !Number.isSafeInteger(t.runAttempt) || !Number.isFinite(t.waitMs) || !Number.isSafeInteger(t.runnerId)) return null;
   let row;
   try { row = lstatSync(join(rowsRoot, t.runner)); } catch { return null; }
   if (!row.isDirectory()) return null;
+  let current;
+  try { current = readFileSync(join(regsDir(dir), t.runner), 'utf8'); } catch { return null; }
+  if (current !== `${t.runnerId}\n`) return null;
+  const file = join(dir, t.runner);
+  let written = '';
+  try { written = readFileSync(file, 'utf8'); } catch { /* no record yet */ }
+  if (written.split('\n')[1] === String(t.runnerId)) return null;
   mkdirSync(dir, { recursive: true, mode: 0o711 });
   chmodSync(dir, 0o711);
-  const file = join(dir, t.runner);
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${t.runId} ${t.runAttempt} ${Math.round(t.waitMs)} ${fmtWait(t.waitMs)}\n`, { mode: 0o640 });
+  writeFileSync(tmp, `${t.runId} ${t.runAttempt} ${Math.round(t.waitMs)} ${fmtWait(t.waitMs)}\n${t.runnerId}\n`, { mode: 0o640 });
   try {
     // A file the row's group cannot read is worse than none: the hook would say nothing about the wait.
     if (typeof process.getuid === 'function') chownSync(tmp, process.getuid(), row.gid);
@@ -220,6 +243,70 @@ export function writeJobRecord(dir, rowsRoot, t) {
   }
   renameSync(tmp, file);
   return file;
+}
+
+/** How long a recorded job's id is kept: the 24 h the numbers cover (docs/method.md). */
+export const RECORD_KEEP_MS = 86400000;
+/** How often the kept ids are gone through for the ones past RECORD_KEEP_MS. */
+const SWEEP_MS = 600000;
+
+/**
+ * Records each started job, whichever shows it and however often: its `in_progress` delivery, or a
+ * listing of the jobs in progress (docs/method.md). A job has two writes and each is tried apart, so
+ * one that throws does not stop the other:
+ *  - its wait entry (recordWait), once per job id. The ids are read back from the entries on start,
+ *    so a job recorded before a restart gets no second entry after it. An entry from before ids were
+ *    kept is matched by its repository, runner and start instead: a row starts one job at a time.
+ *    An entry that could not be written is written at the job's next sighting;
+ *  - its row's record (writeJobRecord), which reads from the file whether it is still to write.
+ * Ids are kept for keepMs. A delivery for a job older than that is recorded again, as it was before
+ * ids were kept; listed() leaves a job that old alone, so a job in progress for longer than keepMs
+ * gets no second entry from the listing. A timing with no job id gets an entry every time. `now` is
+ * for tests.
+ */
+export function jobRecorder({ waits, jobs, rowsRoot, gid = readerGid(), now = Date.now, keepMs = RECORD_KEEP_MS }) {
+  /** job id -> its start, for every job with a wait entry inside keepMs. */
+  const known = new Map();
+  /** "<repo> <runner> <start>" of the entries on start that carry no job id. */
+  const legacy = new Set();
+  const legacyKey = (repo, runner, at) => `${repo} ${runner} ${at}`;
+  const born = now();
+  let swept = born;
+  for (const e of readWaits(waits)) {
+    if (!(e.at > born - keepMs)) continue;
+    if (Number.isSafeInteger(e.job)) known.set(e.job, e.at);
+    else legacy.add(legacyKey(e.repo, e.runner, e.at));
+  }
+  // Every id past keepMs, whatever order the jobs were seen in; at most once per SWEEP_MS, from
+  // either caller, so a host whose listings show no job still drops them.
+  const sweep = () => {
+    const t = now();
+    if (t - swept < SWEEP_MS) return;
+    swept = t;
+    for (const [id, at] of known) if (at <= t - keepMs) known.delete(id);
+    if (t - born >= keepMs) legacy.clear();
+  };
+  return {
+    /** One sighting of a started job. Throws the first write error after trying both writes. */
+    record(t) {
+      sweep();
+      const errors = [];
+      const has = t.id !== null && (known.has(t.id) || legacy.has(legacyKey(t.repo, t.runner, t.startedAt)));
+      if (!has) {
+        try {
+          recordWait(waits, t, gid);
+          if (t.id !== null) known.set(t.id, t.startedAt);
+        } catch (err) { errors.push(err); }
+      }
+      try { writeJobRecord(jobs, rowsRoot, t); } catch (err) { errors.push(err); }
+      if (errors.length) throw errors[0];
+    },
+    /** The jobs of a listing to record: each with an id that started less than keepMs ago. */
+    listed(started) {
+      const old = now() - keepMs;
+      return started.filter((t) => t.id !== null && t.startedAt > old);
+    },
+  };
 }
 
 /**

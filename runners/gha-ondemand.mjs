@@ -37,6 +37,14 @@
 // workflow_job webhook: a queued self-hosted job ticks at once instead of waiting out POLL_SEC.
 // The poll stays as the backstop. Delivery: the tunnel routes a path to 127.0.0.1:HOOK_PORT.
 //
+// A started job's queue wait comes with its `in_progress` delivery. The listing carries the same two
+// times for every job it shows in progress, so each page of a run's jobs records the ones no delivery
+// has (jobRecorder in pitlane-waits.mjs, once per job id): an install no delivery reaches still gets
+// each job's wait. A job shorter than POLL_SEC would end between two listings, so the dispatcher also reads
+// its rows' cgroups every JOB_WATCH_MS and ticks when one takes a job (busyUnits). That watch ends at
+// the first delivery the dispatcher acts on: a self-hosted job queued, started or finished. A ping, or
+// a delivery for a job on a hosted runner, does not end it.
+//
 // MODE=dry (the default) logs every start and park it would make and changes nothing. MODE=on acts.
 // WARM names rows kept running whatever the queue says (comma-separated).
 // EXEC_CAP (0, off, by default) is how many exec-tier rows may hold a job slot at once across every
@@ -60,9 +68,9 @@
 // newer than that start). A reader of the state files draws its grid from this file; without it the only trace of a start or a park is
 // a journal line, and a pool unit that ended failed would be visible nowhere.
 
-import { kickServer, makeWaker } from './pitlane-kick.mjs';
+import { kickServer, makeWaker, startedJob } from './pitlane-kick.mjs';
 import { oomRowsFromKernel, oomWindow, recordOutcome, withOomKill } from './pitlane-outcomes.mjs';
-import { makePrivate, ownJobRecords, privateDir, readerGid, recordWait, writeJobRecord, writePrivate } from './pitlane-waits.mjs';
+import { jobRecorder, makePrivate, ownJobRecords, privateDir, readerGid, writePrivate } from './pitlane-waits.mjs';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -435,6 +443,41 @@ export function clearedMarks(marks, rows, state) {
 export class RateFloorError extends Error {}
 
 /**
+ * One run's self-hosted jobs as the tick uses them: `queued` waits for a runner, `taken` names the
+ * runners holding a job, and `started` is the timing of each job in progress (startedJob), which the
+ * listing records when no delivery has. Pure, exported for tests.
+ */
+export function jobsOf(repo, jobs) {
+  const queued = [];
+  const taken = [];
+  const started = [];
+  for (const j of jobs) {
+    if (!(j.labels ?? []).includes('self-hosted')) continue;
+    if (j.status === 'queued') queued.push({ id: j.id, repo, labels: j.labels });
+    else if (j.status === 'in_progress' && j.runner_name) {
+      taken.push(j.runner_name);
+      const t = startedJob(repo, j);
+      if (t) started.push(t);
+    }
+  }
+  return { queued, taken, started };
+}
+
+/**
+ * Each unit's cgroup, from `systemctl show -p Id,ControlGroup` over several units: one block per unit,
+ * a blank line between them. A unit that is not running has no cgroup and is left out. Pure, exported for tests.
+ */
+export function cgroupsOf(show) {
+  const out = new Map();
+  for (const block of String(show ?? '').split(/\n\s*\n/)) {
+    const id = /^Id=(.+)$/m.exec(block)?.[1]?.trim();
+    const cg = /^ControlGroup=(.+)$/m.exec(block)?.[1]?.trim();
+    if (id && cg) out.set(id, cg);
+  }
+  return out;
+}
+
+/**
  * Lists every repository's jobs through `fetchRepo`, at most `concurrency` at once, so one tick costs
  * about the slowest few repositories instead of all of them in a row. A repository that throws is
  * returned in `failed` with its message and the rest are still asked; a RateFloorError ends the
@@ -480,6 +523,10 @@ const REDLINE_CAP = /^\d{1,3}$/.test(String(env.REDLINE_CAP ?? '')) ? Number(env
 const POOL_MAX = /^\d{1,3}$/.test(String(env.POOL_MAX ?? '')) ? Number(env.POOL_MAX) : null;
 const HOOK_SECRET = env.HOOK_SECRET || '';
 const HOOK_PORT = /^\d{2,5}$/.test(String(env.HOOK_PORT ?? '')) ? Number(env.HOOK_PORT) : 7311;
+/** How often the rows' cgroups are read for a job start, until a delivery ends the watch (main). */
+const JOB_WATCH_MS = 1000;
+/** Where the units' cgroups are: the host's, or a stand-in for a test. */
+const CGROUP_ROOT = env.CGROUP_ROOT || '/sys/fs/cgroup';
 const MANIFEST = env.GHA_MANIFEST || '/etc/askalf/gha-runners.manifest';
 const TOKEN_ENV = env.GHA_TOKEN_ENV || '/root/.askalf/.env';
 export const PARK_DIR = env.PARK_DIR || '/run/askalf/gha-ondemand';
@@ -611,36 +658,44 @@ async function gh(path, tok) {
 }
 
 /**
- * One repository's self-hosted jobs: the ones waiting for a runner, and the runner names holding one.
- * A listener GitHub has just handed a job reads idle here until its Runner.Worker starts; its name in
- * `taken` keeps it from being parked in that gap.
+ * Every page of a list (up to 10), each page a conditional request of its own. `onPage` gets each
+ * page as it answers, before the next is asked for.
  */
-/** Every page of a list (up to 10), each page a conditional request of its own. */
-async function pages(path, key, tok) {
+async function pages(path, key, tok, onPage = null) {
   const all = [];
   for (let page = 1; page <= 10; page += 1) {
     // Once the hour has started over, the next answer brings the new count.
     if (rateLeft < rateFloor && Date.now() >= rateReset) rateLeft = Infinity;
     if (rateLeft < rateFloor) throw new RateFloorError(`GitHub rate limit at ${rateLeft} left (floor ${rateFloor}); this tick stops asking`);
     const got = (await gh(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`, tok))?.[key] ?? [];
+    if (onPage) onPage(got);
     all.push(...got);
     if (got.length < 100) break;
   }
   return all;
 }
 
-async function repoJobs(repo, tok) {
+/**
+ * One repository's self-hosted jobs (jobsOf): the ones waiting for a runner, and the runner names
+ * holding one. A listener GitHub has just handed a job reads idle here until its Runner.Worker starts;
+ * its name in `taken` keeps it from being parked in that gap. The timing of the jobs in progress goes
+ * to `onStarted` page by page, as each page of a run's jobs answers: the rest of the tick, with that
+ * run's later pages and every other run and repository still to list, can outlast a short job, and a
+ * later page that fails takes the queue and parking answer with it but not a timing already read.
+ * Exported for tests.
+ */
+export async function repoJobs(repo, tok, onStarted) {
   const queued = [];
   const taken = [];
   for (const status of ['queued', 'in_progress']) {
     const runs = await pages(`repos/${repo}/actions/runs?status=${status}`, 'workflow_runs', tok);
     for (const run of runs) {
-      const jobs = await pages(`repos/${repo}/actions/runs/${run.id}/jobs?filter=latest`, 'jobs', tok);
-      for (const j of jobs) {
-        if (!(j.labels ?? []).includes('self-hosted')) continue;
-        if (j.status === 'queued') queued.push({ id: j.id, repo, labels: j.labels });
-        else if (j.status === 'in_progress' && j.runner_name) taken.push(j.runner_name);
-      }
+      await pages(`repos/${repo}/actions/runs/${run.id}/jobs?filter=latest`, 'jobs', tok, (page) => {
+        const found = jobsOf(repo, page);
+        queued.push(...found.queued);
+        taken.push(...found.taken);
+        onStarted(found.started);
+      });
     }
   }
   return { queued, taken };
@@ -648,23 +703,35 @@ async function repoJobs(repo, tok) {
 
 const systemctl = (...a) => execFileSync('systemctl', a, { encoding: 'utf8' });
 
+/** Whether a cgroup holds a Runner.Worker: a job. */
+function holdsWorker(cg) {
+  try {
+    for (const pid of readFileSync(`${CGROUP_ROOT}${cg}/cgroup.procs`, 'utf8').split('\n').filter(Boolean)) {
+      try {
+        if (readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('Runner.Worker')) return true;
+      } catch { /* the process ended */ }
+    }
+  } catch { /* the cgroup went with the unit */ }
+  return false;
+}
+
 /** A unit's state: running or not, and whether its cgroup holds a Runner.Worker (a job). */
 function unitState(unit) {
   const show = systemctl('show', '-p', 'ActiveState,ControlGroup', unit);
   const raw = /ActiveState=(\w+)/.exec(show)?.[1] ?? 'unknown';
   const active = ['active', 'activating', 'deactivating', 'reloading'].includes(raw);
   const cg = /ControlGroup=(.+)/.exec(show)?.[1]?.trim();
-  let busy = false;
-  if (active && cg) {
-    try {
-      for (const pid of readFileSync(`/sys/fs/cgroup${cg}/cgroup.procs`, 'utf8').split('\n').filter(Boolean)) {
-        try {
-          if (readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('Runner.Worker')) busy = true;
-        } catch { /* the process ended */ }
-      }
-    } catch { /* the cgroup went with the unit */ }
+  return { raw, active, busy: Boolean(active && cg) && holdsWorker(cg) };
+}
+
+/** The units, of those given, that hold a job now: one systemctl call for all of them (cgroupsOf). */
+function busyUnits(units) {
+  const busy = new Set();
+  if (!units.length) return busy;
+  for (const [unit, cg] of cgroupsOf(systemctl('show', '-p', 'Id,ControlGroup', ...units))) {
+    if (holdsWorker(cg)) busy.add(unit);
   }
-  return { raw, active, busy };
+  return busy;
 }
 
 /**
@@ -850,6 +917,37 @@ async function main() {
   const startedAt = Date.now();
   const note = (e) => { events = recent(events, e, Date.now()); };
   const knobs = { pollSec: POLL_SEC, idleMin: IDLE_MIN, execCap: EXEC_CAP, redlineCap: REDLINE_CAP, poolMax: POOL_MAX, warm: WARM };
+  // One record per job, whichever shows it: its in_progress delivery, or a listing (jobRecorder).
+  const recorder = jobRecorder({ waits: WAITS, jobs: JOBS, rowsRoot: ROWS_ROOT, gid: READ_GID });
+  // The started jobs of one page of a run's jobs, recorded when that page answers. A write that
+  // fails is said here and tried again at the job's next listing or delivery; the tick's starts and
+  // parks go on.
+  const recordListed = (started) => {
+    for (const t of recorder.listed(started)) {
+      try { recorder.record(t); } catch (err) { log(`job record for ${t.runner}: ${err?.message ?? err}`); }
+    }
+  };
+  // With no delivery nothing says a row took a job, and a job shorter than the poll ends between two
+  // listings with no record. A Runner.Worker appearing in a row's cgroup is that moment on the box:
+  // tick then, and the tick's listing carries the job's timing. The watch ends at the first delivery a
+  // handler below takes (a self-hosted job queued, started or finished): where those arrive, each
+  // job's in_progress delivery brings its timing. A ping, or a hosted runner's job, reaches no handler.
+  let busyBefore = new Set();
+  let watch = setInterval(() => {
+    let busy;
+    try { busy = busyUnits(last.rows.map((r) => r.unit)); } catch { return; /* the tick reads the same units and says so */ }
+    if ([...busy].some((u) => !busyBefore.has(u))) waker.kick();
+    busyBefore = busy;
+  }, JOB_WATCH_MS);
+  log('watching the rows for a job start until a delivery for a self-hosted job arrives');
+  const delivered = (handle) => (x) => {
+    if (watch) {
+      clearInterval(watch);
+      watch = null;
+      log('a delivery for a self-hosted job arrived: the watch on the rows ends');
+    }
+    return handle(x);
+  };
   if (HOOK_SECRET) {
     // A job that failed with no failed step reads as a lost runner; the kernel log says whether its row
     // was OOM-killed while that job ran (oomWindow: its own run, or no read at all when the run's times
@@ -895,11 +993,7 @@ async function main() {
       }
       waker.kick();
     };
-    const onJob = (t) => {
-      recordWait(WAITS, t, READ_GID);
-      writeJobRecord(JOBS, ROWS_ROOT, t);
-    };
-    await kickServer({ secret: HOOK_SECRET, port: HOOK_PORT, onKick, onJob, onOutcome, log });
+    await kickServer({ secret: HOOK_SECRET, port: HOOK_PORT, onKick: delivered(onKick), onJob: delivered((t) => recorder.record(t)), onOutcome: delivered(onOutcome), log });
     log(`webhook on 127.0.0.1:${HOOK_PORT}/pitlane`);
   }
   for (;;) {
@@ -917,7 +1011,7 @@ async function main() {
       if (missing.length) throw new Error(`no App token and no GITHUB_TOKEN in ${TOKEN_ENV} for ${missing.join(', ')}`);
       // Four at once: one repository's answer no longer waits on all the others', and the token's
       // rate floor is still checked before every request.
-      const { queued, taken, failed, floor } = await collectJobs(repos, (repo) => repoJobs(repo, toks.get(repo.split('/')[0]).tok), { concurrency: 4 });
+      const { queued, taken, failed, floor } = await collectJobs(repos, (repo) => repoJobs(repo, toks.get(repo.split('/')[0]).tok, recordListed), { concurrency: 4 });
       if (floor) {
         log(`${floor.message} (${failed.size} of ${repos.length} repositories not listed)`);
         note({ kind: 'floor', why: floor.message, repos: failed.size });

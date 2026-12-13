@@ -10,8 +10,12 @@ where each number comes from, what is left out, and how to check it.
 - **Start (queue wait).** When a runner starts a job, GitHub sends a `workflow_job` webhook with
   `action: in_progress`. Its `started_at` minus its `created_at` is the job's queue wait: from GitHub
   creating the job to a runner starting it. The dispatcher records one entry per job
-  (`writeJobRecord` in [runners/pitlane-waits.mjs](../runners/pitlane-waits.mjs)). GitHub gives both
-  times in whole seconds, so every wait is a whole number of seconds.
+  (`recordWait` in [runners/pitlane-waits.mjs](../runners/pitlane-waits.mjs)). A job whose delivery
+  has not arrived when the dispatcher's own listing shows it in progress is recorded from that
+  listing, which gives the same two times. The job's id is kept with the entry and keeps the job to
+  one entry, across a restart of the dispatcher too (`jobRecorder` in
+  [runners/pitlane-waits.mjs](../runners/pitlane-waits.mjs)). GitHub gives both times in whole
+  seconds, so every wait is a whole number of seconds.
 - **Run.** When the job finishes, the `workflow_job` webhook with `action: completed` gives its
   `completed_at`; run time is that minus `started_at`. It includes the runner's wrap-up after the last
   step ([docs/run-time.md](run-time.md)). The supervisor keeps one line per finished job

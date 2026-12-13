@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DEFAULT_REDLINE_CAP, REDLINE_ROW_MB, POOL_IDLE_MS, RateFloorError, appToken, claimOf, fileToken, tokensByOwner, clearedMarks, collectJobs, deployRecord, idleClock, kickPlan, limitPool, managedRows, plan, promised, readDeploy, recent, registeredIn, releaseRegistration, stateDoc, syncQueue, unitFor, watchedRows, writeState } from './gha-ondemand.mjs';
+import { DEFAULT_REDLINE_CAP, REDLINE_ROW_MB, POOL_IDLE_MS, RateFloorError, appToken, cgroupsOf, claimOf, fileToken, tokensByOwner, clearedMarks, collectJobs, deployRecord, idleClock, jobsOf, kickPlan, limitPool, managedRows, plan, promised, readDeploy, recent, registeredIn, releaseRegistration, repoJobs, stateDoc, syncQueue, unitFor, watchedRows, writeState } from './gha-ondemand.mjs';
 
 test('the state document: every row with its unit reading and what the tick did to it, each queued job and where it went, the knobs, the budget, the events; and it serialises', () => {
   const state = {
@@ -618,6 +618,64 @@ test('one repository failing leaves the others listed', async () => {
   assert.deepEqual([...r.taken].sort(), ['askalf/a-busy', 'askalf/c-busy']);
   assert.deepEqual([...r.failed.keys()], ['askalf/b']);
   assert.equal(r.floor, null);
+});
+
+/** A job as GitHub lists it under a run. */
+const listed = (o = {}) => ({ id: 71, run_id: 18000000001, run_attempt: 1, runner_id: 501, status: 'in_progress', labels: ['self-hosted', 'Linux', 'ci-exec'], runner_name: 'ci-exec-e1', created_at: '2026-10-15T19:00:00Z', started_at: '2026-10-15T19:00:07Z', ...o });
+
+test('jobsOf: a run\'s queued jobs wait, and a job in progress names its runner and carries its queue wait with the ids its completed hook checks', () => {
+  const r = jobsOf('askalf/ci', [
+    listed(),
+    listed({ id: 72, status: 'queued', runner_name: null, started_at: '2026-10-15T19:00:00Z' }),
+    listed({ id: 73, status: 'completed' }),
+    listed({ id: 74, labels: ['ubuntu-latest'], runner_name: 'GitHub Actions 3' }),
+    listed({ id: 75, runner_name: 'ci-exec-e2', started_at: 'soon' }),
+  ]);
+  assert.deepEqual(r.queued, [{ id: 72, repo: 'askalf/ci', labels: ['self-hosted', 'Linux', 'ci-exec'] }]);
+  assert.deepEqual(r.taken, ['ci-exec-e1', 'ci-exec-e2'], 'a job whose times do not parse still holds its runner');
+  assert.deepEqual(r.started, [{ id: 71, repo: 'askalf/ci', runner: 'ci-exec-e1', labels: ['self-hosted', 'Linux', 'ci-exec'], startedAt: Date.parse('2026-10-15T19:00:07Z'), waitMs: 7000, runId: 18000000001, runAttempt: 1, runnerId: 501 }]);
+});
+
+test('repoJobs: a run of two pages gives the queue and the runner names of both, and each page\'s started jobs before the next page is asked for', async () => {
+  const page1 = [listed(), ...Array.from({ length: 99 }, (_, i) => listed({ id: 100 + i, status: 'queued', runner_name: null, started_at: null }))];
+  const page2 = [listed({ id: 72, runner_name: 'ci-exec-e2', runner_id: 502 }), listed({ id: 300, status: 'queued', runner_name: null, started_at: null })];
+  const seen = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = new URL(url);
+    const page = u.searchParams.get('page');
+    seen.push(`ask ${u.pathname.split('/').at(-1)} ${u.searchParams.get('status') ?? ''} ${page}`.replace(/ +/g, ' '));
+    const body = u.pathname.endsWith('/runs')
+      ? { workflow_runs: u.searchParams.get('status') === 'in_progress' ? [{ id: 9001 }] : [] }
+      : { jobs: page === '1' ? page1 : page === '2' ? page2 : [] };
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => body };
+  };
+  try {
+    const r = await repoJobs('askalf/ci', 'tok', (started) => seen.push(`started ${started.map((t) => t.id).join(',')}`));
+    assert.equal(r.queued.length, 100);
+    assert.deepEqual([r.queued[0].id, r.queued.at(-1).id], [100, 300]);
+    assert.deepEqual(r.taken, ['ci-exec-e1', 'ci-exec-e2']);
+    assert.deepEqual(seen, ['ask runs queued 1', 'ask runs in_progress 1', 'ask jobs 1', 'started 71', 'ask jobs 2', 'started 72']);
+    // A later page that fails takes the answer with it, after the first page's started jobs were handed over.
+    seen.length = 0;
+    globalThis.fetch = async (url) => {
+      const u = new URL(url);
+      if (u.pathname.endsWith('/jobs') && u.searchParams.get('page') === '2') return { ok: false, status: 502, headers: { get: () => null }, json: async () => ({}) };
+      const body = u.pathname.endsWith('/runs') ? { workflow_runs: u.searchParams.get('status') === 'in_progress' ? [{ id: 9002 }] : [] } : { jobs: page1 };
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => body };
+    };
+    await assert.rejects(repoJobs('askalf/ci', 'tok', (started) => seen.push(`started ${started.map((t) => t.id).join(',')}`)), /GitHub 502/);
+    assert.deepEqual(seen, ['started 71']);
+  } finally { globalThis.fetch = real; }
+});
+
+test('cgroupsOf: one systemctl show over several units gives each running unit its cgroup, whatever order the two properties come in', () => {
+  const show = 'ControlGroup=/gha.slice/gha-exec.slice/gha-ephemeral-first-party@ci-exec-e1.service\nId=gha-ephemeral-first-party@ci-exec-e1.service\n\nControlGroup=\nId=gha-ephemeral-first-party@ci-exec-e2.service\n\nId=gha-ephemeral-build@deploy-b1.service\nControlGroup=/gha.slice/gha-build.slice/gha-ephemeral-build@deploy-b1.service\n';
+  assert.deepEqual([...cgroupsOf(show)], [
+    ['gha-ephemeral-first-party@ci-exec-e1.service', '/gha.slice/gha-exec.slice/gha-ephemeral-first-party@ci-exec-e1.service'],
+    ['gha-ephemeral-build@deploy-b1.service', '/gha.slice/gha-build.slice/gha-ephemeral-build@deploy-b1.service'],
+  ]);
+  assert.equal(cgroupsOf('').size, 0);
 });
 
 test('the rate floor stops asking the repositories not yet asked', async () => {

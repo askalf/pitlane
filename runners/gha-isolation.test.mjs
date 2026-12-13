@@ -3,7 +3,7 @@
 // run in bash with stub useradd/install/id on PATH: no account is created and nothing needs root.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { test } from 'node:test';
@@ -428,7 +428,7 @@ test('the run step reads no file under /etc', () => {
  * `registered` is the stale registration GitHub holds for the name ('' for none, else "<status> <busy>");
  * `refuse` makes every mint fail with that message. Returns the gh calls, the outcome and the log.
  */
-function mintSection({ registered = '', refuse = null }) {
+function mintSection({ registered = '', refuse = null, answer = null }) {
   const dir = mkdtempSync(join(tmpdir(), 'mint-'));
   const bin = join(dir, 'bin'); mkdirSync(bin, { recursive: true });
   const sh = (p) => p.split('\\').join('/');
@@ -440,7 +440,7 @@ function mintSection({ registered = '', refuse = null }) {
     `echo "$*" >> '${sh(calls)}'`,
     'case "$*" in',
     `  *generate-jitconfig*)`,
-    refuse ? `    echo '${refuse}' >&2; exit 1 ;;` : `    if [ -f '${sh(reg)}' ]; then echo 'gh: Already exists - A runner with the name n1 already exists. (HTTP 409)' >&2; exit 1; fi; echo JITCONFIG ;;`,
+    refuse ? `    echo '${refuse}' >&2; exit 1 ;;` : `    if [ -f '${sh(reg)}' ]; then echo 'gh: Already exists - A runner with the name n1 already exists. (HTTP 409)' >&2; exit 1; fi; echo "\${MINT_ANSWER-4242 JITCONFIG}" ;;`,
     `  *"-X DELETE"*) rm -f '${sh(reg)}' ;;`,
     `  *actions/runners*) if [ -f '${sh(reg)}' ]; then echo "77 $(cat '${sh(reg)}')"; fi ;;`,
     'esac',
@@ -455,8 +455,9 @@ function mintSection({ registered = '', refuse = null }) {
     'api=repos/o/r; NAME=n1; labels=a,b; GH_RUNNER_GROUP_ID=1; BUSY_WAIT_SECS=0',
     MINT.slice(start, end),
     'echo "jit=$jit"',
+    'echo "reg=$reg"',
   ].join('\n');
-  const r = spawnSync('bash', ['-c', driver], { env: { ...process.env, PATH: `${sh(bin)}:${process.env.PATH}` }, encoding: 'utf8' });
+  const r = spawnSync('bash', ['-c', driver], { env: { ...process.env, PATH: `${sh(bin)}:${process.env.PATH}`, ...(answer === null ? {} : { MINT_ANSWER: answer }) }, encoding: 'utf8' });
   const seen = existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [];
   rmSync(dir, { recursive: true, force: true });
   return { status: r.status, out: r.stdout, calls: seen.map((c) => (c.includes('generate-jitconfig') ? 'mint' : c.includes('-X DELETE') ? 'delete' : 'list')) };
@@ -467,6 +468,73 @@ test('the mint step mints first: with no stale registration it makes one API cal
   assert.equal(r.status, 0, r.out);
   assert.deepEqual(r.calls, ['mint']);
   assert.match(r.out, /^jit=JITCONFIG$/m);
+  assert.match(r.out, /^reg=4242$/m);
+});
+
+test('the mint step asks for the registration id with the config, and an answer without one still gives the config', () => {
+  assert.ok(MINT.includes(`-q '"\\(.runner.id) \\(.encoded_jit_config)"'`));
+  for (const answer of ['null JITCONFIG', 'JITCONFIG']) {
+    const r = mintSection({ answer });
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.out, /^jit=JITCONFIG$/m, answer);
+    assert.match(r.out, /^reg=-$/m, answer);
+  }
+});
+
+/**
+ * Run the mint step's step 6 for row n1 against a temp pitlane directory and instance directory.
+ * `before` is the registration file there (null: none) and `reg` the id step 3 read; `blocked` puts a
+ * file where the pitlane directory goes. Returns the file after it, its mode and group, and the log.
+ */
+function mintRegSection({ before = null, reg = '4242', blocked = false } = {}) {
+  const base = mkdtempSync(join(tmpdir(), 'reg-')).split(sep).join('/');
+  const pl = `${base}/pl`;
+  mkdirSync(`${base}/n1`);
+  if (blocked) writeFileSync(pl, '');
+  else if (before !== null) { mkdirSync(`${pl}/regs`, { recursive: true }); writeFileSync(`${pl}/regs/n1`, before); }
+  const start = MINT.indexOf("# ── 6. this registration, for its job's record");
+  const end = MINT.indexOf('# ── end of step 6');
+  assert.ok(start > 0 && end > start, 'step 6 is not in the mint script');
+  assert.ok(end < MINT.indexOf('mv -f -- "$tmp" "$dir/.jitconfig"'), 'the registration is left before the config is delivered');
+  const driver = ['set -euo pipefail', 'log() { printf "log: %s\\n" "$*"; }', `NAME=n1; reg=${reg}; dir='${base}/n1'`, MINT.slice(start, end), 'echo done'].join('\n');
+  // chgrp is seen through: nothing here can give the file a group this account is not in, so the test reads what it was
+  // asked for, and the mode the file has by then (the first step after it is made).
+  mkdirSync(`${base}/bin`);
+  writeFileSync(`${base}/bin/chgrp`, `#!/bin/sh\necho "$* mode $(stat -c %a "$2")" >> '${base}/chgrp.txt'\nexec "$(PATH="\${PATH#*:}" command -v chgrp)" "$@"\n`, { mode: 0o755 });
+  const r = spawnSync('bash', ['-c', driver], { env: { ...process.env, PATH: `${base}/bin:${process.env.PATH}`, PITLANE_DIR: pl }, encoding: 'utf8' });
+  const there = !blocked && existsSync(`${pl}/regs/n1`);
+  const res = {
+    status: r.status, out: `${r.stdout}${r.stderr}`,
+    file: there ? readFileSync(`${pl}/regs/n1`, 'utf8') : null,
+    left: !blocked && existsSync(`${pl}/regs`) ? readdirSync(`${pl}/regs`) : [],
+    mode: there ? statSync(`${pl}/regs/n1`).mode & 0o777 : null,
+    sameGroup: there ? statSync(`${pl}/regs/n1`).gid === statSync(`${base}/n1`).gid : null,
+    chgrp: existsSync(`${base}/chgrp.txt`) ? readFileSync(`${base}/chgrp.txt`, 'utf8').replaceAll(base, '') : '',
+    dirMode: !blocked && existsSync(`${pl}/regs`) ? statSync(`${pl}/regs`).mode & 0o777 : null,
+  };
+  rmSync(base, { recursive: true, force: true });
+  return res;
+}
+
+test('the mint step leaves the new registration\'s id for the job\'s record, whole, in the row\'s group, on a host with none yet too', () => {
+  for (const before of [null, '4241\n']) {
+    const r = mintRegSection({ before });
+    assert.equal(r.status, 0, r.out);
+    assert.equal(r.out, 'done\n');
+    assert.equal(r.file, '4242\n', 'what writeJobRecord and the hook read as registration 4242');
+    assert.deepEqual(r.left, ['n1']);
+    assert.equal(r.sameGroup, true);
+    assert.match(r.chgrp, /^--reference=\/n1 \/pl\/regs\/n1\.\d+\.tmp mode 600\n$/, 'the instance directory\'s group, before the file is moved in; the file is the owner\'s alone from the moment it is made');
+    if (process.platform !== 'win32') assert.deepEqual([r.mode, r.dirMode], [0o640, 0o711]);
+  }
+  // No id in the mint answer: the file names none, so no record matches it.
+  assert.equal(mintRegSection({ before: '4241\n', reg: '-' }).file, '-\n');
+});
+
+test('a registration that cannot be left does not stop the cycle, and the mint step says so', () => {
+  const r = mintRegSection({ blocked: true });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /^log: registration not left at .*\/pl\/regs\/n1: this job's run page leaves its queue wait out\ndone\n$/);
 });
 
 test('a name GitHub still holds is listed, removed and minted again, only after the 409', () => {

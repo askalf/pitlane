@@ -16,13 +16,30 @@ appends one line to the job's step summary:
 
 > ⚡ Ran on **pitlane**: picked up 2 s after it queued. Queued to running over the last 24 h: p50 2 s, p90 16 s across 1,240 jobs.
 
-- **This job's wait.** The dispatcher's `workflow_job` `in_progress` delivery gives the job's queue wait
-  (`started_at` minus `created_at`; GitHub gives both in whole seconds, so the line does too).
-  `writeJobRecord` in `pitlane-waits.mjs` writes it to `/run/askalf/pitlane/jobs/<row>` as
-  `<run id> <attempt> <wait ms> <wait as text>`: owned by root and the row's group, mode 0640, in a
-  directory of mode 0711, so a job reads its own row's record and cannot list or read any other. The
-  hook uses the record only when its run id and attempt are the job's own. A late or lost delivery
-  leaves the clause out; the record left by the row's previous job is never shown as this one's.
+- **This job's wait.** The job's queue wait is its `started_at` minus its `created_at` (GitHub gives
+  both in whole seconds, so the line does too). The dispatcher takes the two from the job's
+  `workflow_job` `in_progress` delivery, or from its own listing of the jobs in progress when no
+  delivery has brought them; a job both show is recorded once, by its id (`jobRecorder` in
+  `pitlane-waits.mjs`).
+  `writeJobRecord` in `pitlane-waits.mjs` writes the wait to `/run/askalf/pitlane/jobs/<row>` as
+  `<run id> <attempt> <wait ms> <wait as text>`, with the id of the runner registration that ran
+  the job on a second line: owned by root and the row's group, mode 0640, in a directory of mode
+  0711, so a job reads its own row's record and cannot list or read any other. A registration takes
+  one job, and the row's mint step leaves the new registration's id at `regs/<row>` (same owner,
+  group and modes) before that job can start. The hook shows a record only when its registration is
+  the one in that file and its run id and attempt are the job's own, so the record left by the
+  row's previous job is never shown as this one's, two jobs of one run and attempt included. The
+  dispatcher writes only the job of the row's current registration, so an older job seen late does
+  not replace the current one's record. A job that ends before either source has shown it started
+  leaves the clause out, and so does a job whose registration was minted before the mint step left
+  the file.
+- **With no webhook.** An install no delivery reaches has only the listing, read every `POLL_SEC`,
+  and a job shorter than that could end between two listings. So the dispatcher reads its rows'
+  cgroups once a second and ticks when a row takes a job (no sooner than 2 s after its last tick
+  began). That watch ends, for the life of the process, at the first delivery the dispatcher acts
+  on: a self-hosted job queued, started or finished. A ping does not end it, and neither does a
+  delivery for a job on a hosted runner. An install whose webhook covers only some of its
+  repositories gets the line on a short job of the others only when a listing falls inside the job.
 - **The last 24 h.** `public/summary.txt`, which the supervisor rewrites every tick. One older than
   10 minutes is a stopped supervisor's, and the hook leaves it out.
 - **Never fails the job.** The runner fails a job whose hook fails, so the hook always exits 0 and
