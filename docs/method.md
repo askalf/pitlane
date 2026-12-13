@@ -12,7 +12,9 @@ where each number comes from, what is left out, and how to check it.
   creating the job to a runner starting it. The dispatcher records one entry per job
   (`recordWait` in [runners/pitlane-waits.mjs](../runners/pitlane-waits.mjs)). A job whose delivery
   has not arrived when the dispatcher's own listing shows it in progress is recorded from that
-  listing, which gives the same two times. The job's id is kept with the entry and keeps the job to
+  listing, which gives the same two times. With no deliveries, a job no listing showed in progress
+  is looked for among the repository's newest runs and recorded from there, finished or not
+  ([docs/showcase.md](showcase.md), "With no webhook"). The job's id is kept with the entry and keeps the job to
   one entry, across a restart of the dispatcher too (`jobRecorder` in
   [runners/pitlane-waits.mjs](../runners/pitlane-waits.mjs)). GitHub gives both times in whole
   seconds, so every wait is a whole number of seconds.

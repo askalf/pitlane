@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { jobTiming, startedJob } from './pitlane-kick.mjs';
-import { RECORD_KEEP_MS, ROTATE_BYTES, TARGETS, appendPrivate, badgeDoc, fmtWait, hourly, jobRecorder, makePrivate, ownJobRecords, percentile, privateDir, privateMode, publicStats, readWaits, readerGid, recordWait, regsDir, summarize, summaryText, writeJobRecord, writePrivate, writePublic } from './pitlane-waits.mjs';
+import { RECORD_KEEP_MS, ROTATE_BYTES, TARGETS, appendPrivate, badgeDoc, fmtWait, hourly, jobRecorder, makePrivate, ownJobRecords, percentile, privateDir, privateMode, publicStats, readWaits, readerGid, recordWait, regsDir, summarize, summaryText, writeJobRecord, writePrivate, writePublic, registrationOf } from './pitlane-waits.mjs';
 
 const body = (o = {}) => JSON.stringify({
   action: 'in_progress',
@@ -645,5 +645,19 @@ test('recordWait writes the waits private, and the rotated half keeps its mode',
   if (POSIX) {
     assert.equal(mode(`${file}.1`), 0o640);
     assert.equal(mode(file), 0o600);
+  }
+});
+
+test('registrationOf: the id the mint step left for the row, and null for no file or anything that is not one id on a line', (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'reg-of-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  mkdirSync(join(base, 'regs'));
+  const jobs = join(base, 'jobs');
+  writeFileSync(join(base, 'regs', 'ci-exec-e1'), '47440\n');
+  assert.equal(registrationOf(jobs, 'ci-exec-e1'), 47440);
+  assert.equal(registrationOf(jobs, 'ci-exec-e2'), null);
+  for (const text of ['', '47440', '0\n', '47440\n47441\n', 'abc\n', ' 47440\n', '-5\n']) {
+    writeFileSync(join(base, 'regs', 'ci-exec-e1'), text);
+    assert.equal(registrationOf(jobs, 'ci-exec-e1'), null, JSON.stringify(text));
   }
 });

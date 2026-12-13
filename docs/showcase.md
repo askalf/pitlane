@@ -30,14 +30,37 @@ appends one line to the job's step summary:
   the one in that file and its run id and attempt are the job's own, so the record left by the
   row's previous job is never shown as this one's, two jobs of one run and attempt included. The
   dispatcher writes only the job of the row's current registration, so an older job seen late does
-  not replace the current one's record. A job that ends before either source has shown it started
-  leaves the clause out, and so does a job whose registration was minted before the mint step left
-  the file.
+  not replace the current one's record. A job that ends before either source has shown it in
+  progress leaves the clause out, and so does a job whose registration was minted before the mint
+  step left the file.
 - **With no webhook.** A repository no delivery comes from has only the listing, read every
   `POLL_SEC`, and a job shorter than that could end between two listings. So the dispatcher reads
   the cgroups of that repository's rows once a second and ticks when one takes a job (no sooner
-  than 2 s after its last tick began). A job that ends before a listing shows it in progress still
-  has no wait. A repository's rows are watched until the first delivery the dispatcher acts on for
+  than 2 s after its last tick began): a worker appears in the row, or the worker there is under a
+  registration the row did not hold a second before. GitHub's listings show a started job some
+  seconds after it starts, so that tick can come too early. The dispatcher keeps the job a repository's row took by
+  its runner's registration (a registration takes one job) and looks for it until it is found:
+  among the repository's 100 newest runs in any state, in the jobs of every attempt (the first
+  1000 jobs) of each run that is not finished, or finished since a minute before the row took the
+  job. Each repository has its own search. A tick starts them all. Between ticks, once a second,
+  only the search of a repository whose row still holds a job being looked for is started, for at
+  most 30 s after the row took it; a repository with no such job waits for a tick. A search looks
+  for every job being looked for in its repository, whichever started it. One that is still
+  running is not started again, and does not hold another repository's. It is apart from the
+  tick's own listing, which a failed search cannot change, and only a tick's round asks how a job
+  ended. The search stops asking once its own token is within 200 requests of the
+  dispatcher's rate floor, which leaves the ticks theirs, and what its answers say that token has
+  left is never the balance the ticks stop at. The line on a job's run page needs the row's
+  record written before the job's completed hook reads it; a job found later than that, still running or
+  finished, has its wait counted without the line. A job still not found by a search that ended
+  10 minutes or more after the row took it is given up, and the dispatcher says so. A search that
+  fails gives none up. A job that was found and could not be written is looked for again and not
+  given up, and can be found again only while its run is among the 100 newest. After 24 h a job
+  is dropped whatever the searches said, as no listing records a job that old. A
+  restart of the dispatcher forgets the jobs it was looking for, and a pool row's job is not
+  looked for this way. Neither is a job whose worker came and went between two of the
+  once-a-second looks, or while the dispatcher was not running. A repository's rows
+  are watched until the first delivery the dispatcher acts on for
   a self-hosted job of that repository (queued, started or finished), counted since the dispatcher
   started; a pool row is watched while any repository of its owner has had none. A ping changes
   nothing, and neither does a delivery for a job on a hosted runner or from another repository.

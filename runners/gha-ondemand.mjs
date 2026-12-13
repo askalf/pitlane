@@ -42,7 +42,10 @@
 // has (jobRecorder in pitlane-waits.mjs, once per job id): an install no delivery reaches still gets
 // the wait of each job a listing shows in progress. A job shorter than POLL_SEC could end between two
 // listings, so the dispatcher also reads its rows' cgroups every JOB_WATCH_MS and ticks when one takes
-// a job (busyUnits); a job that ends before any listing shows it in progress has no wait recorded.
+// a job (busyUnits). GitHub's listings show a started job some seconds after it starts, so the job a
+// repository row took is also looked for by its runner's registration, in the repository's newest
+// runs, until it is found, finished or not (unseenJobs, findUnseen): a job that ends before any
+// listing shows it in progress still gets its wait and its outcome.
 // How a job ended comes with its `completed` delivery. For a repository no delivery comes from, the
 // dispatcher asks GitHub for the jobs its rows have let go, one request a job (recordEnded), started
 // by a tick and never waited for by one.
@@ -75,7 +78,7 @@
 
 import { kickServer, makeWaker, startedJob } from './pitlane-kick.mjs';
 import { oomRowsFromKernel, oomWindow, outcomeOf, recordOutcome, withOomKill } from './pitlane-outcomes.mjs';
-import { jobRecorder, makePrivate, ownJobRecords, privateDir, readerGid, writePrivate } from './pitlane-waits.mjs';
+import { RECORD_KEEP_MS, jobRecorder, makePrivate, ownJobRecords, privateDir, readerGid, registrationOf, writePrivate } from './pitlane-waits.mjs';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -530,6 +533,21 @@ const HOOK_SECRET = env.HOOK_SECRET || '';
 const HOOK_PORT = /^\d{2,5}$/.test(String(env.HOOK_PORT ?? '')) ? Number(env.HOOK_PORT) : 7311;
 /** How often the rows' cgroups are read for a job start, until a delivery ends the watch (main). */
 const JOB_WATCH_MS = 1000;
+/** How long a job a row took is looked for before a search that does not find it gives it up (unseenJobs). */
+const UNSEEN_KEEP_MS = 600000;
+/** How long after a row took a job it is looked for every JOB_WATCH_MS, while the row holds it (unseenJobs). */
+const UNSEEN_SOON_MS = 30000;
+/**
+ * How long before a row was seen to take a job its run may last have changed on GitHub: the watch
+ * sees the worker up to JOB_WATCH_MS after the job started, and the two clocks differ.
+ */
+const UNSEEN_SLACK_MS = 60000;
+/**
+ * How many requests above the rate floor the search for those jobs stops asking, by what its own
+ * token has left: the ticks' listings share that token's hour, and the search must leave them
+ * theirs.
+ */
+const UNSEEN_RATE_MARGIN = 200;
 /** Where the units' cgroups are: the host's, or a stand-in for a test. */
 const CGROUP_ROOT = env.CGROUP_ROOT || '/sys/fs/cgroup';
 const MANIFEST = env.GHA_MANIFEST || '/etc/askalf/gha-runners.manifest';
@@ -639,7 +657,7 @@ let rateReset = 0;   // when the token's hour starts over, epoch ms
 const etags = new Map();
 const cache = new Map();
 /** A GET with If-None-Match: an unchanged answer (304) is served from the cache and costs no rate limit. */
-async function gh(path, tok, keep = true) {
+async function gh(path, tok, keep = true, counts = true) {
   const headers = { Authorization: `Bearer ${tok}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'askalf-gha-ondemand' };
   if (keep && etags.has(path)) headers['If-None-Match'] = etags.get(path);
   const res = await fetch(`https://api.github.com/${path}`, { headers, redirect: 'error', signal: AbortSignal.timeout(20000) });
@@ -648,8 +666,15 @@ async function gh(path, tok, keep = true) {
   const left = num('x-ratelimit-remaining');
   const reset = num('x-ratelimit-reset');
   if (left !== null && reset !== null) {
-    rateLeft = left;
-    rateReset = reset * 1000;
+    // A search's answer (counts false) is kept for its token alone: the balance the ticks stop at
+    // stays what a tick's or an outcome round's own request last heard.
+    if (counts) {
+      rateLeft = left;
+      rateReset = reset * 1000;
+    }
+    const t = Date.now();
+    for (const [k, b] of budgets) if (t >= b.reset) budgets.delete(k);
+    budgets.set(tok, { left, reset: reset * 1000 });
   }
   if (res.status === 304) return cache.get(path);
   if (!res.ok) throw Object.assign(new Error(`GitHub ${res.status} on ${path.split('?')[0]}`), { status: res.status });
@@ -663,6 +688,13 @@ async function gh(path, tok, keep = true) {
 }
 
 /** Whether the token's hour is under the floor now. Once the hour has started over, the next answer brings the new count. */
+/** What GitHub last said each token has left in its hour, and when that hour ends: token -> { left, reset }. */
+const budgets = new Map();
+/** Whether `tok` is within `margin` requests of the floor, by its own last answer in the hour that answer named. */
+function tokenNear(tok, margin) {
+  const b = budgets.get(tok);
+  return Boolean(b) && Date.now() < b.reset && b.left < rateFloor + margin;
+}
 function underFloor() {
   if (rateLeft < rateFloor && Date.now() >= rateReset) rateLeft = Infinity;
   return rateLeft < rateFloor;
@@ -672,12 +704,14 @@ function underFloor() {
  * Every page of a list (up to 10), each page a conditional request of its own. `onPage` gets each
  * page as it answers, before the next is asked for.
  */
-async function pages(path, key, tok, onPage = null) {
+async function pages(path, key, tok, onPage = null, { most = 10, keep = true, margin = 0 } = {}) {
   const all = [];
-  for (let page = 1; page <= 10; page += 1) {
+  for (let page = 1; page <= most; page += 1) {
     if (underFloor()) throw new RateFloorError(`GitHub rate limit at ${rateLeft} left (floor ${rateFloor}); this tick stops asking`);
-    const got = (await gh(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`, tok))?.[key] ?? [];
-    if (onPage) onPage(got);
+    if (margin && tokenNear(tok, margin)) throw new RateFloorError(`GitHub rate limit at ${budgets.get(tok).left} left for this token (floor ${rateFloor}, and ${margin} left to the ticks); the search stops asking`);
+    const got = (await gh(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`, tok, keep, !margin))?.[key] ?? [];
+    // A page handler that answers false has all it wanted: the pages after it are not asked for.
+    if (onPage && onPage(got) === false) return all.concat(got);
     all.push(...got);
     if (got.length < 100) break;
   }
@@ -711,6 +745,115 @@ export async function repoJobs(repo, tok, onStarted) {
 }
 
 /**
+ * The jobs this host's rows took that no listing has shown yet, by the runner registration that
+ * took each: a registration takes one job. GitHub's listings show a started job some seconds after
+ * it starts, so the listing of the tick its worker started can miss it, and a job shorter than that
+ * is finished before a listing shows it in progress. Each is looked for (findUnseen) until found.
+ *  - took(reg, { row, unit, repo }): the row's worker appeared under this registration.
+ *  - shown(reg): a listing or a search gave that registration's job; it is looked for no more.
+ *  - unwritten(reg): its job was given and its record could not be written. It is looked for
+ *    again, to write it then, and no search gives it up.
+ *  - pressing(held): the repositories, in lower case, to look in now and not at the next tick:
+ *    those with a job its row still holds under the registration it took it with (`held`: unit ->
+ *    registration, rowsThatTook), less than soonMs after it took it. A job found while it runs
+ *    has a record its own completed hook can read.
+ *  - sought(repo): what findUnseen looks for in that repository, named in any case: the
+ *    registrations, the earliest of their starts less slackMs, and `left()`, whether one of them
+ *    is still not shown. Null when it has none.
+ *  - searched(regs): a search for these registrations read all it had to and has ended. Returns,
+ *    and drops, the ones it did not give that were taken keepMs ago or more: given up. A search
+ *    that fails gives none up.
+ *  - settle(isCovered): drops the jobs of the repositories a delivery has come from, whose
+ *    deliveries bring them. Returns, and drops, the ones taken oldMs ago or more, searched or
+ *    not: no listing records a job that old (jobRecorder.listed).
+ * Kept in memory: a restart forgets them, and such a job then has no record. `now` is for tests.
+ * Exported for tests.
+ */
+export function unseenJobs({ keepMs = UNSEEN_KEEP_MS, soonMs = UNSEEN_SOON_MS, slackMs = UNSEEN_SLACK_MS, oldMs = RECORD_KEEP_MS, now = Date.now } = {}) {
+  /** registration id -> { row, unit, repo, at }, and `unwritten` once its job was given and not written */
+  const jobs = new Map();
+  const drop = (reg) => {
+    const j = jobs.get(reg);
+    jobs.delete(reg);
+    return { reg, ...j };
+  };
+  return {
+    took(reg, { row, unit, repo }) { jobs.set(reg, { row, unit, repo, at: now() }); },
+    shown(reg) { jobs.delete(reg); },
+    unwritten(reg) {
+      const j = jobs.get(reg);
+      if (j) j.unwritten = true;
+    },
+    pressing(held) {
+      const t = now();
+      return new Set([...jobs].filter(([reg, j]) => held.get(j.unit) === reg && t - j.at < soonMs).map(([, j]) => j.repo.toLowerCase()));
+    },
+    sought(repo) {
+      const mine = [...jobs].filter(([, j]) => j.repo.toLowerCase() === repo.toLowerCase());
+      const regs = new Set(mine.map(([reg]) => reg));
+      return mine.length ? { regs, since: Math.min(...mine.map(([, j]) => j.at)) - slackMs, left: () => [...regs].some((reg) => jobs.has(reg)) } : null;
+    },
+    searched(regs) {
+      const t = now();
+      return [...regs].filter((reg) => jobs.has(reg) && !jobs.get(reg).unwritten && t - jobs.get(reg).at >= keepMs).map(drop);
+    },
+    settle(isCovered) {
+      const t = now();
+      const old = [];
+      for (const [reg, j] of jobs) {
+        if (isCovered(j.repo)) jobs.delete(reg);
+        else if (t - j.at >= oldMs) old.push(drop(reg));
+      }
+      return old;
+    },
+  };
+}
+
+/**
+ * The timing (startedJob) of each job in one page of a run's jobs that one of the runner
+ * registrations in `regs` took, in progress or finished. Pure, exported for tests.
+ */
+export function tookJobs(repo, jobs, regs) {
+  const out = [];
+  for (const j of jobs) {
+    if (!regs.has(j.runner_id) || !['in_progress', 'completed'].includes(j.status)) continue;
+    const t = startedJob(repo, j);
+    if (t) out.push(t);
+  }
+  return out;
+}
+
+/**
+ * One search of a repository for the jobs its rows took that no listing has shown (`sought`, from
+ * unseenJobs.sought): its 100 newest runs in any state, and of each that is not finished, or
+ * finished since `sought.since`, the jobs of every attempt (the first 1000 of them), so a job is
+ * still found after its run was run again. Each page's jobs of those registrations go to
+ * `onFound`, and the search ends, between runs or pages, once none is left to find.
+ * `list(path, key, most, onPage)` asks GitHub page by page, and for no more pages once `onPage`
+ * answers false. A request that fails throws: the search then says nothing about the
+ * registrations it did not find. It runs apart from the tick's listing, whose queue and parking
+ * answer it cannot change. Exported for tests.
+ */
+export async function findUnseen(repo, sought, { list, onFound }) {
+  for (const run of await list(`repos/${repo}/actions/runs`, 'workflow_runs', 1)) {
+    if (!sought.left()) return;
+    if (run.status === 'completed' && !(Date.parse(run.updated_at) >= sought.since)) continue;
+    await list(`repos/${repo}/actions/runs/${run.id}/jobs?filter=all`, 'jobs', 10, (page) => {
+      onFound(tookJobs(repo, page, sought.regs));
+      return sought.left();
+    });
+  }
+}
+
+/**
+ * How findUnseen asks GitHub with `tok`: page by page, not kept in the dispatcher's cache, and
+ * not at all once that token's own last answer left it within UNSEEN_RATE_MARGIN requests of the
+ * rate floor (RateFloorError), which leaves that many to the ticks. What its answers say the token
+ * has left is kept for that token alone, and never as the balance the ticks stop at. Exported for tests.
+ */
+export const unseenList = (tok) => (path, key, most, onPage) => pages(path, key, tok, onPage, { most, keep: false, margin: UNSEEN_RATE_MARGIN });
+
+/**
  * Whose jobs a round of recordEnded may ask about, and with which token: each repository the
  * tick's listing answered for, under its name in lower case, with the manifest's spelling and its
  * owner's token. A repository whose listing failed is left out. A token that cannot see a private
@@ -731,6 +874,21 @@ export function oneAtATime(run, failed = () => {}) {
     if (running) return false;
     running = true;
     Promise.resolve().then(run).catch(failed).finally(() => { running = false; });
+    return true;
+  };
+}
+
+/**
+ * oneAtATime, apart for each key: starts `run(key, ...args)` unless the one it started last for
+ * that key has not ended, and returns whether it did. What it throws or rejects with goes to
+ * `failed`, with the key. Exported for tests.
+ */
+export function oneAtATimeEach(run, failed = () => {}) {
+  const running = new Set();
+  return (key, ...args) => {
+    if (running.has(key)) return false;
+    running.add(key);
+    Promise.resolve().then(() => run(key, ...args)).catch((err) => failed(err, key)).finally(() => { running.delete(key); });
     return true;
   };
 }
@@ -788,6 +946,28 @@ function unitState(unit) {
   const active = ['active', 'activating', 'deactivating', 'reloading'].includes(raw);
   const cg = /ControlGroup=(.+)/.exec(show)?.[1]?.trim();
   return { raw, active, busy: Boolean(active && cg) && holdsWorker(cg) };
+}
+
+/**
+ * Which of the watched `rows` took a job since the last sample. `busy` is the units that hold a
+ * worker now, `before` what each held at the last sample (unit -> registration, null when none is
+ * read; a unit with no worker then is not in it), and `regOf(name)` the registration a repository
+ * row holds now. A row took a job when its
+ * unit holds a worker it did not hold, or holds one under another registration: a registration
+ * takes one job, so a new one is a new job even when no sample saw the unit without a worker
+ * between the two. Returns `held`, for the next sample, and `took`: each row with its registration.
+ * Exported for tests.
+ */
+export function rowsThatTook(rows, busy, before, regOf) {
+  const held = new Map();
+  const took = [];
+  for (const r of rows) {
+    if (!busy.has(r.unit)) continue;
+    const reg = r.repo ? regOf(r.name) : null;
+    held.set(r.unit, reg);
+    if (before.get(r.unit) !== reg) took.push({ row: r.name, unit: r.unit, repo: r.repo, reg });
+  }
+  return { held, took };
 }
 
 /** The units, of those given, that hold a job now: one systemctl call for all of them (cgroupsOf). */
@@ -996,33 +1176,40 @@ async function main() {
   // The started jobs of one page of a run's jobs, recorded when that page answers. A write that
   // fails is said here and tried again at the job's next listing or delivery; the tick's starts and
   // parks go on.
+  // A job that was looked for (unseen) is found once its writes have gone through: one whose write
+  // failed is looked for again, written then, and not given up meanwhile.
+  const unseen = unseenJobs();
   const recordListed = (started) => {
     for (const t of recorder.listed(started)) {
-      try { recorder.record(t); } catch (err) { log(`job record for ${t.runner}: ${err?.message ?? err}`); }
+      try {
+        recorder.record(t);
+        unseen.shown(t.runnerId);
+      } catch (err) {
+        unseen.unwritten(t.runnerId);
+        log(`job record for ${t.runner}: ${err?.message ?? err}`);
+      }
     }
   };
   // With no delivery nothing says a row took a job, and a job shorter than the poll ends between two
   // listings with no record. A Runner.Worker appearing in a row's cgroup is that moment on the box:
-  // tick then, and the tick's listing carries the job's timing. A repository's rows are watched until
+  // tick then, and the tick's listing carries the job's timing. So is a worker under a registration
+  // the row did not hold at the last look (rowsThatTook). GitHub's listings show the job some
+  // seconds later, so a repository row's job is also kept by its registration (unseen) and looked
+  // for in the repository's newest runs (seek below): every JOB_WATCH_MS while the row holds
+  // it, then at each tick. A pool row's job is not kept: the row does not say which repository to
+  // look in. A repository's rows are watched until
   // a handler below takes a delivery from that repository (a self-hosted job queued, started or
   // finished): its deliveries then bring each job's timing. A pool row takes jobs of any of its
   // owner's repositories, so it is watched while one of them has had no delivery. A ping, or a hosted
   // runner's job, reaches no handler. The same holds for how a job ended: until that delivery, the
   // dispatcher asks GitHub for the jobs the repository's rows have let go (askEnded).
-  const watchUnits = () => {
-    const bare = new Set(last.rows.map((r) => r.repo).filter((repo) => repo && !isCovered(repo)));
-    return last.rows.filter((r) => (r.repo ? bare.has(r.repo) : [...bare].some((repo) => repo.toLowerCase().startsWith(`${r.pool.toLowerCase()}/`)))).map((r) => r.unit);
+  // The watch reads the manifest's rows as the tick that began last read them, before its listing:
+  // a row can take a job while the first listing after a start is still on its way.
+  let rowsNow = [];
+  const watchRows = () => {
+    const bare = new Set(rowsNow.map((r) => r.repo).filter((repo) => repo && !isCovered(repo)));
+    return rowsNow.filter((r) => (r.repo ? bare.has(r.repo) : [...bare].some((repo) => repo.toLowerCase().startsWith(`${r.pool.toLowerCase()}/`))));
   };
-  let busyBefore = new Set();
-  setInterval(() => {
-    let busy;
-    try {
-      const units = watchUnits();
-      busy = units.length ? busyUnits(units) : new Set();
-    } catch { return; /* the tick reads the same units and says so */ }
-    if ([...busy].some((u) => !busyBefore.has(u))) waker.kick();
-    busyBefore = busy;
-  }, JOB_WATCH_MS);
   log('watching each repository\'s rows for a job start, and asking GitHub how its jobs ended, until a delivery for a self-hosted job of that repository arrives');
   const delivered = (handle) => (x) => {
     if (typeof x?.repo === 'string' && !isCovered(x.repo)) {
@@ -1066,6 +1253,41 @@ async function main() {
     close: (id, at) => recorder.close(id, at),
     log,
   }), (err) => log(`asking how jobs ended: ${err?.message ?? err}`));
+  // The search for the jobs the rows took that no listing has shown (unseen), in each repository
+  // the last tick listed. A tick starts them all. The watch (below) starts only those of the
+  // repositories with a job its row still holds (`only`): a repository with no such job waits for
+  // the next tick. A search looks for every unseen job of its repository, whichever started it.
+  // Each repository has its own search: one that is running is not started again, and does not
+  // hold another repository's. It
+  // is apart from the round above: a job it finds finished is asked about by a later tick's
+  // round, which picks its jobs when that tick has just checked the repository access (askable).
+  // A search that fails is said and gives no job up; the next one looks again.
+  const seekIn = oneAtATimeEach(async (key, repo, tok, sought) => {
+    await findUnseen(repo, sought, { list: unseenList(tok), onFound: recordListed });
+    for (const j of unseen.searched(sought.regs)) log(`gave up on the job ${j.row} took under registration ${j.reg}: ${UNSEEN_KEEP_MS / 60000} min of searching ${repo}'s newest runs did not find it`);
+  }, (err, key) => log(`looking for the jobs the rows of ${key} took: ${err?.message ?? err}`));
+  const seek = (only = null) => {
+    for (const { repo, tok } of asking.toks.values()) {
+      if (only && !only.has(repo.toLowerCase())) continue;
+      const sought = isCovered(repo) || !tok ? null : unseen.sought(repo);
+      if (sought) seekIn(repo.toLowerCase(), repo, tok, sought);
+    }
+  };
+  // The watch (watchRows above): a tick when a row takes a job, and a search for a job still unseen.
+  let heldBefore = new Map();
+  setInterval(() => {
+    const rows = watchRows();
+    let busy;
+    try {
+      busy = rows.length ? busyUnits(rows.map((r) => r.unit)) : new Set();
+    } catch { return; /* the tick reads the same units and says so */ }
+    const { held, took } = rowsThatTook(rows, busy, heldBefore, (name) => registrationOf(JOBS, name));
+    for (const t of took) if (t.reg !== null) unseen.took(t.reg, t);
+    if (took.length) waker.kick();
+    const pressing = unseen.pressing(held);
+    if (pressing.size) seek(pressing);
+    heldBefore = held;
+  }, JOB_WATCH_MS);
   if (HOOK_SECRET) {
     // A kick names its job: the row that takes it is decided now, from the last tick's view and the
     // kicks since (kickPlan), and a stopped one starts now, so no job of a burst waits the listing.
@@ -1103,6 +1325,7 @@ async function main() {
     try {
       const manifest = readFileSync(MANIFEST, 'utf8');
       const rows = limitPool(managedRows(manifest), POOL_MAX);
+      rowsNow = rows;
       const repos = [...new Set(rows.map((r) => r.repo).filter(Boolean))];
       const toks = await tokensByOwner(repos, token());
       rateFloor = [...toks.values()].every((t) => t.source === 'app') ? APP_RATE_FLOOR : RATE_FLOOR;
@@ -1113,6 +1336,7 @@ async function main() {
       // Four at once: one repository's answer no longer waits on all the others', and the token's
       // rate floor is still checked before every request.
       const { queued, taken, failed, floor } = await collectJobs(repos, (repo) => repoJobs(repo, toks.get(repo.split('/')[0]).tok, recordListed), { concurrency: 4 });
+      for (const j of unseen.settle(isCovered)) log(`gave up on the job ${j.row} took under registration ${j.reg} in ${j.repo}: it was not recorded in ${RECORD_KEEP_MS / 3600000} h`);
       if (floor) {
         log(`${floor.message} (${failed.size} of ${repos.length} repositories not listed)`);
         note({ kind: 'floor', why: floor.message, repos: failed.size });
@@ -1203,6 +1427,7 @@ async function main() {
       }
       asking = { working, toks: askable(repos, failed, toks) };
       askEnded();
+      seek();
       const github = { left: Number.isFinite(rateLeft) ? rateLeft : null, resetAt: rateReset || null, floor: rateFloor, tokens: sources, failed: [...failed.keys()] };
       const done = { ...decided, park: park.filter((n) => !kept.has(n)), room: room.filter((n) => !kept.has(n)) };
       const watched = watchedRows(manifest).map((r) => ({ ...r, ...unitState(r.unit), held: heldNow.has(r.unit) }));
