@@ -29,7 +29,7 @@ jobs:
       matrix:
         language: [javascript-typescript, actions]
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
+      - uses: askalf/ci/actions/checkout-with-retry@041291c2272618aede0ff6de60acd9e572ad231d # main 2026-12-13, askalf/ci#308
         with:
           persist-credentials: false
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
