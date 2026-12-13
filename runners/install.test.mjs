@@ -73,6 +73,112 @@ test('install --root --config: the code, the units and the config at the paths t
   }
 });
 
+/** Two configs from the minimal one: in `a` app-exec-e1 runs and old-exec-e2 is retired; in `b` they have changed places. */
+function movedConfigs() {
+  const a = staged();
+  const b = staged();
+  cpSync(MINIMAL, a, { recursive: true });
+  cpSync(MINIMAL, b, { recursive: true });
+  writeFileSync(join(a, 'runners.retired'), 'old-exec-e2  2026-12-12  retired in a\n');
+  for (const f of ['runners.manifest', 'runners.cpu', 'runners.isolated']) writeFileSync(join(b, f), readFileSync(join(MINIMAL, f), 'utf8').replaceAll('app-exec-e1', 'old-exec-e2'));
+  // No newline at its end: put before the list the host had, its last line must not run into that list's first.
+  writeFileSync(join(b, 'runners.retired'), 'app-exec-e1  2026-12-12  retired in b');
+  return { a, b };
+}
+/** The row names in a manifest or a retired list, as the report reads them: the first word of each line that is no comment. */
+const rowNames = (text) => text.split('\n').filter((l) => !/^\s*(#|$)/.test(l)).map((l) => l.trim().split(/\s+/)[0]);
+/** A stand-in for mv on PATH: `body` runs for each call, with `real` the mv it stands in for. */
+function mvStandIn(body) {
+  const bin = staged();
+  const real = spawnSync('sh', ['-c', 'command -v mv'], { encoding: 'utf8' }).stdout.trim();
+  writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\nreal='${real}'\n${body}\n`, { mode: 0o755 });
+  return { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+}
+
+test('rows that change places between the manifest and the retired list are each in one of the two after every file put in place', { skip: POSIX_MODES ? false : 'bash and its stand-ins' }, () => {
+  const root = staged();
+  const { a, b } = movedConfigs();
+  assert.equal(run(['install', '--root', posix(root), '--config', posix(a)]).code, 0);
+  const manifest = at(root, 'etc/askalf/gha-runners.manifest');
+  const retired = at(root, 'etc/askalf/runners.retired');
+  // After each of the two files is put in place, the stand-in keeps what both hold at that moment.
+  const seen = join(staged(), 'seen');
+  const env = mvStandIn(`"$real" "$@" || exit $?
+case "\${@: -1}" in
+  '${posix(manifest)}'|'${posix(retired)}') { cat -- '${posix(manifest)}'; echo; cat -- '${posix(retired)}'; echo; echo ==; } >> '${posix(seen)}' ;;
+esac`);
+  const r = spawnSync('bash', [posix(SCRIPT), 'install', '--root', posix(root), '--config', posix(b)], { encoding: 'utf8', env });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const moments = readFileSync(seen, 'utf8').split('\n==\n').filter((m) => m.trim()).map(rowNames);
+  assert.equal(moments.length, 3, 'the list with both sets of rows, the manifest, the list as the config has it');
+  for (const [i, names] of moments.entries()) {
+    assert.ok(names.includes('app-exec-e1'), `the row being retired, after file ${i + 1}: ${names}`);
+    assert.ok(names.includes('old-exec-e2'), `the row brought back, after file ${i + 1}: ${names}`);
+  }
+  assert.equal(readFileSync(manifest, 'utf8'), readFileSync(join(b, 'runners.manifest'), 'utf8'));
+  assert.equal(readFileSync(retired, 'utf8'), readFileSync(join(b, 'runners.retired'), 'utf8'), 'the list ends as the config has it');
+  assert.deepEqual(r.stdout.split('\n').filter((l) => l.includes('runners.retired')), ['  changed  /etc/askalf/runners.retired'], 'put in place twice, said once');
+  assert.match(r.stdout, /\(4 changed\)/, 'the manifest, the two lists beside it and the retired list, counted once');
+});
+
+test('a retired list that is new or changed is said and counted once, whichever of its two puts wrote the last bytes', { skip: POSIX_MODES ? false : 'bash and its stand-ins' }, () => {
+  const root = staged();
+  const cfg = staged();
+  cpSync(MINIMAL, cfg, { recursive: true });
+  // The host's list has no line in it, so the list put in before the manifest is already the config's.
+  writeFileSync(join(cfg, 'runners.retired'), '');
+  assert.equal(run(['install', '--root', posix(root), '--config', posix(cfg)]).code, 0);
+  writeFileSync(join(cfg, 'runners.retired'), 'old-exec-e2  2026-12-12  the first row retired here\n');
+  const r = run(['install', '--root', posix(root), '--config', posix(cfg)]);
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.deepEqual(r.out.split('\n').filter((l) => l.includes('runners.retired')), ['  changed  /etc/askalf/runners.retired']);
+  assert.match(r.out, /config:\n {2}changed {2}\/etc\/askalf\/runners\.retired\n {2}\(1 changed\)/);
+  assert.equal(readFileSync(at(root, 'etc/askalf/runners.retired'), 'utf8'), 'old-exec-e2  2026-12-12  the first row retired here\n');
+});
+
+test('on a host with a manifest and no retired list yet, a row being retired is on the list before the manifest is replaced', { skip: POSIX_MODES ? false : 'bash and its stand-ins' }, () => {
+  const root = staged();
+  const { a, b } = movedConfigs();
+  assert.equal(run(['install', '--root', posix(root), '--config', posix(a)]).code, 0);
+  const manifest = at(root, 'etc/askalf/gha-runners.manifest');
+  const retired = at(root, 'etc/askalf/runners.retired');
+  rmSync(retired);
+  const seen = join(staged(), 'seen');
+  const env = mvStandIn(`"$real" "$@" || exit $?
+case "\${@: -1}" in
+  '${posix(manifest)}'|'${posix(retired)}') { cat -- '${posix(manifest)}'; echo; cat -- '${posix(retired)}'; echo; echo ==; } >> '${posix(seen)}' ;;
+esac`);
+  const r = spawnSync('bash', [posix(SCRIPT), 'install', '--root', posix(root), '--config', posix(b)], { encoding: 'utf8', env });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const moments = readFileSync(seen, 'utf8').split('\n==\n').filter((m) => m.trim()).map(rowNames);
+  assert.equal(moments.length, 3, 'the list, the manifest, and the list as the config has it (no newline at its end)');
+  assert.deepEqual(moments[0].sort(), ['app-exec-e1', 'app-exec-e1'], 'the list first: the row is on it and still in the manifest');
+  for (const [i, names] of moments.entries()) assert.ok(names.includes('app-exec-e1'), `the row being retired, after file ${i + 1}: ${names}`);
+  assert.deepEqual(r.stdout.split('\n').filter((l) => l.includes('runners.retired')), ['  new      /etc/askalf/runners.retired']);
+  assert.match(r.stdout, /\(4 changed\)/);
+  assert.equal(readFileSync(retired, 'utf8'), readFileSync(join(b, 'runners.retired'), 'utf8'));
+});
+
+test('an install that stops before the manifest is in place leaves both rows in the installed files, and the next install finishes', { skip: POSIX_MODES ? false : 'bash and its stand-ins' }, () => {
+  const root = staged();
+  const { a, b } = movedConfigs();
+  assert.equal(run(['install', '--root', posix(root), '--config', posix(a)]).code, 0);
+  const manifest = at(root, 'etc/askalf/gha-runners.manifest');
+  const retired = at(root, 'etc/askalf/runners.retired');
+  const env = mvStandIn(`case "\${@: -1}" in '${posix(manifest)}') exit 1 ;; esac
+exec "$real" "$@"`);
+  const r = spawnSync('bash', [posix(SCRIPT), 'install', '--root', posix(root), '--config', posix(b)], { encoding: 'utf8', env });
+  assert.notEqual(r.status, 0, 'the manifest could not be put in place');
+  assert.equal(readFileSync(manifest, 'utf8'), readFileSync(join(a, 'runners.manifest'), 'utf8'), 'the manifest is the old one');
+  const names = [...rowNames(readFileSync(manifest, 'utf8')), ...rowNames(readFileSync(retired, 'utf8'))];
+  assert.ok(names.includes('app-exec-e1') && names.includes('old-exec-e2'), `both rows are still in an installed file: ${names}`);
+  assert.deepEqual(rowNames(readFileSync(retired, 'utf8')).sort(), ['app-exec-e1', 'old-exec-e2'], 'the list holds the rows it had and the rows it gets, each on a line of its own');
+  assert.deepEqual(readdirSync(at(root, 'etc/askalf')).filter((f) => f.startsWith('.')), [], 'no temporary file left beside them');
+  assert.equal(run(['install', '--root', posix(root), '--config', posix(b)]).code, 0);
+  assert.equal(readFileSync(manifest, 'utf8'), readFileSync(join(b, 'runners.manifest'), 'utf8'));
+  assert.equal(readFileSync(retired, 'utf8'), readFileSync(join(b, 'runners.retired'), 'utf8'));
+});
+
 test('a second run changes nothing it already wrote: the same files say nothing, the settings and their secret are kept', () => {
   const root = staged();
   assert.equal(run(['install', '--root', posix(root), '--config', posix(MINIMAL)]).code, 0);

@@ -48,11 +48,20 @@ where each number comes from, what is left out, and how to check it.
 - Jobs that ran anywhere else, on GitHub-hosted runners or another self-hosted pool, are not in the
   numbers: only jobs one of these runners took. Membership is decided by name. Each row registers
   under its own name, so a job counts only when the runner GitHub names for it (`runner_name` in the
-  webhook) is one of the rows in this host's manifest, pool and persistent rows included
-  (`hostRowNames` and `ofHost` in [runners/pitlane-waits.mjs](../runners/pitlane-waits.mjs), applied
-  by `hostNumbers` in [runners/pitlane-supervisor.mjs](../runners/pitlane-supervisor.mjs)). The
+  webhook) is one of the rows in this host's manifest, pool and persistent rows included, or a row
+  this host retired (`runners.retired`), so a job a retired row took stays in the hour and day it ran
+  in (`reportRowNames` and `ofHost` in [runners/pitlane-waits.mjs](../runners/pitlane-waits.mjs),
+  applied by `hostNumbers` in [runners/pitlane-supervisor.mjs](../runners/pitlane-supervisor.mjs)). The
   self-hosted label alone is not enough: another self-hosted pool serving the same repositories
-  carries it too.
+  carries it too. Two things follow from matching the name alone. A name on `runners.retired` stays
+  this host's for as long as it is listed: a runner registered under it anywhere else, for a
+  repository whose jobs this host records, would be counted here, so a listed name is not used
+  again ([pools.md](pools.md), Retiring a row). And a row an install moves between the two files has
+  to be found in one of them throughout. `install.sh` puts the list in place twice: first holding
+  the rows it had and the rows it gets, then, after the manifest, as the config has it. The
+  supervisor reads the manifest, the list, and the manifest again (`readReportRowNames`). A row moving
+  either way is in one of those reads wherever they fall, and in one of the two files when an
+  install stops partway.
 - A job no runner took, such as one cancelled while it waited, has no runner name, so it is not
   counted either.
 - Nothing published names a repository, a runner or a single job; the totals are all there is.
