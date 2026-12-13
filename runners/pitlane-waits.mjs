@@ -218,13 +218,10 @@ export const regsDir = (jobsDir) => join(dirname(jobsDir), 'regs');
  * so no job can list the rows in it. Returns the path when it wrote the record, else null.
  */
 export function writeJobRecord(dir, rowsRoot, t) {
-  if (!ROW_NAME.test(String(t?.runner ?? '')) || !Number.isSafeInteger(t.runId) || !Number.isSafeInteger(t.runAttempt) || !Number.isFinite(t.waitMs) || !Number.isSafeInteger(t.runnerId)) return null;
-  let row;
-  try { row = lstatSync(join(rowsRoot, t.runner)); } catch { return null; }
-  if (!row.isDirectory()) return null;
-  let current;
-  try { current = readFileSync(join(regsDir(dir), t.runner), 'utf8'); } catch { return null; }
-  if (current !== `${t.runnerId}\n`) return null;
+  if (!Number.isSafeInteger(t?.runId) || !Number.isSafeInteger(t.runAttempt) || !Number.isFinite(t.waitMs) || !Number.isSafeInteger(t.runnerId)) return null;
+  const row = rowDir(rowsRoot, t.runner);
+  if (!row) return null;
+  if (!registered(dir, t.runner, t.runnerId)) return null;
   const file = join(dir, t.runner);
   let written = '';
   try { written = readFileSync(file, 'utf8'); } catch { /* no record yet */ }
@@ -245,6 +242,35 @@ export function writeJobRecord(dir, rowsRoot, t) {
   return file;
 }
 
+/** A row's instance directory on this host (its lstat), or null when the name is no row's here. */
+function rowDir(rowsRoot, runner) {
+  if (!ROW_NAME.test(String(runner ?? ''))) return null;
+  let row;
+  try { row = lstatSync(join(rowsRoot, runner)); } catch { return null; }
+  return row.isDirectory() ? row : null;
+}
+
+/** Whether the row's listener is still the registration `runnerId`: what its mint step left in regs/<row>. */
+function registered(dir, runner, runnerId) {
+  try { return readFileSync(join(regsDir(dir), runner), 'utf8') === `${runnerId}\n`; } catch { return false; }
+}
+
+/**
+ * The jobs in `file` (jobRecorder's `openFile`), each with every field it needs. No file reads as
+ * none, and so does one whose text is not a list; a file that is there and cannot be read throws.
+ */
+function readOpen(file) {
+  let text;
+  try { text = readFileSync(file, 'utf8'); } catch (err) {
+    if (err?.code === 'ENOENT') return [];
+    throw err;
+  }
+  let doc;
+  try { doc = JSON.parse(text); } catch { return []; }
+  if (!Array.isArray(doc)) return [];
+  return doc.filter((j) => Number.isSafeInteger(j?.id) && typeof j.repo === 'string' && ROW_NAME.test(String(j.runner ?? '')) && Number.isSafeInteger(j.runnerId) && Number.isFinite(j.startedAt));
+}
+
 /** How long a recorded job's id is kept: the 24 h the numbers cover (docs/method.md). */
 export const RECORD_KEEP_MS = 86400000;
 /** How often the kept ids are gone through for the ones past RECORD_KEEP_MS. */
@@ -261,12 +287,27 @@ const SWEEP_MS = 600000;
  *  - its row's record (writeJobRecord), which reads from the file whether it is still to write.
  * Ids are kept for keepMs. A delivery for a job older than that is recorded again, as it was before
  * ids were kept; listed() leaves a job that old alone, so a job in progress for longer than keepMs
- * gets no second entry from the listing. A timing with no job id gets an entry every time. `now` is
- * for tests.
+ * gets no second entry from the listing. A timing with no job id gets an entry every time.
+ *
+ * It also keeps the jobs whose outcome is still to ask for, in the repositories no delivery comes
+ * from (`asks(repo)`, docs/outcomes.md): each job it is shown on a row of this host that carries
+ * its id and its runner's registration, from its first sighting until close(). The set is written
+ * whole to `openFile` (root's alone, 0600) at each change and read back on start, so a restart
+ * keeps it; a write that fails is said through `log` and the set stays in memory. A file that is
+ * there and cannot be read on start is said too and never written by this process, so the jobs in
+ * it are there for the next start to read. ended() gives
+ * the ones to ask about; a closed job is not opened again by a listing that still shows it. A job
+ * that started more than keepMs ago is dropped, with no outcome: ended() and keeps() read its age
+ * at each call, not at the sweep. So is one whose repository `asks` no longer names: its
+ * deliveries bring the outcomes. `now` is for tests.
  */
-export function jobRecorder({ waits, jobs, rowsRoot, gid = readerGid(), now = Date.now, keepMs = RECORD_KEEP_MS }) {
+export function jobRecorder({ waits, jobs, rowsRoot, gid = readerGid(), now = Date.now, keepMs = RECORD_KEEP_MS, openFile = null, asks = () => true, log = () => {} }) {
   /** job id -> its start, for every job with a wait entry inside keepMs. */
   const known = new Map();
+  /** job id -> { repo, runner, runnerId, startedAt }: a job of a row here whose outcome is still to ask for. */
+  const open = new Map();
+  /** job id -> when it ended, for every job closed inside keepMs. */
+  const closed = new Map();
   /** "<repo> <runner> <start>" of the entries on start that carry no job id. */
   const legacy = new Set();
   const legacyKey = (repo, runner, at) => `${repo} ${runner} ${at}`;
@@ -277,13 +318,35 @@ export function jobRecorder({ waits, jobs, rowsRoot, gid = readerGid(), now = Da
     if (Number.isSafeInteger(e.job)) known.set(e.job, e.at);
     else legacy.add(legacyKey(e.repo, e.runner, e.at));
   }
+  let kept = Boolean(openFile);
+  if (openFile) {
+    try {
+      for (const { id, repo, runner, runnerId, startedAt } of readOpen(openFile)) {
+        if (startedAt > born - keepMs) open.set(id, { repo, runner, runnerId, startedAt });
+      }
+    } catch (err) {
+      kept = false;
+      log(`the jobs still to ask about were not read from ${openFile} (${err?.message ?? err}): the file is left as it is for the next start, and the jobs seen from here on are kept in memory only`);
+    }
+  }
+  const save = () => {
+    if (!kept) return;
+    try {
+      mkdirSync(dirname(openFile), { recursive: true, mode: 0o700 });
+      writePrivate(openFile, `${JSON.stringify([...open].map(([id, j]) => ({ id, ...j })))}\n`, null);
+    } catch (err) { log(`the jobs still to ask about were not written to ${openFile} (${err?.message ?? err}): a restart now would lose them`); }
+  };
   // Every id past keepMs, whatever order the jobs were seen in; at most once per SWEEP_MS, from
-  // either caller, so a host whose listings show no job still drops them.
+  // record(), listed() and ended(), so a host whose listings show no job still drops them.
   const sweep = () => {
     const t = now();
     if (t - swept < SWEEP_MS) return;
     swept = t;
     for (const [id, at] of known) if (at <= t - keepMs) known.delete(id);
+    let dropped = false;
+    for (const [id, j] of open) if (j.startedAt <= t - keepMs) dropped = open.delete(id);
+    if (dropped) save();
+    for (const [id, at] of closed) if (at <= t - keepMs) closed.delete(id);
     if (t - born >= keepMs) legacy.clear();
   };
   return {
@@ -299,12 +362,54 @@ export function jobRecorder({ waits, jobs, rowsRoot, gid = readerGid(), now = Da
         } catch (err) { errors.push(err); }
       }
       try { writeJobRecord(jobs, rowsRoot, t); } catch (err) { errors.push(err); }
+      if (Number.isSafeInteger(t.id) && Number.isSafeInteger(t.runnerId) && typeof t.repo === 'string' && asks(t.repo) && !open.has(t.id) && !closed.has(t.id) && rowDir(rowsRoot, t.runner)) {
+        open.set(t.id, { repo: t.repo, runner: t.runner, runnerId: t.runnerId, startedAt: t.startedAt });
+        save();
+      }
       if (errors.length) throw errors[0];
     },
     /** The jobs of a listing to record: each with an id that started less than keepMs ago. */
     listed(started) {
+      sweep();
       const old = now() - keepMs;
       return started.filter((t) => t.id !== null && t.startedAt > old);
+    },
+    /**
+     * The open jobs their row has let go: a row runs a job while its listener is still the
+     * registration that took it (regs/<row>) and holds a worker (`working(row)`: the row's cgroup
+     * as the tick read it, not what a listing said). Any other open job has ended, or its worker
+     * is not up yet; GitHub says which.
+     */
+    ended(working) {
+      sweep();
+      const out = [];
+      let dropped = false;
+      const old = now() - keepMs;
+      for (const [id, j] of open) {
+        if (!asks(j.repo) || j.startedAt <= old) { dropped = open.delete(id); continue; }
+        if (registered(jobs, j.runner, j.runnerId) && working(j.runner)) continue;
+        out.push({ id, ...j });
+      }
+      if (dropped) save();
+      return out;
+    },
+    /**
+     * Whether the job is still one to record an outcome for: open, and started less than keepMs
+     * ago. One past that is dropped here. A round of requests can take long; each answer is held
+     * to this before it is recorded.
+     */
+    keeps(id) {
+      const j = open.get(id);
+      if (!j) return false;
+      if (j.startedAt > now() - keepMs) return true;
+      open.delete(id);
+      save();
+      return false;
+    },
+    /** A job whose outcome is recorded, or that has none to record: it is not asked about again. */
+    close(id, at = now()) {
+      if (open.delete(id)) save();
+      closed.set(id, Number.isFinite(at) ? at : now());
     },
   };
 }

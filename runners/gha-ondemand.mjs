@@ -40,10 +40,15 @@
 // A started job's queue wait comes with its `in_progress` delivery. The listing carries the same two
 // times for every job it shows in progress, so each page of a run's jobs records the ones no delivery
 // has (jobRecorder in pitlane-waits.mjs, once per job id): an install no delivery reaches still gets
-// each job's wait. A job shorter than POLL_SEC would end between two listings, so the dispatcher also reads
-// its rows' cgroups every JOB_WATCH_MS and ticks when one takes a job (busyUnits). That watch ends at
-// the first delivery the dispatcher acts on: a self-hosted job queued, started or finished. A ping, or
-// a delivery for a job on a hosted runner, does not end it.
+// the wait of each job a listing shows in progress. A job shorter than POLL_SEC could end between two
+// listings, so the dispatcher also reads its rows' cgroups every JOB_WATCH_MS and ticks when one takes
+// a job (busyUnits); a job that ends before any listing shows it in progress has no wait recorded.
+// How a job ended comes with its `completed` delivery. For a repository no delivery comes from, the
+// dispatcher asks GitHub for the jobs its rows have let go, one request a job (recordEnded), started
+// by a tick and never waited for by one.
+// Both hold for a repository until the first delivery for a self-hosted job of it (queued, started
+// or finished): from then on its deliveries bring both. A ping, or a delivery for a job on a hosted
+// runner, changes nothing, and neither does a delivery from another repository.
 //
 // MODE=dry (the default) logs every start and park it would make and changes nothing. MODE=on acts.
 // WARM names rows kept running whatever the queue says (comma-separated).
@@ -69,7 +74,7 @@
 // a journal line, and a pool unit that ended failed would be visible nowhere.
 
 import { kickServer, makeWaker, startedJob } from './pitlane-kick.mjs';
-import { oomRowsFromKernel, oomWindow, recordOutcome, withOomKill } from './pitlane-outcomes.mjs';
+import { oomRowsFromKernel, oomWindow, outcomeOf, recordOutcome, withOomKill } from './pitlane-outcomes.mjs';
 import { jobRecorder, makePrivate, ownJobRecords, privateDir, readerGid, writePrivate } from './pitlane-waits.mjs';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -634,9 +639,9 @@ let rateReset = 0;   // when the token's hour starts over, epoch ms
 const etags = new Map();
 const cache = new Map();
 /** A GET with If-None-Match: an unchanged answer (304) is served from the cache and costs no rate limit. */
-async function gh(path, tok) {
+async function gh(path, tok, keep = true) {
   const headers = { Authorization: `Bearer ${tok}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'askalf-gha-ondemand' };
-  if (etags.has(path)) headers['If-None-Match'] = etags.get(path);
+  if (keep && etags.has(path)) headers['If-None-Match'] = etags.get(path);
   const res = await fetch(`https://api.github.com/${path}`, { headers, redirect: 'error', signal: AbortSignal.timeout(20000) });
   // Read only when present: an error or secondary-limit answer can omit them, and Number(null) is 0.
   const num = (h) => (/^\d{1,12}$/.test(res.headers.get(h) ?? '') ? Number(res.headers.get(h)) : null);
@@ -647,14 +652,20 @@ async function gh(path, tok) {
     rateReset = reset * 1000;
   }
   if (res.status === 304) return cache.get(path);
-  if (!res.ok) throw new Error(`GitHub ${res.status} on ${path.split('?')[0]}`);
+  if (!res.ok) throw Object.assign(new Error(`GitHub ${res.status} on ${path.split('?')[0]}`), { status: res.status });
   const json = await res.json();
   const tag = res.headers.get('etag');
-  if (tag) {
+  if (keep && tag) {
     etags.set(path, tag);
     cache.set(path, json);
   }
   return json;
+}
+
+/** Whether the token's hour is under the floor now. Once the hour has started over, the next answer brings the new count. */
+function underFloor() {
+  if (rateLeft < rateFloor && Date.now() >= rateReset) rateLeft = Infinity;
+  return rateLeft < rateFloor;
 }
 
 /**
@@ -664,9 +675,7 @@ async function gh(path, tok) {
 async function pages(path, key, tok, onPage = null) {
   const all = [];
   for (let page = 1; page <= 10; page += 1) {
-    // Once the hour has started over, the next answer brings the new count.
-    if (rateLeft < rateFloor && Date.now() >= rateReset) rateLeft = Infinity;
-    if (rateLeft < rateFloor) throw new RateFloorError(`GitHub rate limit at ${rateLeft} left (floor ${rateFloor}); this tick stops asking`);
+    if (underFloor()) throw new RateFloorError(`GitHub rate limit at ${rateLeft} left (floor ${rateFloor}); this tick stops asking`);
     const got = (await gh(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`, tok))?.[key] ?? [];
     if (onPage) onPage(got);
     all.push(...got);
@@ -699,6 +708,63 @@ export async function repoJobs(repo, tok, onStarted) {
     }
   }
   return { queued, taken };
+}
+
+/**
+ * Whose jobs a round of recordEnded may ask about, and with which token: each repository the
+ * tick's listing answered for, under its name in lower case, with the manifest's spelling and its
+ * owner's token. A repository whose listing failed is left out. A token that cannot see a private
+ * repository gets 404 for its listing and for a job in it, and a 404 for a job closes it as gone:
+ * its jobs wait for a tick whose listing answers. Exported for tests.
+ */
+export function askable(repos, failed, toks) {
+  return new Map(repos.filter((repo) => !failed.has(repo)).map((repo) => [repo.toLowerCase(), { repo, tok: toks.get(repo.split('/')[0])?.tok }]));
+}
+
+/**
+ * Starts `run()` unless the one it started last has not ended, and returns whether it did; the
+ * caller never waits for it. What `run` throws or rejects with goes to `failed`. Exported for tests.
+ */
+export function oneAtATime(run, failed = () => {}) {
+  let running = false;
+  return () => {
+    if (running) return false;
+    running = true;
+    Promise.resolve().then(run).catch(failed).finally(() => { running = false; });
+    return true;
+  };
+}
+
+/**
+ * The outcome of each job in `ended` (jobRecorder.ended: a job of this host's rows that its row has
+ * let go, in a repository no delivery comes from), one request after another. `ask(job)` gives the
+ * job as GitHub has it now, or null when it may not be asked about now. A job GitHub shows finished
+ * is recorded and closed, when `keeps(id)` holds before the request and still once the answer is in
+ * (jobRecorder.keeps: a round can outlast a job's 24 h). One it still shows running, one not asked about, one whose
+ * request or write fails, one answered with another job's id and one GitHub shows finished with no
+ * outcome to read (no completion time) stay open for the next round; one GitHub no longer has
+ * (404, 410) is closed with no outcome. Exported for tests.
+ */
+export async function recordEnded(ended, { ask, keeps, onOutcome, close, log }) {
+  for (const j of ended) {
+    try {
+      if (!keeps(j.id)) continue;
+      const got = await ask(j);
+      if (got?.status !== 'completed' || !keeps(j.id)) continue;
+      if (got.id !== j.id) throw new Error(`GitHub answered with job ${got.id}`);
+      const e = outcomeOf(j.repo, got);
+      if (!e) throw new Error('GitHub shows it finished with no outcome to read');
+      onOutcome(e);
+      close(j.id, e.at);
+    } catch (err) {
+      if (err?.status === 404 || err?.status === 410) {
+        close(j.id);
+        log(`job ${j.id} in ${j.repo} is gone from GitHub: no outcome for it`);
+      } else {
+        log(`outcome of job ${j.id} in ${j.repo}: ${err?.message ?? err}`);
+      }
+    }
+  }
 }
 
 const systemctl = (...a) => execFileSync('systemctl', a, { encoding: 'utf8' });
@@ -852,6 +918,8 @@ const JOBS = join(env.PITLANE_DIR || '/run/askalf/pitlane', 'jobs');
 const ROWS_ROOT = env.GHA_ROOT || '/srv/gha';
 /** Finished jobs, one file per day: on disk, not in /run, so the record outlives a reboot. */
 const OUTCOMES = env.PITLANE_STATE_DIR || '/var/lib/askalf/pitlane';
+// The jobs whose outcome is still to ask for (jobRecorder), beside the outcomes and root's alone like them.
+const OPEN_JOBS = join(OUTCOMES, 'open-jobs.json');
 /** The reader group of the files a state-file reader needs (readerGid); the outcomes and park marks have none. */
 const READ_GID = readerGid();
 function beat() {
@@ -918,7 +986,13 @@ async function main() {
   const note = (e) => { events = recent(events, e, Date.now()); };
   const knobs = { pollSec: POLL_SEC, idleMin: IDLE_MIN, execCap: EXEC_CAP, redlineCap: REDLINE_CAP, poolMax: POOL_MAX, warm: WARM };
   // One record per job, whichever shows it: its in_progress delivery, or a listing (jobRecorder).
-  const recorder = jobRecorder({ waits: WAITS, jobs: JOBS, rowsRoot: ROWS_ROOT, gid: READ_GID });
+  // The repositories a delivery for a self-hosted job has come from since this start: their
+  // deliveries bring each job's timing and outcome. Every other repository has only the listing.
+  // GitHub takes a repository's name in any case, and a delivery spells it GitHub's way, which need
+  // not be the manifest's: the set holds the names in lower case.
+  const covered = new Set();
+  const isCovered = (repo) => covered.has(String(repo).toLowerCase());
+  const recorder = jobRecorder({ waits: WAITS, jobs: JOBS, rowsRoot: ROWS_ROOT, gid: READ_GID, openFile: OPEN_JOBS, asks: (repo) => !isCovered(repo), log });
   // The started jobs of one page of a run's jobs, recorded when that page answers. A write that
   // fails is said here and tried again at the job's next listing or delivery; the tick's starts and
   // parks go on.
@@ -929,43 +1003,70 @@ async function main() {
   };
   // With no delivery nothing says a row took a job, and a job shorter than the poll ends between two
   // listings with no record. A Runner.Worker appearing in a row's cgroup is that moment on the box:
-  // tick then, and the tick's listing carries the job's timing. The watch ends at the first delivery a
-  // handler below takes (a self-hosted job queued, started or finished): where those arrive, each
-  // job's in_progress delivery brings its timing. A ping, or a hosted runner's job, reaches no handler.
+  // tick then, and the tick's listing carries the job's timing. A repository's rows are watched until
+  // a handler below takes a delivery from that repository (a self-hosted job queued, started or
+  // finished): its deliveries then bring each job's timing. A pool row takes jobs of any of its
+  // owner's repositories, so it is watched while one of them has had no delivery. A ping, or a hosted
+  // runner's job, reaches no handler. The same holds for how a job ended: until that delivery, the
+  // dispatcher asks GitHub for the jobs the repository's rows have let go (askEnded).
+  const watchUnits = () => {
+    const bare = new Set(last.rows.map((r) => r.repo).filter((repo) => repo && !isCovered(repo)));
+    return last.rows.filter((r) => (r.repo ? bare.has(r.repo) : [...bare].some((repo) => repo.toLowerCase().startsWith(`${r.pool.toLowerCase()}/`)))).map((r) => r.unit);
+  };
   let busyBefore = new Set();
-  let watch = setInterval(() => {
+  setInterval(() => {
     let busy;
-    try { busy = busyUnits(last.rows.map((r) => r.unit)); } catch { return; /* the tick reads the same units and says so */ }
+    try {
+      const units = watchUnits();
+      busy = units.length ? busyUnits(units) : new Set();
+    } catch { return; /* the tick reads the same units and says so */ }
     if ([...busy].some((u) => !busyBefore.has(u))) waker.kick();
     busyBefore = busy;
   }, JOB_WATCH_MS);
-  log('watching the rows for a job start until a delivery for a self-hosted job arrives');
+  log('watching each repository\'s rows for a job start, and asking GitHub how its jobs ended, until a delivery for a self-hosted job of that repository arrives');
   const delivered = (handle) => (x) => {
-    if (watch) {
-      clearInterval(watch);
-      watch = null;
-      log('a delivery for a self-hosted job arrived: the watch on the rows ends');
+    if (typeof x?.repo === 'string' && !isCovered(x.repo)) {
+      covered.add(x.repo.toLowerCase());
+      log(`a delivery for a self-hosted job in ${x.repo} arrived: its deliveries bring its jobs' timing and outcomes from here on`);
     }
     return handle(x);
   };
+  // A job that failed with no failed step reads as a lost runner; the kernel log says whether its row
+  // was OOM-killed while that job ran (oomWindow: its own run, or no read at all when the run's times
+  // are not known). Read only for those jobs, bounded, and a read that fails keeps the class.
+  const killedDuring = (e) => {
+    const w = oomWindow(e);
+    if (!w) return new Set();
+    // journalctl takes whole seconds; the lines carry their own timestamps (short-unix) and
+    // oomRowsFromKernel keeps only those inside the window.
+    const since = `@${Math.floor(w[0] / 1000)}`, until = `@${Math.ceil(w[1] / 1000)}`;
+    try {
+      return oomRowsFromKernel(execFileSync('journalctl', ['-k', '-q', '--no-pager', '-o', 'short-unix', '--since', since, '--until', until], { encoding: 'utf8', timeout: 5000 }), w);
+    } catch { return new Set(); }
+  };
+  const onOutcome = (e) => {
+    recordOutcome(OUTCOMES, e?.class === 'runner-lost-suspect' ? withOomKill(e, killedDuring(e)) : e);
+    if (held > 0) waker.kick();
+  };
+  // How each job ended in the repositories no delivery comes from. A tick starts a round and goes
+  // on: a round is one request after another, and GitHub answering slowly must not hold the next
+  // tick's starts. Each request reads what the last tick left: the rows with a worker in their
+  // cgroup, and the token of each repository the manifest names and that tick listed (askable). A job's repository came from a
+  // file, spelled as the manifest spelled it then: it is asked about under the manifest's spelling
+  // now, in any case, and not at all when the manifest no longer names it.
+  // A repository a delivery has come from since the round began is not asked about.
+  let asking = { working: new Set(), toks: new Map() };
+  const askEnded = oneAtATime(() => recordEnded(recorder.ended((name) => asking.working.has(name)), {
+    ask: (j) => {
+      const named = isCovered(j.repo) ? null : asking.toks.get(j.repo.toLowerCase());
+      return named?.tok && !underFloor() ? gh(`repos/${named.repo}/actions/jobs/${j.id}`, named.tok, false) : null;
+    },
+    keeps: (id) => recorder.keeps(id),
+    onOutcome,
+    close: (id, at) => recorder.close(id, at),
+    log,
+  }), (err) => log(`asking how jobs ended: ${err?.message ?? err}`));
   if (HOOK_SECRET) {
-    // A job that failed with no failed step reads as a lost runner; the kernel log says whether its row
-    // was OOM-killed while that job ran (oomWindow: its own run, or no read at all when the run's times
-    // are not known). Read only for those jobs, bounded, and a read that fails keeps the class.
-    const killedDuring = (e) => {
-      const w = oomWindow(e);
-      if (!w) return new Set();
-      // journalctl takes whole seconds; the lines carry their own timestamps (short-unix) and
-      // oomRowsFromKernel keeps only those inside the window.
-      const since = `@${Math.floor(w[0] / 1000)}`, until = `@${Math.ceil(w[1] / 1000)}`;
-      try {
-        return oomRowsFromKernel(execFileSync('journalctl', ['-k', '-q', '--no-pager', '-o', 'short-unix', '--since', since, '--until', until], { encoding: 'utf8', timeout: 5000 }), w);
-      } catch { return new Set(); }
-    };
-    const onOutcome = (e) => {
-      recordOutcome(OUTCOMES, e?.class === 'runner-lost-suspect' ? withOomKill(e, killedDuring(e)) : e);
-      if (held > 0) waker.kick();
-    };
     // A kick names its job: the row that takes it is decided now, from the last tick's view and the
     // kicks since (kickPlan), and a stopped one starts now, so no job of a burst waits the listing.
     // A delivery GitHub sends again counts once until the next tick.
@@ -1026,8 +1127,11 @@ async function main() {
       const now = Date.now();
       const state = {};
       const heldNow = heldUnits();
+      // The rows with a worker in their cgroup now, before a listing's word is added to `busy`.
+      const working = new Set();
       for (const r of rows) {
         const s = unitState(r.unit);
+        if (s.busy) working.add(r.name);
         if (taken.has(r.name)) s.busy = true;
         const since = idleClock(idleSince.get(r.name) ?? null, s, now);
         if (since === null) idleSince.delete(r.name); else idleSince.set(r.name, since);
@@ -1097,6 +1201,8 @@ async function main() {
           idleSince.set(name, Number.POSITIVE_INFINITY);
         }
       }
+      asking = { working, toks: askable(repos, failed, toks) };
+      askEnded();
       const github = { left: Number.isFinite(rateLeft) ? rateLeft : null, resetAt: rateReset || null, floor: rateFloor, tokens: sources, failed: [...failed.keys()] };
       const done = { ...decided, park: park.filter((n) => !kept.has(n)), room: room.filter((n) => !kept.has(n)) };
       const watched = watchedRows(manifest).map((r) => ({ ...r, ...unitState(r.unit), held: heldNow.has(r.unit) }));

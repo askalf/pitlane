@@ -18,10 +18,12 @@ where each number comes from, what is left out, and how to check it.
   seconds, so every wait is a whole number of seconds.
 - **Run.** When the job finishes, the `workflow_job` webhook with `action: completed` gives its
   `completed_at`; run time is that minus `started_at`. It includes the runner's wrap-up after the last
-  step ([docs/run-time.md](run-time.md)). The supervisor keeps one line per finished job
-  ([docs/outcomes.md](outcomes.md)), and a job delivered twice counts once.
+  step ([docs/run-time.md](run-time.md)). For a repository no delivery comes from, the dispatcher
+  asks GitHub for each job of its own rows once the row has let the job go, and the job as the API
+  returns it gives the same times. The dispatcher keeps one line per finished job
+  ([docs/outcomes.md](outcomes.md)), and a job recorded twice counts once.
 - **Queued to done.** One job's wait plus its run, for the jobs where both are known.
-- **Runner-suspected failures.** Each finished job is classed from its delivery: a job that
+- **Runner-suspected failures.** Each finished job is classed from its job object: a job that
   failed with no failing step (`runner-lost-suspect`) or whose setup failed (`setup-failed`) is
   counted against the runner. One class also reads the host's kernel log: a job that failed with no
   failing step while the kernel OOM-killed its runner is `oom-killed`, the job's own memory, and is

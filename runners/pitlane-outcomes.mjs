@@ -1,9 +1,11 @@
 // Job outcome record: one line per finished self-hosted job, from the workflow_job `completed`
-// delivery, so it costs no GitHub requests. It is kept on disk in one file per UTC day, so a window of
-// weeks can be read back; the queue-wait record in pitlane-waits.mjs lives in /run and is gone at reboot.
+// delivery, which costs no GitHub request. For a repository no delivery comes from, the dispatcher
+// asks GitHub for each job of its own rows once the row has let the job go (docs/outcomes.md). It is kept on
+// disk in one file per UTC day, so a window of weeks can be read back; the queue-wait record in
+// pitlane-waits.mjs lives in /run and is gone at reboot.
 //
 // What it answers: of the jobs the runners took, how many ended in a way that points at the runner and
-// not at the workflow. The class is read from the delivery alone, so it is a suspicion, not proof:
+// not at the workflow. The class is read from the job object alone, so it is a suspicion, not proof:
 //   success, skipped        as reported
 //   cancelled-queued        cancelled before any runner took it
 //   cancelled, timed-out    the job's own cancellation or time limit
@@ -50,16 +52,12 @@ export function classifyJob(j) {
 }
 
 /**
- * One finished self-hosted job from a `completed` delivery, or null for any other delivery, a job that
- * is not self-hosted, or one without an id, repository or completion time. Exported for tests.
+ * One finished self-hosted job from its job object: the `workflow_job` of a `completed` delivery, or
+ * the job as the API returns it once its status is `completed` (the two have the same fields). null
+ * for a job that is not self-hosted, or one without an id, repository or completion time.
  */
-export function jobOutcome(event, body) {
-  if (event !== 'workflow_job') return null;
-  let p;
-  try { p = JSON.parse(body); } catch { return null; }
-  const j = p?.workflow_job;
-  if (p?.action !== 'completed' || !Array.isArray(j?.labels) || !j.labels.includes('self-hosted')) return null;
-  const repo = p?.repository?.full_name;
+export function outcomeOf(repo, j) {
+  if (!Array.isArray(j?.labels) || !j.labels.includes('self-hosted')) return null;
   const completed = parseTime(j.completed_at);
   if (typeof repo !== 'string' || !Number.isFinite(j.id) || !Number.isFinite(completed)) return null;
   const runner = plainText(j.runner_name);
@@ -82,6 +80,15 @@ export function jobOutcome(event, body) {
       .slice(0, 4).map((s) => `${plainText(s.name).slice(0, 60)}:${s.conclusion}`);
   }
   return e;
+}
+
+/** One finished self-hosted job from a `completed` delivery (outcomeOf), or null for any other delivery. Exported for tests. */
+export function jobOutcome(event, body) {
+  if (event !== 'workflow_job') return null;
+  let p;
+  try { p = JSON.parse(body); } catch { return null; }
+  if (p?.action !== 'completed') return null;
+  return outcomeOf(p?.repository?.full_name, p?.workflow_job);
 }
 
 /**

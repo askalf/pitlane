@@ -258,6 +258,165 @@ test('jobRecorder: a listing records a job with an id that started inside the da
   assert.equal(readWaits(d.waits).length, 3, 'its id went: a delivery sent again a day on gets an entry, as before ids were kept');
 });
 
+/** A recorder that keeps the jobs still to ask about in a file, as the dispatcher's does. */
+function askingDirs() {
+  const d = recorderDirs();
+  const openFile = join(d.base, 'state', 'open-jobs.json');
+  const lines = [];
+  const make = (o = {}) => jobRecorder({ waits: d.waits, jobs: d.dir, rowsRoot: d.rows, gid: null, now: () => d.clock.now, openFile, log: (l) => lines.push(l), ...o });
+  return { ...d, openFile, lines, make, onDisk: () => JSON.parse(readFileSync(openFile, 'utf8')) };
+}
+const gone = () => false;
+
+test('jobRecorder: a job recorded on a row of this host is asked about once its row has let it go, and not again once closed', () => {
+  const d = askingDirs();
+  const rec = d.make();
+  const a = seenJob(71, 5);
+  rec.record(a);
+  // The row still runs it: its listener is the registration that took it, and holds a worker.
+  assert.deepEqual(rec.ended(() => true), []);
+  // The worker is gone, under the same registration.
+  assert.deepEqual(rec.ended((row) => row !== 'r1'), [{ id: 71, repo: 'o/r', runner: 'r1', runnerId: 501, startedAt: a.startedAt }]);
+  // The row's next listener holds a job: a worker, under another registration.
+  minted(d.dir, 'r1', 502);
+  assert.deepEqual(rec.ended(() => true).map((j) => j.id), [71]);
+  // Asked about until it is closed; a listing that still shows it does not open it again.
+  rec.close(71);
+  assert.deepEqual(rec.ended(gone), []);
+  rec.record(a);
+  assert.deepEqual(rec.ended(gone), []);
+  // Never asked about: a job on a runner that is no row here, one with no id, one with no registration.
+  rec.record(seenJob(72, 4, { runner: 'elsewhere-7' }));
+  rec.record(seenJob(null, 3));
+  rec.record(seenJob(73, 2, { runnerId: null }));
+  assert.deepEqual(rec.ended(gone), []);
+  assert.deepEqual(d.lines, []);
+});
+
+test('jobRecorder: the jobs still to ask about are on disk at each change, root\'s alone, and a restart reads them back: an open job is still asked about, a closed one is not', () => {
+  const d = askingDirs();
+  const first = d.make();
+  first.record(seenJob(71, 9));
+  first.record(seenJob(72, 5));
+  assert.deepEqual(d.onDisk().map((j) => j.id), [71, 72]);
+  if (POSIX) assert.equal(statSync(d.openFile).mode & 0o777, 0o600);
+  // 71 has its outcome; 72 is gone from GitHub. Both are closed the same way.
+  first.close(71);
+  assert.deepEqual(d.onDisk(), [{ id: 72, repo: 'o/r', runner: 'r1', runnerId: 501, startedAt: seenJob(72, 5).startedAt }]);
+  assert.deepEqual(d.make().ended(gone).map((j) => j.id), [72]);
+  first.close(72);
+  assert.deepEqual(d.onDisk(), []);
+  assert.deepEqual(d.make().ended(gone), []);
+});
+
+test('jobRecorder: a job whose wait an older dispatcher recorded is opened at its next listing, with no second wait entry, and is still asked about after another restart', () => {
+  const d = askingDirs();
+  // The dispatcher from before the jobs were kept: the wait entry and the row record, nothing else.
+  jobRecorder({ waits: d.waits, jobs: d.dir, rowsRoot: d.rows, gid: null, now: () => d.clock.now }).record(seenJob(71, 9));
+  assert.equal(existsSync(d.openFile), false);
+  const upgraded = d.make();
+  assert.deepEqual(upgraded.ended(gone), []);
+  for (const t of upgraded.listed([seenJob(71, 9)])) upgraded.record(t);
+  assert.equal(readWaits(d.waits).length, 1);
+  // The job ends and leaves the listing; the dispatcher restarts before it has asked.
+  assert.deepEqual(d.make().ended(gone).map((j) => j.id), [71]);
+});
+
+test('jobRecorder: a file that is damaged, or holds a job without every field, reads as none of those jobs; one that started a day ago is not read back', () => {
+  const d = askingDirs();
+  mkdirSync(join(d.base, 'state'), { recursive: true });
+  writeFileSync(d.openFile, '{"not":"a list"');
+  assert.deepEqual(d.make().ended(gone), []);
+  const at = seenJob(71, 9).startedAt;
+  writeFileSync(d.openFile, JSON.stringify([
+    { id: 71, repo: 'o/r', runner: 'r1', runnerId: 501, startedAt: at },
+    { id: 72, repo: 'o/r', runner: '../r1', runnerId: 501, startedAt: at },
+    { id: 73, repo: 7, runner: 'r1', runnerId: 501, startedAt: at },
+    { id: 74, repo: 'o/r', runner: 'r1', startedAt: at },
+    { id: 75, repo: 'o/r', runner: 'r1', runnerId: 501, startedAt: at - RECORD_KEEP_MS },
+    null,
+  ]));
+  assert.deepEqual(d.make().ended(gone).map((j) => j.id), [71]);
+});
+
+test('jobRecorder: a file that is there and cannot be read on start is said and left as it is: the jobs seen from then on are asked about and never written over it, and the next start reads it', { skip: !POSIX || process.getuid() === 0 ? 'needs a file its owner cannot read' : false }, () => {
+  const d = askingDirs();
+  d.make().record(seenJob(71, 9));
+  chmodSync(d.openFile, 0o000);
+  const rec = d.make();
+  assert.equal(d.lines.length, 1);
+  assert.match(d.lines[0], /the jobs still to ask about were not read from .*open-jobs\.json \(.*EACCES.*\): the file is left as it is for the next start/);
+  rec.record(seenJob(72, 5));
+  assert.deepEqual(rec.ended(gone).map((j) => j.id), [72]);
+  rec.close(72);
+  chmodSync(d.openFile, 0o600);
+  assert.deepEqual(d.onDisk().map((j) => j.id), [71]);
+  assert.deepEqual(d.make().ended(gone).map((j) => j.id), [71]);
+  assert.equal(d.lines.length, 1);
+});
+
+test('jobRecorder: a write of the jobs still to ask about that fails is said, and the job is asked about all the same', () => {
+  const d = askingDirs();
+  // The file cannot be replaced: a directory is where its temp file goes.
+  mkdirSync(`${d.openFile}.tmp`, { recursive: true });
+  const rec = d.make();
+  rec.record(seenJob(71, 5));
+  assert.equal(d.lines.length, 1);
+  assert.match(d.lines[0], /the jobs still to ask about were not written to .*open-jobs\.json \(.+\): a restart now would lose them/);
+  assert.deepEqual(rec.ended(gone).map((j) => j.id), [71]);
+});
+
+test('jobRecorder: a repository whose deliveries arrive is not asked about from then on, and the jobs kept for it are dropped, on disk too', () => {
+  const d = askingDirs();
+  const covered = new Set();
+  const rec = d.make({ asks: (repo) => !covered.has(repo) });
+  rec.record(seenJob(71, 5));
+  rec.record(seenJob(72, 4, { repo: 'o/other' }));
+  covered.add('o/r');
+  assert.deepEqual(rec.ended(gone).map((j) => j.id), [72]);
+  assert.deepEqual(d.onDisk().map((j) => j.id), [72]);
+  rec.record(seenJob(74, 3));
+  // Asked again, the repository has neither job: one was dropped, the other never kept.
+  covered.clear();
+  assert.deepEqual(rec.ended(gone).map((j) => j.id), [72]);
+});
+
+test('jobRecorder: a job that passes 24 h between two sweeps is not asked about, and an answer that comes after its 24 h is not kept for it', () => {
+  const d = askingDirs();
+  const day = RECORD_KEEP_MS / 1000;
+  // Two jobs a minute short of a day old when the dispatcher starts; the sweep ran at the start.
+  d.make().record(seenJob(71, day - 60));
+  d.make().record(seenJob(72, day - 60));
+  const rec = d.make();
+  assert.deepEqual(rec.ended(() => true), []);
+  assert.deepEqual(rec.ended(gone).map((j) => j.id), [71, 72]);
+  assert.equal(rec.keeps(71), true);
+  // Two minutes on, well inside the ten between sweeps: both are a day old.
+  d.clock.now += 120000;
+  assert.equal(rec.keeps(71), false);
+  assert.deepEqual(d.onDisk().map((j) => j.id), [72]);
+  assert.deepEqual(rec.ended(gone), []);
+  assert.deepEqual(d.onDisk(), []);
+  // A job that is not open is not kept either.
+  assert.equal(rec.keeps(73), false);
+});
+
+test('jobRecorder: a listing alone drops what is a day old: the id, and the job still to ask about, on disk too', () => {
+  const d = askingDirs();
+  const rec = d.make();
+  const a = seenJob(71, 5);
+  rec.record(a);
+  const t0 = d.clock.now;
+  d.clock.now = t0 + RECORD_KEEP_MS + 600000;
+  assert.deepEqual(rec.listed([a]), []);
+  assert.deepEqual(d.onDisk(), []);
+  // Back before that sweep, so no call below can run another.
+  d.clock.now = t0;
+  assert.deepEqual(rec.ended(gone), []);
+  rec.record(a);
+  assert.equal(readWaits(d.waits).length, 2);
+});
+
 test('ownJobRecords gives a record its row group and mode again, root-only for a row that is gone, and leaves a write in progress alone', () => {
   const { dir, rows } = jobDirs();
   mkdirSync(join(rows, 'r2'), { recursive: true });

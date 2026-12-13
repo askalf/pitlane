@@ -33,13 +33,14 @@ appends one line to the job's step summary:
   not replace the current one's record. A job that ends before either source has shown it started
   leaves the clause out, and so does a job whose registration was minted before the mint step left
   the file.
-- **With no webhook.** An install no delivery reaches has only the listing, read every `POLL_SEC`,
-  and a job shorter than that could end between two listings. So the dispatcher reads its rows'
-  cgroups once a second and ticks when a row takes a job (no sooner than 2 s after its last tick
-  began). That watch ends, for the life of the process, at the first delivery the dispatcher acts
-  on: a self-hosted job queued, started or finished. A ping does not end it, and neither does a
-  delivery for a job on a hosted runner. An install whose webhook covers only some of its
-  repositories gets the line on a short job of the others only when a listing falls inside the job.
+- **With no webhook.** A repository no delivery comes from has only the listing, read every
+  `POLL_SEC`, and a job shorter than that could end between two listings. So the dispatcher reads
+  the cgroups of that repository's rows once a second and ticks when one takes a job (no sooner
+  than 2 s after its last tick began). A job that ends before a listing shows it in progress still
+  has no wait. A repository's rows are watched until the first delivery the dispatcher acts on for
+  a self-hosted job of that repository (queued, started or finished), counted since the dispatcher
+  started; a pool row is watched while any repository of its owner has had none. A ping changes
+  nothing, and neither does a delivery for a job on a hosted runner or from another repository.
 - **The last 24 h.** `public/summary.txt`, which the supervisor rewrites every tick. One older than
   10 minutes is a stopped supervisor's, and the hook leaves it out.
 - **Never fails the job.** The runner fails a job whose hook fails, so the hook always exits 0 and
