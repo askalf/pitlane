@@ -749,8 +749,10 @@ export async function repoJobs(repo, tok, onStarted) {
  * took each: a registration takes one job. GitHub's listings show a started job some seconds after
  * it starts, so the listing of the tick its worker started can miss it, and a job shorter than that
  * is finished before a listing shows it in progress. Each is looked for (findUnseen) until found.
- *  - took(reg, { row, unit, repo }): the row's worker appeared under this registration.
+ *  - took(reg, { row, unit, repo }): the row's worker appeared under this registration. A job
+ *    already shown is not looked for: a listing can show a job before the watch sees its worker.
  *  - shown(reg): a listing or a search gave that registration's job; it is looked for no more.
+ *    One shown with nothing looked for is remembered for keepMs, for the took() that may follow.
  *  - unwritten(reg): its job was given and its record could not be written. It is looked for
  *    again, to write it then, and no search gives it up.
  *  - pressing(held): the repositories, in lower case, to look in now and not at the next tick:
@@ -765,21 +767,28 @@ export async function repoJobs(repo, tok, onStarted) {
  *    that fails gives none up.
  *  - settle(isCovered): drops the jobs of the repositories a delivery has come from, whose
  *    deliveries bring them. Returns, and drops, the ones taken oldMs ago or more, searched or
- *    not: no listing records a job that old (jobRecorder.listed).
+ *    not: no listing records a job that old (jobRecorder.listed). Forgets the registrations
+ *    shown keepMs ago or more.
  * Kept in memory: a restart forgets them, and such a job then has no record. `now` is for tests.
  * Exported for tests.
  */
 export function unseenJobs({ keepMs = UNSEEN_KEEP_MS, soonMs = UNSEEN_SOON_MS, slackMs = UNSEEN_SLACK_MS, oldMs = RECORD_KEEP_MS, now = Date.now } = {}) {
   /** registration id -> { row, unit, repo, at }, and `unwritten` once its job was given and not written */
   const jobs = new Map();
+  /** registration id -> when its job was last shown while it was not looked for */
+  const early = new Map();
   const drop = (reg) => {
     const j = jobs.get(reg);
     jobs.delete(reg);
     return { reg, ...j };
   };
   return {
-    took(reg, { row, unit, repo }) { jobs.set(reg, { row, unit, repo, at: now() }); },
-    shown(reg) { jobs.delete(reg); },
+    took(reg, { row, unit, repo }) {
+      if (!early.delete(reg)) jobs.set(reg, { row, unit, repo, at: now() });
+    },
+    shown(reg) {
+      if (!jobs.delete(reg)) early.set(reg, now());
+    },
     unwritten(reg) {
       const j = jobs.get(reg);
       if (j) j.unwritten = true;
@@ -804,6 +813,7 @@ export function unseenJobs({ keepMs = UNSEEN_KEEP_MS, soonMs = UNSEEN_SOON_MS, s
         if (isCovered(j.repo)) jobs.delete(reg);
         else if (t - j.at >= oldMs) old.push(drop(reg));
       }
+      for (const [reg, at] of early) if (t - at >= keepMs) early.delete(reg);
       return old;
     },
   };
@@ -900,10 +910,12 @@ export function oneAtATimeEach(run, failed = () => {}) {
  * is recorded and closed, when `keeps(id)` holds before the request and still once the answer is in
  * (jobRecorder.keeps: a round can outlast a job's 24 h). One it still shows running, one not asked about, one whose
  * request or write fails, one answered with another job's id and one GitHub shows finished with no
- * outcome to read (no completion time) stay open for the next round; one GitHub no longer has
- * (404, 410) is closed with no outcome. Exported for tests.
+ * outcome to read (no completion time) stay open for the next round. One GitHub answers 404 for
+ * stays open too and goes to `absent(id)` (jobRecorder.absent: asked about again later): a token
+ * that has lost sight of a private repository gets 404 for a job that is still there. One that is
+ * gone (410) is closed with no outcome. Exported for tests.
  */
-export async function recordEnded(ended, { ask, keeps, onOutcome, close, log }) {
+export async function recordEnded(ended, { ask, keeps, onOutcome, close, absent, log }) {
   for (const j of ended) {
     try {
       if (!keeps(j.id)) continue;
@@ -915,9 +927,12 @@ export async function recordEnded(ended, { ask, keeps, onOutcome, close, log }) 
       onOutcome(e);
       close(j.id, e.at);
     } catch (err) {
-      if (err?.status === 404 || err?.status === 410) {
+      if (err?.status === 410) {
         close(j.id);
         log(`job ${j.id} in ${j.repo} is gone from GitHub: no outcome for it`);
+      } else if (err?.status === 404) {
+        absent(j.id);
+        log(`GitHub answered 404 for job ${j.id} in ${j.repo}: it is asked about again later`);
       } else {
         log(`outcome of job ${j.id} in ${j.repo}: ${err?.message ?? err}`);
       }
@@ -1251,6 +1266,7 @@ async function main() {
     keeps: (id) => recorder.keeps(id),
     onOutcome,
     close: (id, at) => recorder.close(id, at),
+    absent: (id) => recorder.absent(id),
     log,
   }), (err) => log(`asking how jobs ended: ${err?.message ?? err}`));
   // The search for the jobs the rows took that no listing has shown (unseen), in each repository

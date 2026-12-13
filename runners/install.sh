@@ -233,6 +233,8 @@ install_all() {
     # (none, on a host with no list) and the rows the config's has; and as the config has it, last
     # (CONFIG_FILES). A row moving either way is then in one of the two files at every moment, and
     # still is when this stops partway. The list is said and counted once, at its place below.
+    # The config has a runners.retired here: a config directory with none was refused above, before
+    # anything was written (the files it must hold, `missing`).
     local had="$ROOT/etc/askalf/runners.retired" list=same count
     if [ ! -e "$had" ]; then list=new
     elif ! cmp -s "$CONFIG/runners.retired" "$had"; then list=changed; fi

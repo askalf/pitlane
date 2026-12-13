@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { jobTiming, startedJob } from './pitlane-kick.mjs';
-import { RECORD_KEEP_MS, ROTATE_BYTES, TARGETS, appendPrivate, badgeDoc, fmtWait, hourly, jobRecorder, makePrivate, ownJobRecords, percentile, privateDir, privateMode, publicStats, readWaits, readerGid, recordWait, regsDir, summarize, summaryText, writeJobRecord, writePrivate, writePublic, registrationOf } from './pitlane-waits.mjs';
+import { ABSENT_RETRY_MS, RECORD_KEEP_MS, ROTATE_BYTES, TARGETS, appendPrivate, badgeDoc, fmtWait, hourly, jobRecorder, makePrivate, ownJobRecords, percentile, privateDir, privateMode, publicStats, readWaits, readerGid, recordWait, regsDir, summarize, summaryText, writeJobRecord, writePrivate, writePublic, registrationOf } from './pitlane-waits.mjs';
 
 const body = (o = {}) => JSON.stringify({
   action: 'in_progress',
@@ -195,6 +195,14 @@ test('jobRecorder: after a restart a job with an entry gets no second one, by it
   // A job that started before this process did and has no entry is recorded: nothing else will.
   d.make().record(seenJob(76, 600));
   assert.equal(readWaits(d.waits).at(-1).job, 76);
+  // An entry from before ids were kept spells its repository as the delivery did, GitHub's way; the
+  // listing that shows the job after the restart spells it the manifest's way. One job, one entry.
+  const c = seenJob(77, 3, { runner: 'r3', repo: 'example/lib' });
+  appendFileSync(d.waits, `${JSON.stringify({ at: c.startedAt, repo: 'Example/Lib', runner: c.runner, waitMs: c.waitMs })}\n`);
+  const later = d.make();
+  later.record(c);
+  later.record({ ...c, repo: 'EXAMPLE/LIB' });
+  assert.deepEqual(readWaits(d.waits).filter((e) => e.runner === 'r3').map((e) => [e.repo, e.job]), [['Example/Lib', undefined]]);
 });
 
 test('jobRecorder: a write that fails is done at the job\'s next sighting, before or after a restart, and the one that succeeded is not repeated', () => {
@@ -362,8 +370,68 @@ test('jobRecorder: a write of the jobs still to ask about that fails is said, an
   const rec = d.make();
   rec.record(seenJob(71, 5));
   assert.equal(d.lines.length, 1);
-  assert.match(d.lines[0], /the jobs still to ask about were not written to .*open-jobs\.json \(.+\): a restart now would lose them/);
+  assert.match(d.lines[0], /the jobs still to ask about were not written to .*open-jobs\.json \(.+\): a restart now would start from what the file held before; the write is tried again until it goes through$/);
   assert.deepEqual(rec.ended(gone).map((j) => j.id), [71]);
+});
+
+test('jobRecorder: a write of the jobs still to ask about that failed is tried again at each look, with no change to the set, and said once', () => {
+  const d = askingDirs();
+  mkdirSync(`${d.openFile}.tmp`, { recursive: true });
+  const rec = d.make();
+  rec.record(seenJob(71, 5));
+  // The job is in the set, so the listings that show it again write nothing of their own.
+  rec.record(seenJob(71, 5));
+  rec.listed([]);
+  rec.ended(gone);
+  assert.equal(existsSync(d.openFile), false);
+  assert.equal(d.lines.length, 1, 'said at the first failure, not at each try');
+  // The disk takes the write again: the next look writes the set, though nothing in it changed.
+  rmSync(`${d.openFile}.tmp`, { recursive: true });
+  rec.ended(gone);
+  assert.deepEqual(d.onDisk().map((j) => j.id), [71]);
+  assert.match(d.lines[1], /the jobs still to ask about are written to .*open-jobs\.json again/);
+  assert.equal(d.lines.length, 2);
+  // A restart after the job ended, before its outcome was asked for, still has it to ask about.
+  assert.deepEqual(d.make().ended(gone).map((j) => j.id), [71]);
+  // Each of the three looks tries the write: a sighting of the job already in the set, a listing
+  // with no job, a round.
+  for (const look of [(r) => r.record(seenJob(71, 5)), (r) => r.listed([]), (r) => r.ended(gone)]) {
+    const e = askingDirs();
+    mkdirSync(`${e.openFile}.tmp`, { recursive: true });
+    const r = e.make();
+    r.record(seenJob(71, 5));
+    rmSync(`${e.openFile}.tmp`, { recursive: true });
+    look(r);
+    assert.equal(e.onDisk().some((j) => j.id === 71), true);
+  }
+});
+
+test('jobRecorder: a job GitHub answered 404 for stays open: left alone for ten minutes, then asked about again, and at once after a restart', () => {
+  const d = askingDirs();
+  const rec = d.make();
+  const a = seenJob(71, 5);
+  rec.record(a);
+  rec.record(seenJob(72, 4));
+  rec.absent(71);
+  assert.deepEqual(rec.ended(gone).map((j) => j.id), [72]);
+  assert.equal(rec.keeps(71), true, 'still a job to record an outcome for');
+  d.clock.now += ABSENT_RETRY_MS - 1;
+  assert.deepEqual(rec.ended(gone).map((j) => j.id), [72]);
+  d.clock.now += 1;
+  assert.deepEqual(rec.ended(gone), [{ id: 71, repo: 'o/r', runner: 'r1', runnerId: 501, startedAt: a.startedAt }, { id: 72, repo: 'o/r', runner: 'r1', runnerId: 501, startedAt: a.startedAt + 1000 }]);
+  // Each 404 leaves it for another ten minutes; the wait is not on disk, and a restart asks at once.
+  rec.absent(71);
+  rec.close(72);
+  assert.deepEqual(rec.ended(gone), []);
+  assert.deepEqual(d.onDisk(), [{ id: 71, repo: 'o/r', runner: 'r1', runnerId: 501, startedAt: a.startedAt }]);
+  assert.deepEqual(d.make().ended(gone).map((j) => j.id), [71]);
+  // Its 24 h end it all the same, and a job that is not open is not opened by a 404.
+  rec.absent(99);
+  d.clock.now = a.startedAt + RECORD_KEEP_MS;
+  assert.deepEqual(rec.ended(gone), []);
+  assert.equal(rec.keeps(71), false);
+  assert.deepEqual(d.onDisk(), []);
+  assert.deepEqual(d.lines, []);
 });
 
 test('jobRecorder: a repository whose deliveries arrive is not asked about from then on, and the jobs kept for it are dropped, on disk too', () => {
