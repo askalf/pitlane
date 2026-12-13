@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DEFAULT_REDLINE_CAP, REDLINE_ROW_MB, POOL_IDLE_MS, RateFloorError, appToken, cgroupsOf, claimOf, fileToken, tokensByOwner, clearedMarks, collectJobs, deployRecord, idleClock, jobsOf, kickPlan, limitPool, managedRows, plan, promised, readDeploy, recent, registeredIn, releaseRegistration, repoJobs, stateDoc, syncQueue, unitFor, watchedRows, writeState } from './gha-ondemand.mjs';
+import { DEFAULT_REDLINE_CAP, REDLINE_ROW_MB, POOL_IDLE_MS, RateFloorError, appToken, cgroupsOf, claimOf, fileToken, tokensByOwner, clearedMarks, collectJobs, deployRecord, idleClock, jobsOf, kickPlan, limitPool, managedRows, plan, askable, oneAtATime, promised, readDeploy, recent, recordEnded, registeredIn, releaseRegistration, repoJobs, stateDoc, syncQueue, unitFor, watchedRows, writeState } from './gha-ondemand.mjs';
 
 test('the state document: every row with its unit reading and what the tick did to it, each queued job and where it went, the knobs, the budget, the events; and it serialises', () => {
   const state = {
@@ -667,6 +667,72 @@ test('repoJobs: a run of two pages gives the queue and the runner names of both,
     await assert.rejects(repoJobs('askalf/ci', 'tok', (started) => seen.push(`started ${started.map((t) => t.id).join(',')}`)), /GitHub 502/);
     assert.deepEqual(seen, ['started 71']);
   } finally { globalThis.fetch = real; }
+});
+
+test('recordEnded: a finished job is recorded and closed; one still running, one not asked about, one whose request fails, one finished with no completion time, one answered with another job and one no longer kept when its answer comes stay as they are; one GitHub no longer has is closed with no outcome', async () => {
+  const done = { id: 71, status: 'completed', conclusion: 'success', labels: ['self-hosted', 'ci-exec'], runner_name: 'ci-exec-e1', created_at: '2026-10-15T19:00:00Z', started_at: '2026-10-15T19:00:03Z', completed_at: '2026-10-15T19:01:03Z', steps: [] };
+  const fails = (status) => () => { throw Object.assign(new Error(`GitHub ${status} on x`), { status }); };
+  const answers = {
+    71: () => done, 72: () => ({ ...done, id: 72, status: 'in_progress', conclusion: null, completed_at: null }), 73: () => null,
+    74: fails(502), 75: fails(404), 76: fails(410), 77: () => ({ ...done, id: 77, completed_at: null }),
+    78: () => ({ ...done, id: 71 }), 79: () => ({ ...done, id: 79 }),
+  };
+  const outcomes = [];
+  const closed = [];
+  const lines = [];
+  const asked = [];
+  // 79 is kept when its request goes out and not when its answer is in; 80 is no longer kept before its request.
+  const kept79 = [true, false];
+  await recordEnded([71, 72, 73, 74, 75, 76, 77, 78, 79, 80].map((id) => ({ id, repo: 'askalf/ci', runner: 'ci-exec-e1' })), {
+    ask: async (j) => { asked.push(j.id); return answers[j.id](); }, keeps: (id) => (id === 79 ? kept79.shift() : id !== 80), onOutcome: (e) => outcomes.push(e), close: (id, at) => closed.push([id, at]), log: (l) => lines.push(l),
+  });
+  assert.deepEqual(outcomes.map((e) => [e.id, e.repo, e.runner, e.class, e.waitMs, e.runMs]), [[71, 'askalf/ci', 'ci-exec-e1', 'success', 3000, 60000]]);
+  assert.deepEqual(closed, [[71, Date.parse('2026-10-15T19:01:03Z')], [75, undefined], [76, undefined]]);
+  assert.deepEqual(lines, [
+    'outcome of job 74 in askalf/ci: GitHub 502 on x',
+    'job 75 in askalf/ci is gone from GitHub: no outcome for it',
+    'job 76 in askalf/ci is gone from GitHub: no outcome for it',
+    'outcome of job 77 in askalf/ci: GitHub shows it finished with no outcome to read',
+    'outcome of job 78 in askalf/ci: GitHub answered with job 71',
+  ]);
+  assert.deepEqual(asked, [71, 72, 73, 74, 75, 76, 77, 78, 79]);
+  // An outcome that cannot be written leaves its job open.
+  const kept = [];
+  await recordEnded([{ id: 71, repo: 'askalf/ci', runner: 'ci-exec-e1' }], { ask: async () => done, keeps: () => true, onOutcome: () => { throw new Error('disk full'); }, close: (id) => kept.push(id), log: (l) => lines.push(l) });
+  assert.deepEqual(kept, []);
+  assert.equal(lines.at(-1), 'outcome of job 71 in askalf/ci: disk full');
+});
+
+test('askable: a round asks only about the repositories the tick listed, under the manifest\'s spelling and the owner\'s token; one whose listing failed is left out', () => {
+  const toks = new Map([['Example', { tok: 'a', source: 'app' }], ['other', { tok: 'b', source: 'pat' }]]);
+  const map = askable(['Example/App', 'Example/lib', 'other/tool', 'none/x'], new Map([['Example/lib', 'GitHub 404 on repos/Example/lib/actions/runs']]), toks);
+  assert.deepEqual([...map], [
+    ['example/app', { repo: 'Example/App', tok: 'a' }],
+    ['other/tool', { repo: 'other/tool', tok: 'b' }],
+    ['none/x', { repo: 'none/x', tok: undefined }],
+  ]);
+});
+
+test('oneAtATime: the caller is never held by a slow round, a second round does not start under the first, and a failed round is said and does not stop the next', async () => {
+  let release;
+  let started = 0;
+  const said = [];
+  const round = oneAtATime(() => { started += 1; return new Promise((resolve, reject) => { release = { resolve, reject }; }); }, (err) => said.push(err.message));
+  // Each call returns at once, with the round still to answer.
+  assert.equal(round(), true);
+  assert.equal(round(), false);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(started, 1);
+  assert.equal(round(), false);
+  release.reject(new Error('GitHub is down'));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(said, ['GitHub is down']);
+  assert.equal(round(), true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(started, 2);
+  release.resolve();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(round(), true);
 });
 
 test('cgroupsOf: one systemctl show over several units gives each running unit its cgroup, whatever order the two properties come in', () => {

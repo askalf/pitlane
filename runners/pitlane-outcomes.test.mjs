@@ -4,7 +4,7 @@ import { appendFileSync, chmodSync, existsSync, mkdtempSync, statSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { KEEP_DAYS, SUSPECT_CLASSES, classifyJob, jobOutcome, oomRowsFromKernel, oomWindow, readOutcomes, recordOutcome, summarizeOutcomes, withOomKill } from './pitlane-outcomes.mjs';
+import { KEEP_DAYS, SUSPECT_CLASSES, classifyJob, jobOutcome, outcomeOf, oomRowsFromKernel, oomWindow, readOutcomes, recordOutcome, summarizeOutcomes, withOomKill } from './pitlane-outcomes.mjs';
 
 const step = (name, conclusion) => ({ name, conclusion });
 const job = (o = {}) => ({
@@ -29,6 +29,16 @@ test('a failed job is the workflow\'s unless the runner could not start it or no
   assert.equal(classifyJob(job({ conclusion: 'failure', steps: [step('Set up job', 'success'), step('Run tests', 'cancelled')] })), 'runner-lost-suspect');
   assert.equal(classifyJob(job({ conclusion: 'failure', steps: [] })), 'runner-lost-suspect');
   assert.equal(classifyJob(job({ conclusion: 'failure', steps: undefined })), 'runner-lost-suspect');
+});
+
+test('outcomeOf: the job as the API returns it gives the outcome its completed delivery gives; a hosted job, one with no completion time and one with no repository give none', () => {
+  assert.deepEqual(outcomeOf('askalf/dario', job()), jobOutcome('workflow_job', body()));
+  const failed = job({ conclusion: 'failure', steps: [step('Set up job', 'failure')] });
+  assert.deepEqual(outcomeOf('askalf/dario', failed), jobOutcome('workflow_job', body(failed)));
+  assert.deepEqual([outcomeOf('askalf/dario', failed).class, outcomeOf('askalf/dario', failed).bad], ['setup-failed', ['Set up job:failure']]);
+  assert.equal(outcomeOf('askalf/dario', job({ labels: ['ubuntu-latest'] })), null);
+  assert.equal(outcomeOf('askalf/dario', job({ completed_at: null })), null);
+  assert.equal(outcomeOf(undefined, job()), null);
 });
 
 test('jobOutcome: a finished self-hosted job gives its class, wait and run time', () => {

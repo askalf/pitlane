@@ -6,7 +6,29 @@ read as weeks. This is that record.
 ## What is recorded
 
 One line per finished self-hosted job, from the `workflow_job` `completed` delivery the dispatcher already
-receives for the queue-wait record. It costs no GitHub requests. Lines go to
+receives for the queue-wait record. It costs no GitHub requests.
+
+A repository no delivery comes from gets its lines another way. The dispatcher keeps each job a
+listing shows in progress on one of this host's rows. Once the row has let the job go (its listener
+is a new registration, or its cgroup holds no worker) the dispatcher asks GitHub for that job: one
+request a job, not kept in the dispatcher's cache. A tick starts a round of these requests and does
+not wait for it, so GitHub answering slowly holds no start or park; the next round starts at the
+first tick after the last one has ended. A job GitHub shows finished is recorded from the answer,
+which has the delivery's fields. One it still shows running is asked about again in the next round,
+as is one whose request failed, one the rate floor held back and one shown finished with no
+completion time; one GitHub no longer has (404, 410) gets no line. A repository whose listing
+failed at the last tick is not asked about until a tick lists it again: a token that cannot see a
+private repository gets 404 for a job in it, which would read as a job that is gone.
+
+The jobs still to ask about are kept in `open-jobs.json` beside the outcome files, written whole at
+each change and read back when the dispatcher starts, so a restart loses none. A file that is
+there and cannot be read at a start is left as it is for the next one. A job the listing
+never showed in progress gets no line, and neither does one that started more than 24 h ago, whenever
+its answer comes. A
+repository stops being asked about at the first delivery for a self-hosted job of it since the
+dispatcher started; GitHub's spelling of its name and the manifest's may differ in case.
+
+Lines go to
 `/var/lib/askalf/pitlane/outcomes-YYYY-MM-DD.jsonl` (override with `PITLANE_STATE_DIR`), one file per UTC
 day, files older than 45 days dropped. The queue-wait record in `/run` is gone at reboot; this one is not.
 The lines name repositories and rows, so the directory is 0700 and each file 0600, root's alone
@@ -16,12 +38,12 @@ The lines name repositories and rows, so the directory is 0700 and each file 060
 {"id":123,"at":1792101000000,"repo":"askalf/dario","runner":"dario-exec-e1","conclusion":"failure","class":"job-failed","waitMs":2000,"runMs":61000}
 ```
 
-A job delivered twice counts once (by `id`). A suspect line also carries `bad`: up to four non-success
+A job recorded twice counts once (by `id`). A suspect line also carries `bad`: up to four non-success
 step names with their conclusions, so the classes can be checked against real jobs.
 
 ## Classes
 
-The class is read from the delivery alone. It is a suspicion, not proof.
+The class is read from the job object alone. It is a suspicion, not proof.
 
 | Class | Meaning |
 | --- | --- |
@@ -47,8 +69,10 @@ class, the suspect share by runner, run and wait percentiles) in `status.json`, 
 
 ## Limits
 
-- It sees jobs only while the dispatcher's webhook is up and the repository has the hook. A job whose
-  delivery is lost is missing, not wrong. The GitHub-side count of runs is the check on that.
+- For a repository whose deliveries arrive, it sees a job only through its `completed` delivery, so
+  only while the dispatcher's webhook is up: a job whose delivery is lost is missing, not wrong. For
+  a repository with no deliveries, it sees the jobs a listing showed in progress. The GitHub-side
+  count of runs is the check on both.
 - A job that dies with the runner may never produce a `completed` delivery that reflects it. If a
   job-level class turns out to miss this, the supervisor's journal check (failed exits per unit) is the
   second source; the two are compared before a claim rests on either.
