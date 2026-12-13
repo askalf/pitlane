@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DEFAULT_REDLINE_CAP, REDLINE_ROW_MB, POOL_IDLE_MS, RateFloorError, appToken, cgroupsOf, claimOf, fileToken, tokensByOwner, clearedMarks, collectJobs, deployRecord, idleClock, jobsOf, kickPlan, limitPool, managedRows, plan, askable, oneAtATime, promised, readDeploy, recent, recordEnded, registeredIn, releaseRegistration, repoJobs, stateDoc, syncQueue, unitFor, watchedRows, writeState } from './gha-ondemand.mjs';
+import { DEFAULT_REDLINE_CAP, REDLINE_ROW_MB, POOL_IDLE_MS, RateFloorError, appToken, cgroupsOf, claimOf, fileToken, tokensByOwner, clearedMarks, collectJobs, deployRecord, idleClock, jobsOf, kickPlan, limitPool, managedRows, plan, askable, findUnseen, oneAtATime, oneAtATimeEach, rowsThatTook, promised, readDeploy, tookJobs, unseenJobs, unseenList, recent, recordEnded, registeredIn, releaseRegistration, repoJobs, stateDoc, syncQueue, unitFor, watchedRows, writeState } from './gha-ondemand.mjs';
 
 test('the state document: every row with its unit reading and what the tick did to it, each queued job and where it went, the knobs, the budget, the events; and it serialises', () => {
   const state = {
@@ -636,6 +636,192 @@ test('jobsOf: a run\'s queued jobs wait, and a job in progress names its runner 
   assert.deepEqual(r.started, [{ id: 71, repo: 'askalf/ci', runner: 'ci-exec-e1', labels: ['self-hosted', 'Linux', 'ci-exec'], startedAt: Date.parse('2026-10-15T19:00:07Z'), waitMs: 7000, runId: 18000000001, runAttempt: 1, runnerId: 501 }]);
 });
 
+test('tookJobs: the timing of each job one of the registrations took, in progress or finished; no other registration\'s job, no queued job, and none whose times do not parse', () => {
+  const r = tookJobs('askalf/ci', [
+    listed({ id: 71, status: 'completed', conclusion: 'success' }),
+    listed({ id: 72, status: 'completed', conclusion: 'success', runner_id: 502, runner_name: 'ci-exec-e2' }),
+    listed({ id: 73, runner_id: 503, runner_name: 'ci-exec-e3' }),
+    listed({ id: 74, status: 'completed', conclusion: 'skipped', runner_id: 501, started_at: '2026-10-15T18:59:59Z' }),
+    listed({ id: 75, status: 'queued', runner_id: 501, runner_name: null }),
+    listed({ id: 76, runner_id: null }),
+  ], new Set([501, 503]));
+  assert.deepEqual(r.map((t) => [t.id, t.runner, t.runnerId, t.waitMs]), [[71, 'ci-exec-e1', 501, 7000], [73, 'ci-exec-e3', 503, 7000]]);
+});
+
+test('findUnseen: of the newest runs, each one not finished, or finished since, is read, every attempt\'s jobs, until no registration is left to find, between runs and between pages; a run finished before, or with no time, is not read; a request that fails throws', async () => {
+  const since = Date.parse('2026-10-15T19:00:00Z');
+  const done = (id, at) => ({ id, status: 'completed', updated_at: at });
+  const runs = [done(9001, '2026-10-15T19:00:05Z'), done(9002, '2026-10-15T18:59:59Z'), done(9003), { id: 9004, status: 'in_progress', updated_at: '2026-10-15T18:00:00Z' }, done(9005, '2026-10-15T19:00:00Z'), done(9006, '2026-10-15T19:00:40Z')];
+  // Each run's jobs, page by page.
+  const jobs = {
+    9001: [[listed({ id: 71, status: 'completed' }), listed({ id: 75, runner_id: 505, runner_name: 'ci-exec-e5' })]],
+    9004: [[listed({ id: 76, runner_id: 506, runner_name: 'ci-exec-e6' })], [listed({ id: 72, runner_id: 502, runner_name: 'ci-exec-e2' })], [listed({ id: 77, runner_id: 507, runner_name: 'ci-exec-e7' })]],
+    9005: [[listed({ id: 73, status: 'completed', runner_id: 503, runner_name: 'ci-exec-e3' })]],
+  };
+  const asked = [];
+  const found = [];
+  const shown = new Set();
+  const list = async (path, key, most, onPage) => {
+    if (path.endsWith('/runs')) {
+      asked.push(`runs ${key} ${most}`);
+      return runs;
+    }
+    const id = path.split('/').at(-2);
+    for (const [i, page] of (jobs[id] ?? [[]]).entries()) {
+      asked.push(`${id} ${path.split('?')[1]} ${key} ${most} page ${i + 1}`);
+      if (onPage(page) === false) break;
+    }
+    return [];
+  };
+  const onFound = (ts) => { for (const t of ts) { shown.add(t.runnerId); found.push(t.id); } };
+  const sought = (regs) => ({ regs: new Set(regs), since, left: () => regs.some((reg) => !shown.has(reg)) });
+  await findUnseen('askalf/ci', sought([501, 502]), { list, onFound });
+  assert.deepEqual(asked, ['runs workflow_runs 1', '9001 filter=all jobs 10 page 1', '9004 filter=all jobs 10 page 1', '9004 filter=all jobs 10 page 2']);
+  assert.deepEqual(found, [71, 72]);
+  // One registration is never found: every run to read is read, and the search ends.
+  asked.length = 0;
+  shown.clear();
+  await findUnseen('askalf/ci', sought([503, 509]), { list, onFound });
+  assert.deepEqual(asked.map((a) => a.split(' ')[0]), ['runs', '9001', '9004', '9004', '9004', '9005', '9006']);
+  await assert.rejects(findUnseen('askalf/ci', sought([509]), { list: async (path) => { if (path.includes('/9004/')) throw new Error('GitHub 502'); return path.endsWith('/runs') ? runs : []; }, onFound }), /GitHub 502/);
+});
+
+test('unseenList: the search does not ask once its own token is within 200 requests of the rate floor, whatever another token has left, and the tick\'s listing still answers with that token; an answer that brings the token there stops the search before its next request; a search\'s answer under the floor does not stop a tick that lists with another token; above that it asks, with no page after the one that has the last job it looks for', async () => {
+  const floor = /^\d+$/.test(String(process.env.RATE_FLOOR ?? '')) ? Number(process.env.RATE_FLOOR) : 1500;
+  const reset = String(Math.floor(Date.now() / 1000) + 3600);
+  // What each token has left; an answer to token A's request takes `spend` from it first.
+  const left = { A: floor + 199, B: 1000000 };
+  let spend = 0;
+  // While set, the body of an answer to token B waits for it.
+  let hold = null;
+  const asked = [];
+  const page1 = [listed({ id: 71, status: 'completed' }), ...Array.from({ length: 99 }, (_, i) => listed({ id: 100 + i, status: 'queued', runner_id: null, runner_name: null, started_at: null }))];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, { headers }) => {
+    const u = new URL(url);
+    const who = headers.Authorization.split(' ')[1];
+    const jobs = u.pathname.endsWith('/jobs');
+    asked.push(`${who} ${jobs ? `jobs ${u.searchParams.get('filter')} ${u.searchParams.get('page')}` : `runs ${u.searchParams.get('status') ?? 'newest'}`}`);
+    if (who === 'A') left.A -= spend;
+    const body = jobs ? { jobs: u.searchParams.get('page') === '1' ? page1 : [listed({ id: 72, runner_id: 502 })] }
+      : { workflow_runs: u.searchParams.get('status') ? [] : [{ id: 9001, status: 'completed', updated_at: '2026-10-15T19:00:05Z' }] };
+    const held = who === 'B' ? hold : null;
+    return { ok: true, status: 200, headers: { get: (h) => (h === 'x-ratelimit-remaining' ? String(left[who]) : h === 'x-ratelimit-reset' ? reset : null) }, json: async () => { await held; return body; } };
+  };
+  try {
+    const found = [];
+    const shown = new Set();
+    const sought = { regs: new Set([501]), since: Date.parse('2026-10-15T19:00:00Z'), left: () => !shown.has(501) };
+    const onFound = (ts) => { for (const t of ts) { shown.add(t.runnerId); found.push(t.id); } };
+    // A tick lists with A, 199 above the floor, and then with B, far above it: B's answer is the last one in.
+    await repoJobs('askalf/ci', 'A', () => {});
+    await repoJobs('askalf/ci', 'B', () => {});
+    asked.length = 0;
+    await assert.rejects(findUnseen('askalf/ci', sought, { list: unseenList('A'), onFound }), (err) => err instanceof RateFloorError && /200 left to the ticks/.test(err.message));
+    assert.deepEqual(asked, [], 'the search asked for nothing with A');
+    await repoJobs('askalf/ci', 'A', () => {});
+    assert.deepEqual(asked, ['A runs queued', 'A runs in_progress'], 'the next listing answers with A');
+    // A at 200 above the floor: the search asks once, the answer leaves A 199 above, and its next request is not made.
+    left.A = floor + 200;
+    await repoJobs('askalf/ci', 'A', () => {});
+    asked.length = 0;
+    spend = 1;
+    await assert.rejects(findUnseen('askalf/ci', sought, { list: unseenList('A'), onFound }), RateFloorError);
+    assert.deepEqual(asked, ['A runs newest']);
+    assert.deepEqual(found, []);
+    spend = 0;
+    await repoJobs('askalf/ci', 'A', () => {});
+    assert.deepEqual(asked.slice(1), ['A runs queued', 'A runs in_progress'], 'and the listing still answers with A');
+    // A search's answer is not the balance the ticks stop at. A tick lists with B, far above the
+    // floor. While the body of its first answer is still to come, a search asks with A, and the
+    // answer says A is under the floor: the tick's next request is made all the same.
+    left.A = floor + 300;
+    await repoJobs('askalf/ci', 'A', () => {});
+    let letBody;
+    hold = new Promise((r) => { letBody = r; });
+    asked.length = 0;
+    const tick = repoJobs('askalf/ci', 'B', () => {});
+    await new Promise((r) => setImmediate(r));
+    hold = null;
+    spend = 310;
+    await assert.rejects(findUnseen('askalf/ci', sought, { list: unseenList('A'), onFound }), RateFloorError);
+    spend = 0;
+    letBody();
+    await tick;
+    assert.deepEqual(asked, ['B runs queued', 'A runs newest', 'B runs in_progress']);
+    // B is far above the floor: the search asks, and for no page after the one with the job.
+    asked.length = 0;
+    await findUnseen('askalf/ci', sought, { list: unseenList('B'), onFound });
+    assert.deepEqual(asked, ['B runs newest', 'B jobs all 1']);
+    assert.deepEqual(found, [71]);
+  } finally {
+    // The other tests' answers carry no rate headers: leave the last answer far above the floor.
+    await repoJobs('askalf/ci', 'B', () => {});
+    globalThis.fetch = real;
+  }
+});
+
+test('unseenJobs: a job a row took is looked for in its repository, named in any case, until it is shown; it presses while its row holds it, for soonMs; a search that ended gives it up keepMs after it was taken, unless it was found and not written; a delivery\'s repository drops its jobs unsaid, and oldMs drops any', () => {
+  let t = 1000000;
+  const u = unseenJobs({ keepMs: 600000, soonMs: 30000, slackMs: 60000, oldMs: 86400000, now: () => t });
+  assert.equal(u.sought('Example/App'), null);
+  u.took(501, { row: 'app-exec-e1', unit: 'x@app-exec-e1.service', repo: 'Example/App' });
+  t += 5000;
+  u.took(502, { row: 'app-exec-e2', unit: 'x@app-exec-e2.service', repo: 'Example/App' });
+  u.took(601, { row: 'lib-exec-e1', unit: 'x@lib-exec-e1.service', repo: 'example/lib' });
+  const s = u.sought('example/app');
+  assert.deepEqual([[...s.regs], s.since, s.left()], [[501, 502], 1000000 - 60000, true]);
+  assert.equal(u.sought('example/other'), null);
+  // Pressing: the repository of a row that still holds its job, less than soonMs after it took it.
+  const held = (...pairs) => new Map(pairs);
+  assert.deepEqual([...u.pressing(held(['x@app-exec-e1.service', 501]))], ['example/app']);
+  assert.deepEqual([...u.pressing(held(['x@other.service', 501]))], []);
+  // A worker under another registration is another job: the one the row took before presses no more.
+  assert.deepEqual([...u.pressing(held(['x@app-exec-e1.service', 503]))], []);
+  // Each repository once; one whose row has let its job go is not among them.
+  assert.deepEqual([...u.pressing(held(['x@app-exec-e1.service', 501], ['x@app-exec-e2.service', 502], ['x@lib-exec-e1.service', 601]))], ['example/app', 'example/lib']);
+  assert.deepEqual([...u.pressing(held(['x@lib-exec-e1.service', 601]))], ['example/lib']);
+  t = 1000000 + 29999;
+  assert.deepEqual([...u.pressing(held(['x@app-exec-e1.service', 501]))], ['example/app']);
+  t = 1000000 + 30000;
+  assert.deepEqual([...u.pressing(held(['x@app-exec-e1.service', 501]))], []);
+  assert.deepEqual([...u.pressing(held(['x@app-exec-e2.service', 502]))], ['example/app'], 'the second row took its job 5 s later');
+  // Shown: looked for no more, and what was handed out says so.
+  u.shown(501);
+  assert.equal(s.left(), true);
+  assert.deepEqual([...u.sought('example/app').regs], [502]);
+  assert.equal(u.sought('example/app').since, 1005000 - 60000);
+  u.shown(502);
+  assert.equal(s.left(), false);
+  assert.equal(u.sought('example/app'), null);
+  // Given up: by a search that ended keepMs or more after the job was taken, and only the ones it searched for.
+  u.took(503, { row: 'app-exec-e1', unit: 'x@app-exec-e1.service', repo: 'Example/App' });
+  const took = t;
+  t = took + 599999;
+  assert.deepEqual(u.searched(new Set([503])), []);
+  t = took + 600000;
+  assert.deepEqual(u.searched(new Set([501, 777])), [], 'one shown long ago and one never taken');
+  assert.deepEqual([...u.sought('example/app').regs], [503], 'no search for it has ended: still looked for');
+  assert.deepEqual(u.searched(new Set([503])), [{ reg: 503, row: 'app-exec-e1', unit: 'x@app-exec-e1.service', repo: 'Example/App', at: took }]);
+  assert.equal(u.sought('example/app'), null);
+  assert.deepEqual([...u.sought('example/lib').regs], [601], 'older than keepMs and never searched: kept');
+  // Found and not written: looked for again, and no search gives it up.
+  u.unwritten(601);
+  u.unwritten(777);
+  assert.deepEqual(u.searched(new Set([601])), []);
+  assert.deepEqual([...u.sought('example/lib').regs], [601]);
+  // Covered: a delivery brings its jobs; dropped at once and not handed back.
+  u.took(504, { row: 'app-exec-e1', unit: 'x@app-exec-e1.service', repo: 'Example/App' });
+  assert.deepEqual(u.settle((repo) => repo === 'Example/App'), []);
+  assert.equal(u.sought('example/app'), null);
+  // Old: no listing records a job taken oldMs ago; dropped and handed back, searched or not.
+  t = 1005000 + 86399999;
+  assert.deepEqual(u.settle(() => false), []);
+  t = 1005000 + 86400000;
+  assert.deepEqual(u.settle(() => false), [{ reg: 601, row: 'lib-exec-e1', unit: 'x@lib-exec-e1.service', repo: 'example/lib', at: 1005000, unwritten: true }]);
+  assert.equal(u.sought('example/lib'), null);
+});
+
 test('repoJobs: a run of two pages gives the queue and the runner names of both, and each page\'s started jobs before the next page is asked for', async () => {
   const page1 = [listed(), ...Array.from({ length: 99 }, (_, i) => listed({ id: 100 + i, status: 'queued', runner_name: null, started_at: null }))];
   const page2 = [listed({ id: 72, runner_name: 'ci-exec-e2', runner_id: 502 }), listed({ id: 300, status: 'queued', runner_name: null, started_at: null })];
@@ -733,6 +919,59 @@ test('oneAtATime: the caller is never held by a slow round, a second round does 
   release.resolve();
   await new Promise((r) => setImmediate(r));
   assert.equal(round(), true);
+});
+
+test('oneAtATimeEach: each key has its own round: a slow one holds neither the caller nor another key\'s, a second for the same key does not start under the first, and a failed one is said with its key and does not stop the next', async () => {
+  const release = {};
+  const started = [];
+  const said = [];
+  const each = oneAtATimeEach((key, n) => { started.push([key, n]); return new Promise((resolve, reject) => { release[key] = { resolve, reject }; }); }, (err, key) => said.push([key, err.message]));
+  assert.equal(each('a', 1), true);
+  assert.equal(each('a', 2), false);
+  assert.equal(each('b', 3), true);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(started, [['a', 1], ['b', 3]]);
+  release.b.resolve();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(each('a', 4), false);
+  assert.equal(each('b', 5), true);
+  release.a.reject(new Error('GitHub is down'));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(said, [['a', 'GitHub is down']]);
+  assert.equal(each('a', 6), true);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(started, [['a', 1], ['b', 3], ['b', 5], ['a', 6]]);
+});
+
+test('rowsThatTook: a row took a job when its unit holds a worker it did not hold, or holds one under another registration with no look between the two that saw it without a worker; a pool row is told by its worker alone', () => {
+  const rows = [
+    { name: 'app-exec-e1', unit: 'u1', repo: 'example/app', pool: null },
+    { name: 'app-exec-e2', unit: 'u2', repo: 'example/app', pool: null },
+    { name: 'pool-e1', unit: 'u3', repo: null, pool: 'example' },
+  ];
+  const regs = { 'app-exec-e1': 501, 'app-exec-e2': 502, 'pool-e1': 901 };
+  const regOf = (name) => regs[name] ?? null;
+  // The first look: e1 and the pool row hold a worker. A pool row's registration is not read.
+  let { held, took } = rowsThatTook(rows, new Set(['u1', 'u3']), new Map(), regOf);
+  assert.deepEqual(took, [{ row: 'app-exec-e1', unit: 'u1', repo: 'example/app', reg: 501 }, { row: 'pool-e1', unit: 'u3', repo: null, reg: null }]);
+  assert.deepEqual([...held], [['u1', 501], ['u3', null]]);
+  // The same workers under the same registrations: no row took a job.
+  ({ held, took } = rowsThatTook(rows, new Set(['u1', 'u3']), held, regOf));
+  assert.deepEqual(took, []);
+  assert.deepEqual([...held], [['u1', 501], ['u3', null]]);
+  // e1 ended its job, registered again and took the next between two looks: a worker at both, a new registration.
+  regs['app-exec-e1'] = 503;
+  ({ held, took } = rowsThatTook(rows, new Set(['u1', 'u3']), held, regOf));
+  assert.deepEqual(took, [{ row: 'app-exec-e1', unit: 'u1', repo: 'example/app', reg: 503 }]);
+  assert.deepEqual([...held], [['u1', 503], ['u3', null]]);
+  // e1 lets go and e2 takes a job; the row with no worker is not kept for the next look.
+  ({ held, took } = rowsThatTook(rows, new Set(['u2', 'u3']), held, regOf));
+  assert.deepEqual(took.map((t) => [t.row, t.reg]), [['app-exec-e2', 502]]);
+  assert.deepEqual([...held], [['u2', 502], ['u3', null]]);
+  // e1 holds a worker again, its registration file not readable: it took a job all the same.
+  delete regs['app-exec-e1'];
+  ({ took } = rowsThatTook(rows, new Set(['u1', 'u2', 'u3']), held, regOf));
+  assert.deepEqual(took.map((t) => [t.row, t.reg]), [['app-exec-e1', null]]);
 });
 
 test('cgroupsOf: one systemctl show over several units gives each running unit its cgroup, whatever order the two properties come in', () => {

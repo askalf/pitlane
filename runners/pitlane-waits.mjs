@@ -251,6 +251,13 @@ function rowDir(rowsRoot, runner) {
 }
 
 /** Whether the row's listener is still the registration `runnerId`: what its mint step left in regs/<row>. */
+/** The registration a row's listener holds: the id its mint step left at regs/<row>, or null. */
+export function registrationOf(dir, runner) {
+  let text;
+  try { text = readFileSync(join(regsDir(dir), runner), 'utf8'); } catch { return null; }
+  return /^[1-9]\d{0,14}\n$/.test(text) ? Number(text) : null;
+}
+
 function registered(dir, runner, runnerId) {
   try { return readFileSync(join(regsDir(dir), runner), 'utf8') === `${runnerId}\n`; } catch { return false; }
 }

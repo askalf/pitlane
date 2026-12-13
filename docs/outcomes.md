@@ -8,8 +8,10 @@ read as weeks. This is that record.
 One line per finished self-hosted job, from the `workflow_job` `completed` delivery the dispatcher already
 receives for the queue-wait record. It costs no GitHub requests.
 
-A repository no delivery comes from gets its lines another way. The dispatcher keeps each job a
-listing shows in progress on one of this host's rows. Once the row has let the job go (its listener
+A repository no delivery comes from gets its lines another way. The dispatcher keeps each job it
+is shown on one of this host's rows: by a listing of the jobs in progress, or by its search for a
+job a row took that no listing has shown, which finds it finished too
+([docs/showcase.md](showcase.md), "With no webhook"). Once the row has let the job go (its listener
 is a new registration, or its cgroup holds no worker) the dispatcher asks GitHub for that job: one
 request a job, not kept in the dispatcher's cache. A tick starts a round of these requests and does
 not wait for it, so GitHub answering slowly holds no start or park; the next round starts at the
@@ -22,9 +24,9 @@ private repository gets 404 for a job in it, which would read as a job that is g
 
 The jobs still to ask about are kept in `open-jobs.json` beside the outcome files, written whole at
 each change and read back when the dispatcher starts, so a restart loses none. A file that is
-there and cannot be read at a start is left as it is for the next one. A job the listing
-never showed in progress gets no line, and neither does one that started more than 24 h ago, whenever
-its answer comes. A
+there and cannot be read at a start is left as it is for the next one. A job neither a
+listing nor that search found gets no line, and neither does one that started more than 24 h ago,
+whenever its answer comes. A
 repository stops being asked about at the first delivery for a self-hosted job of it since the
 dispatcher started; GitHub's spelling of its name and the manifest's may differ in case.
 
@@ -71,8 +73,10 @@ class, the suspect share by runner, run and wait percentiles) in `status.json`, 
 
 - For a repository whose deliveries arrive, it sees a job only through its `completed` delivery, so
   only while the dispatcher's webhook is up: a job whose delivery is lost is missing, not wrong. For
-  a repository with no deliveries, it sees the jobs a listing showed in progress. The GitHub-side
-  count of runs is the check on both.
+  a repository with no deliveries, it sees the jobs a listing showed in progress and the ones its
+  search found. A pool row's job that no listing showed in progress is missing, and so is one the
+  dispatcher was still looking for when it restarted, or one whose worker its once-a-second look
+  never saw. The GitHub-side count of runs is the check on both.
 - A job that dies with the runner may never produce a `completed` delivery that reflects it. If a
   job-level class turns out to miss this, the supervisor's journal check (failed exits per unit) is the
   second source; the two are compared before a claim rests on either.
