@@ -5,7 +5,7 @@
 // keep_worker_timing: no systemd, no runner. runuser is a stub that runs the command as this user.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -62,18 +62,22 @@ function run(s, name = 'pool-e3', env = {}) {
 }
 const has = (s, tool, ver) => existsSync(join(s.cache, tool, ver));
 
-test('versions unused for more than the days go, used ones stay, and the log names what went', () => {
+test('versions unused for more than the days and a day go, used ones stay, and the log names what went', () => {
   const s = setup();
   version(s.cache, 'node', '18.20.8', 30);
   version(s.cache, 'node', '24.22.1', 0);
-  version(s.cache, 'Python', '3.13.18', 15);
+  version(s.cache, 'Python', '3.13.18', 16);
   version(s.cache, 'Python', '3.11.18', 13);
+  // relatime may not record a read within a day of the last one: 14 days and a half is not yet 14 for sure.
+  version(s.cache, 'Python', '3.12.13', 14.5);
   const p = run(s);
   assert.equal(p.status, 0, p.stderr);
   assert.ok(!has(s, 'node', '18.20.8'));
   assert.ok(!has(s, 'Python', '3.13.18'));
   assert.ok(has(s, 'node', '24.22.1'));
   assert.ok(has(s, 'Python', '3.11.18'));
+  assert.ok(has(s, 'Python', '3.12.13'));
+  assert.deepEqual(readdirSync(join(s.cache, 'node')), ['24.22.1'], 'nothing is left beside the versions');
   assert.match(p.stdout, /toolcache: removed, unused for 14 days: .*node\/18\.20\.8/);
   assert.match(p.stdout, /Python\/3\.13\.18/);
   assert.ok(p.stdout.trim().endsWith('after'));
@@ -127,10 +131,11 @@ test('a cache another account owns, PITLANE_TOOLCACHE_PRUNE=off, or a bad day co
   version(s.cache, 'node', '18.20.8', 30);
   run(s, 'pool-e3', { ROW_USER: 'gx-someone-else' });
   run(s, 'pool-e3', { PITLANE_TOOLCACHE_PRUNE: 'off' });
-  for (const d of ['0', '-3', '14d', '1.5']) {
+  // A day count too large for the arithmetic would wrap the cutoff into the future.
+  for (const d of ['0', '-3', '14d', '1.5', '10000', '200000000000000']) {
     const p = run(s, 'pool-e3', { PITLANE_TOOLCACHE_DAYS: d });
     assert.equal(p.status, 0, p.stderr);
-    assert.match(p.stdout, /is not a whole number of days; not pruned/);
+    assert.match(p.stdout, /is not a whole number of days from 1 to 9999; not pruned/);
   }
   assert.ok(has(s, 'node', '18.20.8'));
 });
@@ -150,20 +155,58 @@ test('a symlink the job left is never followed: its target stays', { skip: proce
 // Both need a mode bit that holds: root passes it, and Git Bash on Windows does not keep it.
 const MODES = process.platform === 'win32' ? 'mode bits do not hold on Windows' : process.getuid?.() === 0 && 'root passes mode bits';
 
-test('a marker that cannot be removed keeps the whole version: no files go while it says the version is whole', { skip: MODES }, () => {
+test('a version that cannot be renamed out of the way stays whole, marker and files', { skip: MODES }, () => {
   const s = setup();
   version(s.cache, 'node', '18.20.8', 30);
-  const ver = join(s.cache, 'node', '18.20.8');
-  chmodSync(ver, 0o555);
+  const tool = join(s.cache, 'node');
+  chmodSync(tool, 0o555);
   try {
     const p = run(s);
     assert.equal(p.status, 0, p.stderr);
-    assert.ok(existsSync(join(ver, 'x64.complete')), 'the marker stays');
-    assert.ok(existsSync(join(ver, 'x64', 'bin', 'node')), 'and so do the files it vouches for');
+    assert.ok(existsSync(join(tool, '18.20.8', 'x64.complete')), 'the marker stays');
+    assert.ok(existsSync(join(tool, '18.20.8', 'x64', 'bin', 'node')), 'and so do the files it vouches for');
     assert.doesNotMatch(p.stdout, /removed/);
   } finally {
-    chmodSync(ver, 0o755);
+    chmodSync(tool, 0o755);
   }
+});
+
+test('a directory a job left without write permission does not leave a half-removed version where setup-* looks', { skip: MODES }, () => {
+  const s = setup();
+  version(s.cache, 'node', '18.20.8', 30);
+  chmodSync(join(s.cache, 'node', '18.20.8', 'x64', 'bin'), 0o555);
+  const p = run(s);
+  assert.equal(p.status, 0, p.stderr);
+  assert.ok(!has(s, 'node', '18.20.8'));
+  assert.deepEqual(readdirSync(join(s.cache, 'node')), [], 'the renamed copy is deleted too');
+  assert.match(p.stdout, /removed, unused for 14 days: node\/18\.20\.8/);
+});
+
+test('a version with a file it cannot read stays: that file\'s access time says nothing of its use', { skip: MODES }, () => {
+  const s = setup();
+  version(s.cache, 'node', '18.20.8', 30);
+  const f = join(s.cache, 'node', '18.20.8', 'x64', 'LICENSE');
+  chmodSync(f, 0o000);
+  try {
+    run(s);
+  } finally {
+    chmodSync(f, 0o644);
+  }
+  assert.ok(has(s, 'node', '18.20.8'));
+  assert.ok(existsSync(join(s.cache, 'node', '18.20.8', 'x64.complete')));
+});
+
+test('what an earlier removal left is deleted at the next prune and not named as removed', () => {
+  const s = setup();
+  const left = join(s.cache, 'node', '.pitlane-prune.16.20.2');
+  mkdirSync(join(left, 'x64'), { recursive: true });
+  writeFileSync(join(left, 'x64', 'node'), 'x');
+  version(s.cache, 'node', '24.22.1', 0);
+  const p = run(s);
+  assert.equal(p.status, 0, p.stderr);
+  assert.ok(!existsSync(left));
+  assert.ok(has(s, 'node', '24.22.1'));
+  assert.doesNotMatch(p.stdout, /removed/);
 });
 
 test('a version find cannot read all of keeps: a used file may be in the part it could not read', { skip: MODES }, () => {

@@ -51,8 +51,10 @@ directory and the tool cache keep the row's name. Nothing else about the cycle c
   times the number of listed rows per version kept; the supervisor's disk class watches it. A seeded
   read-only base layer is the fix if that grows. The mint step prunes the row's own cache at most
   once a day, before the cycle's job can start: a tool version none of whose files was read for
-  `PITLANE_TOOLCACHE_DAYS` days (default 14) is removed, as the row's account, and setup-* downloads
-  it again if a later job asks for it. `PITLANE_TOOLCACHE_PRUNE=off` turns it off; the day stamps are
+  `PITLANE_TOOLCACHE_DAYS` days (default 14, at most 9999) and one day more, since relatime may not
+  record a read within a day of the last one, is renamed out of setup-*'s way in one step and then
+  removed, as the row's account, and setup-* downloads it again if a later job asks for it. A
+  version it cannot rename, or one with a file it cannot read, stays. `PITLANE_TOOLCACHE_PRUNE=off` turns it off; the day stamps are
   root-only under `PITLANE_PRUNE_ROOT` (default `/srv/gha/.prune`). A tier cache, shared by rows
   running jobs, is not pruned.
 - Shared key files stay readable through a supplementary group: the unit adds
