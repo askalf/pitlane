@@ -51,9 +51,9 @@ jobs:
     # anything is fetched.
     if: github.event_name == 'workflow_dispatch'
     # Pinned so a change to the review workflow reaches this repository only through a reviewed bump here.
-    uses: askalf/ci/.github/workflows/redline-review.yml@041291c2272618aede0ff6de60acd9e572ad231d # main 2026-12-13, askalf/ci#308
+    uses: askalf/ci/.github/workflows/redline-review.yml@732833dc4fbcefd2ec07c14750b88f3487501ab2 # main 2026-12-14, askalf/ci#316
     with:
-      redline-ref: 041291c2272618aede0ff6de60acd9e572ad231d
+      redline-ref: 732833dc4fbcefd2ec07c14750b88f3487501ab2
       runner-label: redline
       # A second lens: once the review approves a head, the same job runs a second review as this
       # account, with the narrower rubric the runner supplies for it. A pull request that only moves
