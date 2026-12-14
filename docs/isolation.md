@@ -48,8 +48,13 @@ directory and the tool cache keep the row's name. Nothing else about the cycle c
 - Tool cache: `/var/lib/gha/toolcache/<row>`, owned by the row's account. A row serves one repository
   and the cache persists across that row's cycles, so a repo keeps its warm toolchains and cannot
   poison another repo's. Disk: node 22 unpacked is about 200 MB, so the worst case is about 200 MB
-  times the number of listed rows; the supervisor's disk class watches it. A seeded read-only base layer
-  is the fix if that grows.
+  times the number of listed rows per version kept; the supervisor's disk class watches it. A seeded
+  read-only base layer is the fix if that grows. The mint step prunes the row's own cache at most
+  once a day, before the cycle's job can start: a tool version none of whose files was read for
+  `PITLANE_TOOLCACHE_DAYS` days (default 14) is removed, as the row's account, and setup-* downloads
+  it again if a later job asks for it. `PITLANE_TOOLCACHE_PRUNE=off` turns it off; the day stamps are
+  root-only under `PITLANE_PRUNE_ROOT` (default `/srv/gha/.prune`). A tier cache, shared by rows
+  running jobs, is not pruned.
 - Shared key files stay readable through a supplementary group: the unit adds
   `SupplementaryGroups=gha-exec`, so `/etc/askalf/fix-exec.env` (`root:gha-exec` 640) still works for
   rows that need it. The tier boundary (exec versus Redline versus OSS) is unchanged. A row that
