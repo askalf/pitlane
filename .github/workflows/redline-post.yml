@@ -21,9 +21,9 @@ permissions:
 jobs:
   post:
     # Pinned so a change to the post reaches this repository only through a reviewed bump here.
-    uses: askalf/ci/.github/workflows/redline-post-verdict.yml@041291c2272618aede0ff6de60acd9e572ad231d # main 2026-12-13, askalf/ci#308
+    uses: askalf/ci/.github/workflows/redline-post-verdict.yml@732833dc4fbcefd2ec07c14750b88f3487501ab2 # main 2026-12-14, askalf/ci#316
     with:
-      redline-ref: 041291c2272618aede0ff6de60acd9e572ad231d
+      redline-ref: 732833dc4fbcefd2ec07c14750b88f3487501ab2
       second-reviewer-login: sprayberry-secondread
     secrets:
       reviewer-token: ${{ secrets.REDLINE_REVIEWER_TOKEN }}
