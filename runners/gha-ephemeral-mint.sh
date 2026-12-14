@@ -236,7 +236,7 @@ keep_worker_timing() {
 # the call below runs it in a subshell with the ERR trap and errexit off.
 prune_tool_cache() {
   [ "${PITLANE_TOOLCACHE_PRUNE:-on}" = on ] || return 0
-  local cache="${RUNNER_TOOL_CACHE:-}" days="${PITLANE_TOOLCACHE_DAYS:-14}" stamps="${PITLANE_PRUNE_ROOT:-$POOL_ROOT/.prune}" gone
+  local cache="${RUNNER_TOOL_CACHE:-}" days="${PITLANE_TOOLCACHE_DAYS:-14}" stamps="${PITLANE_PRUNE_ROOT:-$POOL_ROOT/.prune}" out gone
   [ -n "$cache" ] && [ "$cache" = "${GHA_TOOLCACHE:-/var/lib/gha/toolcache}/$NAME" ] || return 0
   [[ "$days" =~ ^[1-9][0-9]{0,3}$ ]] || { log "toolcache: PITLANE_TOOLCACHE_DAYS=$days is not a whole number of days from 1 to 9999; not pruned"; return 0; }
   [ -d "$cache" ] && [ ! -L "$cache" ] && [ "$(stat -c %U -- "$cache")" = "$user" ] || return 0
@@ -247,27 +247,49 @@ prune_tool_cache() {
   [ "$(id -u)" != 0 ] || chown root:root -- "$stamps" || return 0
   chmod 700 -- "$stamps" && touch -- "$stamps/$NAME" || { log "toolcache: no stamp at $stamps/$NAME; not pruned"; return 0; }
   # find does not follow symlinks: a linked <tool> is not entered, a linked <version> is not a directory.
-  # A version is kept when find could not read all of it (pipefail: a used file may be in the part
-  # it skipped), when one of its files is unreadable (its access time says nothing of its use) or
-  # when it cannot be renamed. The row owns what it renamed, so u+w lets the delete through a
-  # directory a job left without write permission.
-  gone=$(runuser -u "$user" -- timeout 120 bash -c '
+  # A version is kept when find could not read all of it (pipefail: a used file may be in the part it
+  # skipped), when one of its files is unreadable (its access time says nothing of its use) or when it
+  # cannot be renamed. The rename is Python's os.rename, the rename(2) call alone: a rename the
+  # filesystem refuses fails and is never done as a copy and a delete, which a timeout could cut short
+  # in the version itself. rename(2) would replace an empty directory at the copy's name, so a name
+  # already taken keeps the version. python3 runs isolated (-I: no user site-packages, no PYTHON*
+  # variables, no current directory on its path): runuser gives it the row's home, which is the
+  # instance directory the last job could write and the reset below has not cleared yet, so without -I
+  # a .pth file a job left under it would run here. A stale version kept for an unreadable file, a
+  # taken copy name or a failed rename (python3 missing included) is logged with the reason, and waits
+  # for the next prune. The child reports one record a line, and a job chose the names in them: each
+  # name goes out shell-quoted (printf %q; a name with no character the shell treats specially is
+  # unchanged), so a name with a newline or a space in it is one name on one line and cannot pass for
+  # another record, and the rename's error text has its control characters turned to spaces. The row
+  # owns what it renamed, so u+w on its directories lets the delete through one a job left without
+  # write permission; files keep their modes, since a file can be a hard link into a version that
+  # stays. A copy left by a delete that did not finish is never taken for a version.
+  out=$(runuser -u "$user" -- timeout 120 bash -c '
     set -o pipefail
     cache=$1 cutoff=$2
+    drop() { find "$1" -type d -exec chmod u+w -- {} +; rm -rf -- "$1"; }
     find "$cache" -mindepth 2 -maxdepth 2 -type d -name ".pitlane-prune.*" -print0 | while IFS= read -r -d "" t; do
-      chmod -R u+w -- "$t"; rm -rf -- "$t"
+      drop "$t"
     done
-    find "$cache" -mindepth 2 -maxdepth 2 -type d -print0 | while IFS= read -r -d "" v; do
+    find "$cache" -mindepth 2 -maxdepth 2 -type d ! -name ".pitlane-prune.*" -print0 | while IFS= read -r -d "" v; do
       newest=$(find "$v" -type f -printf "%A@\n" | sort -n | tail -n 1) || continue
       newest=${newest%.*}
       [ -n "$newest" ] && [ "$newest" -lt "$cutoff" ] || continue
-      [ -z "$(find "$v" -type f ! -readable -print -quit)" ] || continue
+      printf -v n "%q" "${v#"$cache"/}"
+      [ -z "$(find "$v" -type f ! -readable -print -quit)" ] || { printf "kept %s: %s\n" "$n" "a file in it is unreadable, so its access times do not show its use"; continue; }
       t=${v%/*}/.pitlane-prune.${v##*/}
-      [ ! -e "$t" ] && mv -T -- "$v" "$t" || continue
-      printf "%s\n" "${v#"$cache"/}"
-      chmod -R u+w -- "$t"; rm -rf -- "$t"
+      [ ! -e "$t" ] || { printf "kept %s: the name %q beside it is taken\n" "$n" "${t##*/}"; continue; }
+      err=$(python3 -I -c "import os, sys
+try: os.rename(sys.argv[1], sys.argv[2])
+except OSError as e: sys.exit(e.strerror)" "$v" "$t" 2>&1) || { err=${err//[[:cntrl:]]/ }; printf "kept %s: %s\n" "$n" "${err:-the rename failed}"; continue; }
+      printf "gone %s\n" "$n"
+      drop "$t"
     done' prune "$cache" "$(( $(date +%s) - (days + 1) * 86400 ))" 2>/dev/null)
+  gone=$(printf '%s\n' "$out" | sed -n 's/^gone //p')
   [ -z "$gone" ] || log "toolcache: removed, unused for $days days: $(printf '%s' "$gone" | tr '\n' ' ')"
+  printf '%s\n' "$out" | sed -n 's/^kept //p' | while IFS= read -r k; do
+    log "toolcache: not renamed, kept until the next prune: $k"
+  done
 }
 
 # ── 1. instance directory ─────────────────────────────────────────────────

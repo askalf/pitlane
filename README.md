@@ -98,7 +98,9 @@ You need:
 - for the fast start, GitHub's `workflow_job` webhook delivered to the dispatcher's loopback port
   (7311 by default) through a tunnel or reverse proxy.
 
-`runners/install.sh check` says which of these the host has. Then:
+`runners/install.sh check` says which of these the host has. The tool cache prune also uses
+python3, which the check does not ask for: without it the prune removes nothing, and logs each
+stale version it kept. Then:
 
 1. Copy [runners/examples/minimal/](runners/examples/minimal/) (one repository, one row,
    [docs/example-minimal.md](docs/example-minimal.md)) or the fuller
