@@ -217,11 +217,55 @@ keep_worker_timing() {
     | while read -r old; do rm -f -- "$root/$NAME/$old"; done
 }
 
+# The row's own tool cache, pruned of the tool versions no job has used for PITLANE_TOOLCACHE_DAYS
+# days. setup-node, setup-python and the like download each version a job asks for into
+# RUNNER_TOOL_CACHE (<tool>/<version>/<arch>, with <arch>.complete beside it) and nothing removed
+# one, so a cache kept every version any job ever asked for, used or not. Only a row's own cache is
+# pruned, $GHA_TOOLCACHE/<row> (an isolated row's, docs/isolation.md): this step
+# runs before this cycle's job can start and the previous cycle's processes are gone (see
+# keep_worker_timing), so nothing of the row is using it. A tier cache is shared by rows running
+# jobs now and is left alone. "Used" is a file's access time: / is mounted relatime, so running a
+# tool's binary updates it at least once a day. At most once a day per row, by a root-only stamp
+# under PITLANE_PRUNE_ROOT. The removal runs as the row's account, which owns the cache: a job can
+# leave a symlink there, and that account can remove nothing a job of the row could not. The
+# version's .complete markers go first, so a removal cut short leaves a version setup-* downloads
+# again, never one it takes as whole. PITLANE_TOOLCACHE_PRUNE=off turns it off. It never stops a
+# start: the call below runs it in a subshell with the ERR trap and errexit off.
+prune_tool_cache() {
+  [ "${PITLANE_TOOLCACHE_PRUNE:-on}" = on ] || return 0
+  local cache="${RUNNER_TOOL_CACHE:-}" days="${PITLANE_TOOLCACHE_DAYS:-14}" stamps="${PITLANE_PRUNE_ROOT:-$POOL_ROOT/.prune}" gone
+  [ -n "$cache" ] && [ "$cache" = "${GHA_TOOLCACHE:-/var/lib/gha/toolcache}/$NAME" ] || return 0
+  [[ "$days" =~ ^[1-9][0-9]*$ ]] || { log "toolcache: PITLANE_TOOLCACHE_DAYS=$days is not a whole number of days; not pruned"; return 0; }
+  [ -d "$cache" ] && [ ! -L "$cache" ] && [ "$(stat -c %U -- "$cache")" = "$user" ] || return 0
+  [ -z "$(find "$stamps/$NAME" -maxdepth 0 -mmin -1440 2>/dev/null)" ] || return 0
+  # No stamp, no prune: without it the walk would run on every cycle.
+  mkdir -p -- "$stamps" || return 0
+  [ ! -L "$stamps" ] || { log "toolcache: $stamps is a symlink; not pruned"; return 0; }
+  [ "$(id -u)" != 0 ] || chown root:root -- "$stamps" || return 0
+  chmod 700 -- "$stamps" && touch -- "$stamps/$NAME" || { log "toolcache: no stamp at $stamps/$NAME; not pruned"; return 0; }
+  # find does not follow symlinks: a linked <tool> is not entered, a linked <version> is not a directory.
+  # A version is kept when find could not read all of it (pipefail: a used file may be in the part
+  # it skipped) or when a marker of it could not be removed (the files must not go while a marker
+  # still says the version is whole).
+  gone=$(runuser -u "$user" -- timeout 120 bash -c '
+    set -o pipefail
+    cache=$1 cutoff=$2
+    find "$cache" -mindepth 2 -maxdepth 2 -type d -print0 | while IFS= read -r -d "" v; do
+      newest=$(find "$v" -type f -printf "%A@\n" | sort -n | tail -n 1) || continue
+      newest=${newest%.*}
+      [ -n "$newest" ] && [ "$newest" -lt "$cutoff" ] || continue
+      find "$v" -mindepth 1 -maxdepth 1 -type f -name "*.complete" -delete || continue
+      rm -rf -- "$v" && printf "%s\n" "${v#"$cache"/}"
+    done' prune "$cache" "$(( $(date +%s) - days * 86400 ))" 2>/dev/null)
+  [ -z "$gone" ] || log "toolcache: removed, unused for $days days: $(printf '%s' "$gone" | tr '\n' ' ')"
+}
+
 # ── 1. instance directory ─────────────────────────────────────────────────
 mkdir -p "$dir"
 [ ! -L "$dir" ] || fail "$dir is a symlink; refusing"
 chown "root:$user" "$dir"
 chmod 1770 "$dir"
+( trap - ERR; set +e; prune_tool_cache ) || true
 ( trap - ERR; set +e; keep_worker_timing ) || true
 # Reset: everything except the root-owned runner copy and its pin marker goes. `rm -rf` on a
 # symlink removes the link, not what it points at, so a planted link is harmless here.
