@@ -18,12 +18,13 @@ RuntimeDirectory=askalf/pitlane
 RuntimeDirectoryMode=0711
 Environment=PITLANE_READ_GID=1001
 RuntimeDirectoryPreserve=yes
+# gha-app-token.sh keeps its tokens in /run/askalf-gha-app, shared with the dispatcher and the mint
+# step. Made before the sandbox (+), which needs the path to exist to make it writable.
+# First: every command below runs in that sandbox, and on a fresh boot the path is not there yet.
+ExecStartPre=+/usr/bin/mkdir -p -m 0700 /run/askalf-gha-app
 # public/ (0755, the mode writePublic gives it) exists before this unit counts as started, so
 # pitlane-public.service, ordered after this unit, has the source of its read-only bind on a fresh boot.
 ExecStartPre=/usr/bin/mkdir -p -m 0755 /run/askalf/pitlane/public
-# gha-app-token.sh keeps its tokens in /run/askalf-gha-app, shared with the dispatcher and the mint
-# step. Made before the sandbox (+), which needs the path to exist to make it writable.
-ExecStartPre=+/usr/bin/mkdir -p -m 0700 /run/askalf-gha-app
 Restart=always
 RestartSec=30
 NoNewPrivileges=yes

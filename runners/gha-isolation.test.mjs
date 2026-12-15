@@ -728,6 +728,7 @@ test('the box state no job may list or read (docs/isolation.md, Host state files
   assert.match(unit('pitlane-supervisor.service'), /^ProtectSystem=strict$/m);
   assert.match(unit('pitlane-supervisor.service'), /^ReadWritePaths=.*(?<= )\/run\/askalf-gha-app(?: |$)/m, 'the App helper can write its cache');
   assert.match(unit('pitlane-supervisor.service'), /^ExecStartPre=\+\/usr\/bin\/mkdir -p -m 0700 \/run\/askalf-gha-app$/m, 'the cache directory exists, root\'s alone, before the sandbox names it');
+  assert.match(unit('pitlane-supervisor.service').match(/^ExecStartPre=.*$/m)[0], /^ExecStartPre=\+.* \/run\/askalf-gha-app$/, 'it is made first: a command without + runs in the sandbox, which fails while the path is missing');
   for (const f of ['pitlane-supervisor.service', 'gha-ondemand.service']) {
     assert.match(unit(f), /^Environment=PITLANE_READ_GID=1001$/m, `${f} gives the dashboard's group read`);
   }
