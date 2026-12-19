@@ -132,7 +132,10 @@ start:
    is not the pool's to guess at, the fix lane's jobs (label `<repo>-fix`) stay on the fix
    rows, the rows meant to hold that lane's key (isolation.md, Key files), and a Dependabot job
    (label `<repo>-deps`) stays on its row, because it runs a new dependency's code and a pool row
-   goes on to serve other repositories. A job that asks for a label ending `-solo` stays on the
+   goes on to serve other repositories. A row that carries the label `no-pool` is never a plain exec
+   row, so a job that only such rows cover, whatever labels it asks for, waits for one of them: a
+   pool row keeps its tool cache from one job to the next, whichever repository each came from, and
+   a `no-pool` row runs jobs with secrets that must not read it. A job that asks for a label ending `-solo` stays on the
    rows that carry that label: it is too large to run beside its own repeat in `gha-exec.slice`
    (platform's Build & Typecheck, label `platform-solo`, peaks near 7 G of the slice's 8 G), so
    its rows decide how many run at once; the same rows' other jobs still reach the pool. It writes one entry per such job into

@@ -490,6 +490,27 @@ pool-e1 pool:askalf exec gha-exec /srv/gha/pool-e1 self-hosted,Linux,X64,pool ep
   assert.deepEqual(plan(rows, {}, [{ id: 9, repo: 'askalf/app', labels: ['self-hosted', 'app-deps'] }], { now: 0, idleMs: 10 * MIN }).start, ['app-deps-e1']);
 });
 
+test('a row that carries no-pool is not a plain row: a job only such rows cover waits for one, never the pool', () => {
+  const rows = managedRows(`
+app-ops-e1 repo:askalf/app exec gha-exec /srv/gha/app-ops-e1 self-hosted,Linux,X64,app-ops,no-pool ephemeral
+app-ops-e2 repo:askalf/app exec gha-exec /srv/gha/app-ops-e2 self-hosted,Linux,X64,app-ops,no-pool ephemeral
+other-exec-e1 repo:askalf/other exec gha-exec /srv/gha/other-exec-e1 self-hosted,Linux,X64,other-exec ephemeral
+pool-e1 pool:askalf exec gha-exec /srv/gha/pool-e1 self-hosted,Linux,X64,pool ephemeral
+`);
+  const allBusy = { 'app-ops-e1': busy, 'app-ops-e2': busy, 'other-exec-e1': busy };
+  const one = (repo, labels) => plan(rows, allBusy, [{ id: 9, repo, labels }], { now: 0, idleMs: 10 * MIN });
+  const none = { start: [], park: [], room: [], held: 0, queue: [] };
+  assert.deepEqual(one('askalf/other', ['self-hosted', 'other-exec']).start, ['pool-e1'], 'another repository\'s plain jobs still reach the pool');
+  assert.deepEqual(one('askalf/app', ['self-hosted', 'app-ops']), none);
+  assert.deepEqual(one('askalf/app', ['self-hosted', 'Linux', 'APP-OPS']), none, 'labels compare without case');
+  assert.deepEqual(one('askalf/app', ['self-hosted']), none, 'a job that asks only for self-hosted, which the no-pool rows also cover, does not reach the pool through them');
+  assert.deepEqual(one('askalf/app', ['self-hosted', 'Linux', 'X64']), none);
+  for (const labels of [['self-hosted', 'app-ops'], ['self-hosted']]) {
+    assert.deepEqual(kickPlan(rows, allBusy, { id: 9, repo: 'askalf/app', labels }), { queue: false, start: null, take: null }, labels.join(','));
+  }
+  assert.deepEqual(plan(rows, { 'app-ops-e1': busy }, [{ id: 9, repo: 'askalf/app', labels: ['self-hosted', 'app-ops'] }], { now: 0, idleMs: 10 * MIN }).start, ['app-ops-e2'], 'with a row free, it starts there');
+});
+
 test('a build-lane job stays on its own row, which has the lane\'s key and the run account: it waits for that row, never the pool', () => {
   const rows = managedRows(`
 app-exec-e1 repo:askalf/app exec gha-exec /srv/gha/app-exec-e1 self-hosted,Linux,X64,app-exec ephemeral

@@ -164,6 +164,11 @@ const isPool = (row) => Boolean(row?.pool);
  * (docs/run-accounts.md), which a pool row does not.
  * A Dependabot job (label <repo>-deps) stays on its row the other way round: it runs a new
  * dependency's code, and a pool row goes on to serve other repositories' jobs, secrets included.
+ * A row that carries the label no-pool is never a plain exec row, so a job that only such rows cover,
+ * whatever labels it asks for, waits for one of them: a pool row keeps its own tool cache from one job
+ * to the next, whichever repository each came from, so its cache may hold what another repository's
+ * pull request wrote there, and a no-pool row runs jobs with secrets that must not read it. The
+ * manifest says which rows carry it.
  * A job that asks for a label ending -solo runs only on the rows that carry that label, never the
  * pool: it is a job whose memory peak is most of gha-exec.slice, so two of it must never run at once,
  * and its own rows decide how many can. A row carrying a -solo label still serves its other labels'
@@ -171,9 +176,10 @@ const isPool = (row) => Boolean(row?.pool);
  */
 const LANE_LABEL = /-(fix|review|deps|buildlane)$/;
 const SOLO_LABEL = /-solo$/;
+const NO_POOL_LABEL = 'no-pool';
 const poolFor = (rows, job) => {
   if (job.labels.some((l) => SOLO_LABEL.test(String(l).toLowerCase()))) return [];
-  const plain = rows.some((r) => r.repo === job.repo && isExec(r) && covers(r, job) && !r.labels.some((l) => LANE_LABEL.test(l)));
+  const plain = rows.some((r) => r.repo === job.repo && isExec(r) && covers(r, job) && !r.labels.some((l) => LANE_LABEL.test(l) || l === NO_POOL_LABEL));
   return plain ? rows.filter((r) => isPool(r) && job.repo.startsWith(`${r.pool}/`)) : [];
 };
 /** The rows with only the first `max` pool rows (manifest order) kept: the roll-in knob (POOL_MAX); null keeps all, 0 turns the pool off. */
