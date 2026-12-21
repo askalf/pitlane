@@ -89,6 +89,13 @@ Add the rows to `runners.manifest`, deploy, then on the host run `gha-runners-ap
 `gha-runners-apply.sh apply --restart-idle`. `apply` holds a row whose directory is missing
 instead of enabling it: an enabled unit without its directory crash-loops (status 226).
 
+On a host whose dispatcher runs, add `--parked` (`apply --restart-idle --parked`) when the new rows
+are many or work is queued for them. Without it `apply` starts each new repository row, so the new
+rows all listen at once, and GitHub gives a listening row a queued job whatever the dispatcher's caps
+say, until the dispatcher has parked the idle ones. With it `apply` enables each new repository row
+stopped, under a park mark, as it does a pool row: the dispatcher starts the row for a queued job,
+inside the exec and Redline caps, and starts a row it keeps warm.
+
 For a row in a repository the registration token does not cover yet, `apply` also holds the row and
 says which token file and repository: add the repository to the fine-grained token (Administration read
 and write; for an org row, Self-hosted runners write) and run `apply` again. An enabled unit without that

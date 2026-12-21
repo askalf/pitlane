@@ -137,6 +137,26 @@ test('a row whose runner starts is enabled and running, and a second apply leave
   }
 });
 
+test('with --parked a repository row is enabled under a park mark and not started, and a later apply --restart-idle leaves it stopped', posixOnly, (t) => {
+  const h = host(t);
+  const r = h.apply('ENABLE_PARKED=1');
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, new RegExp(`ENABLE  ${reEscape(UNIT)} \\(parked`));
+  assert.deepEqual(h.enabled(), [UNIT, UNIT2]);
+  assert.deepEqual(h.active(), [], 'nothing is started');
+  for (const u of [UNIT, UNIT2]) assert.ok(existsSync(join(h.root, 'park', u)), `${u} has its park mark`);
+  // The drop-ins this run wrote wait for each row's next start: the idle restart pass finds the row
+  // stopped and starts nothing.
+  const again = h.apply('ENABLE_PARKED=1', '--restart-idle');
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  assert.deepEqual(h.active(), [], 'and the idle restart pass starts nothing either');
+  assert.doesNotMatch(h.calls(), /^systemctl (start|restart) /m);
+  // Without the option the same two rows are started (the test above); the option reaches the
+  // script's setting only through --parked on plan or apply.
+  assert.match(SCRIPT, /^ENABLE_PARKED=0\b/m);
+  assert.match(SCRIPT, /case "\$cmd" in plan\|apply\) for arg in "\$@"; do case "\$arg" in --restart-idle\) restart=\$arg ;; --parked\) ENABLE_PARKED=1 ;; esac; done ;; esac/);
+});
+
 test('a runner whose first start fails has its enable undone, the rows after it still have their turn, apply fails, and the next apply starts it', posixOnly, (t) => {
   const h = host(t);
   h.write('startfail', `${UNIT}\n`);
