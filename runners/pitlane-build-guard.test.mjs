@@ -364,6 +364,66 @@ test('a fix row\'s rule names no branch: its repository\'s fix workflow runs whe
   assertRefused(guard(rd({ file: 'redline.yml' }), { ...fix, list: null, rule: 'askalf/app - redline.yml\n' }), notListed('askalf/app', 'redline.yml', 'main'), 'a redline.yml rule with no branch');
 });
 
+test('a probe row runs each job its rule file lists, for a push, a schedule or a dispatch, and no other job', () => {
+  const RULE = 'askalf/app main probe-a.yml\naskalf/app next probe-b.yml\n';
+  // The probe row's account, as the system gives it its groups.
+  const probe = { rule: RULE, groups: 'gx-test gha-probe', list: null };
+  for (const event of ['push', 'schedule', 'workflow_dispatch']) {
+    assertRan(guard(job({ file: 'probe-a.yml', event }), probe), `askalf/app probe-a.yml on main (${event}) is on this runner's list`, `the first line, ${event}`);
+    assertRan(guard(job({ file: 'probe-b.yml', branch: 'next', event }), probe), `askalf/app probe-b.yml on next (${event}) is on this runner's list`, `the second line, ${event}`);
+  }
+  for (const event of ['pull_request', 'pull_request_target', 'repository_dispatch', 'workflow_run']) {
+    assertRefused(guard(job({ file: 'probe-a.yml', event }), probe), notEvent(event), event);
+  }
+  // A line's branch is its job's branch: no line is read for another.
+  assertRefused(guard(job({ file: 'probe-a.yml', branch: 'next', event: 'push' }), probe), notListed('askalf/app', 'probe-a.yml', 'next'), 'the first line\'s file on the second line\'s branch');
+  assertRefused(guard(job({ file: 'other.yml', event: 'schedule' }), probe), notListed('askalf/app', 'other.yml', 'main'), 'an unlisted workflow');
+  assertRefused(guard(job({ repo: 'askalf/other', file: 'probe-a.yml', event: 'schedule' }), probe), notListed('askalf/other', 'probe-a.yml', 'main'), 'another repository');
+  assertRefused(guard({ ...job({ file: 'probe-a.yml', event: 'push' }), GITHUB_REF: 'refs/tags/v1' }, probe), 'GITHUB_REF is not a branch', 'a tag');
+  // The host's list and the bootstrap deploy are root rows': a probe row reads neither.
+  assertRefused(guard(job({ event: 'schedule' }), { ...probe, list: LIST }), notListed('askalf/app', 'web-deploy.yml', 'main'), 'a job only the host\'s list names');
+  const [brepo, bbranch, bfile] = BOOTSTRAP.split(' ');
+  assertRefused(guard(job({ repo: brepo, branch: bbranch, file: bfile }), probe), notListed(brepo, bfile, bbranch), 'the bootstrap deploy');
+  // A line of another shape names no job: the fix lane's `-`, a fourth field, a CR, a comment.
+  for (const [what, rule] of [
+    ['a line with no branch', 'askalf/app - probe-a.yml\n'],
+    ['a fourth field', 'askalf/app main probe-a.yml extra\n'],
+    ['a CR', 'askalf/app main probe-a.yml\r\n'],
+    ['a comment', '# askalf/app main probe-a.yml\n'],
+    ['an empty file', ''],
+  ]) {
+    assertRefused(guard(job({ file: 'probe-a.yml', event: 'schedule' }), { ...probe, rule }), notListed('askalf/app', 'probe-a.yml', 'main'), what);
+  }
+  // A line that is not the last still counts when the last has no newline.
+  assertRan(guard(job({ file: 'probe-b.yml', branch: 'next', event: 'push' }), { ...probe, rule: RULE.trimEnd() }), "askalf/app probe-b.yml on next (push) is on this runner's list", 'a last line with no newline');
+  // A redline.yml line is never a probe row's: a review runs on a Redline row alone.
+  assertRefused(guard(job({ file: 'redline.yml', event: 'workflow_dispatch' }), { ...probe, rule: 'askalf/app main redline.yml\n' }), notListed('askalf/app', 'redline.yml', 'main'), 'a redline.yml line');
+  // No rule file, a link or an unreadable one: no job.
+  assertRefused(guard(job({ file: 'probe-a.yml', event: 'schedule' }), { ...probe, rule: 'missing' }), notListed('askalf/app', 'probe-a.yml', 'main'), 'no rule file');
+  const linked = guard(job({ event: 'schedule' }), { ...probe, rule: 'link' });
+  if (linked) assertRefused(linked, notListed('askalf/app', 'web-deploy.yml', 'main'), 'a linked rule file');
+});
+
+test('only an account in the probe lane\'s group reads its rule file that way: any other reads one line and runs a dispatch alone', () => {
+  const RULE = 'askalf/app main probe-a.yml\naskalf/app next probe-b.yml\n';
+  const only = (event) => `a ${event} job never runs on this runner: only its one workflow_dispatch job does`;
+  // An account outside the group: the first line alone, and a dispatch alone.
+  assertRan(guard(rd({ file: 'probe-a.yml' }), { rule: RULE, list: null }), "askalf/app probe-a.yml on main (workflow_dispatch) is on this runner's list", 'the first line, outside the group');
+  assertRefused(guard(rd({ file: 'probe-b.yml', branch: 'next' }), { rule: RULE }), notListed('askalf/app', 'probe-b.yml', 'next'), 'the second line, outside the group');
+  assertRefused(guard(job({ file: 'probe-a.yml', event: 'schedule' }), { rule: RULE }), only('schedule'), 'a schedule, outside the group');
+  // Groups that cannot be read: no job at all.
+  assertRefused(guard(job({ file: 'probe-a.yml', event: 'push' }), { rule: RULE, idFails: true }), only('push'), 'a push, groups unreadable');
+  assertRefused(guard(rd({ file: 'probe-a.yml' }), { rule: RULE, idFails: true }), notListed('askalf/app', 'probe-a.yml', 'main'), 'a dispatch, groups unreadable');
+  // A Redline row is never a probe row, whatever other group its account has.
+  for (const [what, vars, groups] of [
+    ['its listener says so', { PITLANE_REDLINE_ROW: '1' }, 'gx-test gha-probe'],
+    ['its account is in the review keys\' group', {}, 'gx-test gha-probe gha-redline'],
+  ]) {
+    assertRefused(guard({ ...job({ file: 'probe-a.yml', event: 'schedule' }), ...vars }, { rule: RULE, groups }), only('schedule'), `a schedule on a Redline row: ${what}`);
+    assertRefused(guard({ ...rd({ file: 'probe-b.yml', branch: 'next' }), ...vars }, { rule: RULE, groups }), notListed('askalf/app', 'probe-b.yml', 'next'), `the second line on a Redline row: ${what}`);
+  }
+});
+
 test("on a Redline row the rule that admits a job must be the very redline.yml rule its listener verified, on the default branch GitHub gives at job start", () => {
   const red = { PITLANE_REDLINE_ROW: '1', PITLANE_REDLINE_RULE: 'askalf/app main redline.yml', GITHUB_WORKFLOW_SHA: TIP };
   assertRan(guard({ ...rd({ file: 'redline.yml' }), ...red }, { list: null, rule: 'askalf/app main redline.yml\n', liveDefault: 'main' }), "askalf/app redline.yml on main (workflow_dispatch) is on this runner's list", 'its review');

@@ -55,6 +55,13 @@ BUILDLANE_RULES="${GHA_BUILDLANE_RULES:-/etc/askalf/buildlane-rules}"
 # names no branch: `-` in the branch's place.
 FIX_GROUP=gha-fix
 FIXLANE_WORKFLOW="- redline-fix.yml"
+# The probe lane's key file group: a row in it runs its repository's workflows on the host's list of
+# workflows (PROBE_ALLOW, the list a root row's guard reads) and no other job, for a push, a schedule
+# or a workflow_dispatch (pitlane-build-guard.sh). Its account cannot read that list, which is
+# root's, so apply writes the list's lines for the row's repository to a rule file under
+# BUILDLANE_RULES, like a build-lane row's. A row whose repository has no line there is held.
+PROBE_GROUP=gha-probe
+PROBE_ALLOW="${GHA_PROBE_ALLOW:-/etc/askalf/runners.build-allow}"
 # One reconcile at a time, by a lock in a directory of root's own, 0700: a job's account, which can
 # read /run, cannot open the lock to hold it.
 APPLY_LOCK_DIR="${GHA_APPLY_LOCK_DIR:-/run/gha-runners-apply}"
@@ -416,7 +423,14 @@ isolated_keyrow() {  # isolated_keyrow <row>: the list gives the row the build l
   [ "$g" = "groups=${BUILDLANE_GROUP:-gha-buildlane}" ] || [ "$g" = "groups=${RUNAS_GROUP:-gha-runas}" ] || isolated_buildrunas "$1"
 }
 
-rule_line() {  # rule_line <row> <manifest text>: the one job both lists give a guarded row (build lane, fix lane, or Redline with dispatch=), `<owner/repo> <branch> <file>`; nothing for any other row
+probe_rule() {  # probe_rule <owner/repo>: the lines of the host's list of workflows for that repository, as the guard reads a line (# starts a comment, three fields, no CR, its shapes), in the list's order, none twice and never a redline.yml
+  printf '%s\n' "${PROBE_ALLOW_SNAP-}" | awk -v r="$1" -v shape='^[A-Za-z0-9-]+/[A-Za-z0-9._-]+ [A-Za-z0-9._/-]+ [A-Za-z0-9._-]+[.]ya?ml$' '
+    { sub(/#.*/, "") }
+    /\r/ { next }
+    NF == 3 && $1 == r && $3 != "redline.yml" && ($1 " " $2 " " $3) ~ shape && !seen[$2 " " $3]++ { print $1, $2, $3 }'
+}
+
+rule_line() {  # rule_line <row> <manifest text>: the jobs the lists give a guarded row: one line `<owner/repo> <branch> <file>` for a build-lane row, a fix row or a Redline row with dispatch=, the host's list's lines for its repository for a probe row; nothing for any other row
   local scope repo line rc=0 wf
   # A dispatch= word decides first (dispatch_rule, isolate_row's own test): a rule for a row it
   # describes, none for one it cannot (that row runs no job).
@@ -427,10 +441,12 @@ rule_line() {  # rule_line <row> <manifest text>: the one job both lists give a 
   # fix lane's group.
   if isolated_keyrow "$1"; then wf=${BUILDLANE_WORKFLOW:-main redline-build.yml}
   elif [ "$rc" = 2 ] && [ "$(isolated_groups "$1")" = "groups=${FIX_GROUP:-gha-fix}" ]; then wf=${FIXLANE_WORKFLOW:-- redline-fix.yml}
+  elif [ "$rc" = 2 ] && [ "$(isolated_groups "$1")" = "groups=${PROBE_GROUP:-gha-probe}" ]; then wf=""
   else return 0; fi
   scope=$(printf '%s\n' "$2" | awk -v n="$1" '$1 == n { print $2; exit }')
   repo=${scope#repo:}
   { [ "$scope" != "$repo" ] && printf '%s' "$repo" | grep -Eqx '[A-Za-z0-9-]+/[A-Za-z0-9._-]+'; } || return 0
+  if [ -z "$wf" ]; then probe_rule "$repo"; return 0; fi
   printf '%s %s\n' "$repo" "$wf"
 }
 
@@ -545,6 +561,16 @@ isolate_row() {  # isolate_row <mode> <row> <unit> <tier account> <dir> [<scope>
       printf '%s' "$repo" | grep -Eqx '[A-Za-z0-9-]+/[A-Za-z0-9._-]+' && [ "$scope" != "$repo" ] \
         || { log "  hold    $unit: a fix row needs its repo: scope for its workflow guard"; return 1; }
       line="$repo ${FIXLANE_WORKFLOW:-- redline-fix.yml}"
+      rule="$BUILDLANE_RULES/$name"
+    # A row that reads the probe lane's key file (its group) runs only its repository's workflows on
+    # the host's list; without a repo: scope, or with no line of its repository there, it is held
+    # rather than run unguarded.
+    elif [ "$(isolated_groups "$name")" = "groups=${PROBE_GROUP:-gha-probe}" ]; then
+      repo=${scope#repo:}
+      printf '%s' "$repo" | grep -Eqx '[A-Za-z0-9-]+/[A-Za-z0-9._-]+' && [ "$scope" != "$repo" ] \
+        || { log "  hold    $unit: a probe row needs its repo: scope for its workflow guard"; return 1; }
+      line=$(probe_rule "$repo")
+      [ -n "$line" ] || { log "  hold    $unit: a probe row needs a line of its repository in ${PROBE_ALLOW:-/etc/askalf/runners.build-allow} for its workflow guard"; return 1; }
       rule="$BUILDLANE_RULES/$name"
     fi
     want=$(isolated_dropin "$name" "$grp" "$cache" "$dir" "$rule" "$unguarded")
@@ -1068,6 +1094,14 @@ reconcile() {  # reconcile <plan|apply> [--restart-idle]
   # (written elsewhere, then renamed over it).
   [ -f "$ISOLATED_FILE" ] && ISOLATED_SNAP=$(cat -- "$ISOLATED_FILE") \
     || die "$ISOLATED_FILE is missing or cannot be read; nothing was changed (an empty file means no row is isolated)"
+  # The host's list of workflows, read once: the probe rows' rules are its lines. A list that is not
+  # there, is a link or cannot be read gives no line, so each probe row loses its rule in the sweep and
+  # is held in its turn: its guard then lets no job run.
+  local probe_allow=${PROBE_ALLOW:-/etc/askalf/runners.build-allow}
+  PROBE_ALLOW_SNAP=""
+  if [ -f "$probe_allow" ] && [ ! -L "$probe_allow" ]; then
+    PROBE_ALLOW_SNAP=$(cat -- "$probe_allow" 2>/dev/null) || PROBE_ALLOW_SNAP=""
+  fi
   # The run accounts next, from that same read: a listed row's account and the broker's socket stand
   # before any runner below can start and take a job, and a revoked row's commands are stopped
   # whatever happens below. A runas row whose run account or broker is not ready is not enabled

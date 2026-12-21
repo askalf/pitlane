@@ -571,6 +571,65 @@ test("a Redline row gets its repository's redline.yml on its dispatch= branch as
   assert.match(regMeta.stdout + regMeta.stderr, /is a Redline row, which runs only as an ephemeral row; register configures none/);
 });
 
+test('a probe row\'s rule is the host\'s list\'s lines for its repository: written, rewritten when the list changes, and gone with the row held when the list has none', posixOnly, (t) => {
+  const h = host(t);
+  h.write('users', `gha-oss\ngx-${ROW2}\n`);
+  h.write('isolated', `${ROW2} groups=gha-probe\n`);
+  const allow = `PROBE_ALLOW='${join(h.root, 'allow')}'`;
+  const rule = () => readFileSync(join(h.root, 'rules', ROW2), 'utf8');
+  // The lines of its repository alone, as the guard reads a line, in the list's order, none twice.
+  h.write('allow', [
+    '# the host\'s workflows',
+    'askalf/app main deploy.yml',
+    'askalf/web main probe-a.yml   # a comment after it',
+    '  askalf/web   next   probe-b.yml',
+    'askalf/web main probe-a.yml',
+    'askalf/web main redline.yml',
+    'askalf/web main probe-c.yml extra',
+    'askalf/web main probe-d.yml\r',
+    'askalf/web ma!n probe-e.yml',
+    'askalf/web main probe-f.txt',
+    'askalf/website main probe-g.yml',
+    '',
+  ].join('\n'));
+  const first = h.apply(allow);
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  assert.match(first.stdout, /RULE {4}\S+\/web-exec-e1 for web-exec-e1/);
+  assert.equal(rule(), 'askalf/web main probe-a.yml\naskalf/web next probe-b.yml\n');
+  assert.equal(readFileSync(join(h.root, `group-of-${ROW2}`), 'utf8'), `gx-${ROW2}`, 'its account\'s group alone reads it');
+  assert.match(readFileSync(join(h.units, `${UNIT2}.d`, '20-isolated.conf'), 'utf8'), /^SupplementaryGroups=gha-probe$/m);
+  assert.ok(h.enabled().includes(UNIT2));
+  const again = h.apply(allow);
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  assert.doesNotMatch(again.stdout, /RULE/, 'an unchanged rule is neither removed nor written again');
+  // The list gains a line of its repository: the rule is written again with it.
+  h.write('allow', 'askalf/web main probe-a.yml\naskalf/web next probe-b.yml\naskalf/web main probe-h.yaml\n');
+  const more = h.apply(allow);
+  assert.equal(more.status, 0, more.stdout + more.stderr);
+  assert.equal(rule(), 'askalf/web main probe-a.yml\naskalf/web next probe-b.yml\naskalf/web main probe-h.yaml\n');
+  // No line of its repository, no list, or a list that is a link: the rule goes and the row is held.
+  for (const [what, set] of [
+    ['no line of its repository', () => h.write('allow', 'askalf/app main deploy.yml\n')],
+    ['no list', () => rmSync(join(h.root, 'allow'))],
+    ['a linked list', () => { rmSync(join(h.root, 'allow')); h.write('real-allow', 'askalf/web main probe-a.yml\n'); symlinkSync(join(h.root, 'real-allow'), join(h.root, 'allow')); }],
+  ]) {
+    set();
+    const held = h.apply(allow);
+    assert.match(held.stdout, /hold {4}\S+: a probe row needs a line of its repository in \S+ for its workflow guard/, what);
+    assert.ok(!existsSync(join(h.root, 'rules', ROW2)), `${what}: the rule is gone`);
+    rmSync(join(h.root, 'allow'), { force: true });
+    h.write('allow', 'askalf/web main probe-a.yml\n');
+    assert.equal(h.apply(allow).status, 0, `${what}: back with a line`);
+    assert.equal(rule(), 'askalf/web main probe-a.yml\n', what);
+  }
+  // Out of a repo: scope: held, with no rule.
+  const manifest = readFileSync(join(h.root, 'manifest'), 'utf8');
+  h.write('manifest', manifest.replace(`${ROW2} repo:askalf/web`, `${ROW2} org:askalf`));
+  const scoped = h.apply(allow);
+  assert.match(scoped.stdout, /RULE- {3}\S+\/web-exec-e1: web-exec-e1 no longer has a workflow rule in the lists[\s\S]*hold {4}\S+: a probe row needs its repo: scope/);
+  assert.ok(!existsSync(join(h.root, 'rules', ROW2)));
+});
+
 test('a live build-lane row loses its rule when its scope stops being one repository, or its manifest line goes, and keeps it while both lists still give it', posixOnly, (t) => {
   const h = host(t);
   h.write('users', `gha-oss\ngx-${ROW2}\n`);

@@ -740,6 +740,8 @@ test('an account in a lane\'s key file group, as its own groups say, starts no l
     ['gx-app-e1 gha-buildlane gha-runas', /this account is in gha-buildlane, which reads the build lane's key file, and its row names no workflow rule: it starts no listener/],
     ['gha-fix', /this account is in gha-fix, which reads the fix lane's key file, and its row names no workflow rule: it starts no listener/],
     ['gx-app-fix-e1 gha-fix gha-review-broker', /this account is in gha-fix, which reads the fix lane's key file, and its row names no workflow rule: it starts no listener/],
+    ['gha-probe', /this account is in gha-probe, which reads the probe lane's key file, and its row names no workflow rule: it starts no listener/],
+    ['gx-app-probe-e1 gha-probe', /this account is in gha-probe, which reads the probe lane's key file, and its row names no workflow rule: it starts no listener/],
   ]) {
     const r = runStep((dir) => `${dir} app-exec\n`, { guard: 'exec', uid: 1000, groups });
     assert.notEqual(r.status, 0, `${groups}: it does not start`);
@@ -756,7 +758,10 @@ test('an account in a lane\'s key file group, as its own groups say, starts no l
   const fixRuled = runStep((dir) => `${dir} app-fix\n`, { guard: 'exec', uid: 1000, groups: 'gx-app-fix-e1 gha-fix', env: { PITLANE_ROW_ALLOW_FILE: '/srv/rules/app-fix-e1' } });
   assert.equal(fixRuled.status, 0, fixRuled.text);
   assert.ok(fixRuled.text.includes(`STARTED=${fixRuled.guardPath}\n`), fixRuled.text);
-  const plain = runStep((dir) => `${dir} app-exec\n`, { guard: 'exec', uid: 1000, groups: 'gx-app-e1 gha-fix-old gha-buildlane-old' });
+  const probeRuled = runStep((dir) => `${dir} app-probe\n`, { guard: 'exec', uid: 1000, groups: 'gx-app-probe-e1 gha-probe', env: { PITLANE_ROW_ALLOW_FILE: '/srv/rules/app-probe-e1' } });
+  assert.equal(probeRuled.status, 0, probeRuled.text);
+  assert.ok(probeRuled.text.includes(`STARTED=${probeRuled.guardPath}\n`), probeRuled.text);
+  const plain = runStep((dir) => `${dir} app-exec\n`, { guard: 'exec', uid: 1000, groups: 'gx-app-e1 gha-fix-old gha-buildlane-old gha-probe-old' });
   assert.equal(plain.status, 0, plain.text);
   assert.ok(plain.text.includes('STARTED=unset\n'), plain.text);
   // Root's groups are not asked: a root row is guarded by its list.
