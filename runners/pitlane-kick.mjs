@@ -8,6 +8,8 @@ import { createServer } from 'node:http';
 import { jobOutcome, parseTime, plainText } from './pitlane-outcomes.mjs';
 
 export const MAX_BODY = 256 * 1024;
+/** How long the tunnel keeps an idle connection to this server before it closes it. */
+export const TUNNEL_IDLE_MS = 90000;
 
 /** True when `header` (X-Hub-Signature-256) is the HMAC-SHA256 of `body` under `secret`. */
 export function verifySignature(secret, body, header) {
@@ -91,7 +93,12 @@ export function startedJob(repo, j) {
  */
 export function kickServer({ secret, port, path = '/pitlane', onKick, onJob = () => {}, onOutcome = () => {}, log = () => {} }) {
   const server = createServer((req, res) => {
-    const end = (code) => { res.writeHead(code, { 'Content-Type': 'text/plain' }); res.end(`${code}\n`); };
+    // Only a delivery whose signature verified keeps its connection for reuse. Every other answer closes it, so a
+    // local process without the secret cannot hold connections open for the long idle time set below.
+    const end = (code, verified = false) => {
+      res.writeHead(code, verified ? { 'Content-Type': 'text/plain' } : { 'Content-Type': 'text/plain', Connection: 'close' });
+      res.end(`${code}\n`);
+    };
     if (req.url !== path) return end(404);
     if (req.method !== 'POST') return end(405);
     const chunks = [];
@@ -106,7 +113,7 @@ export function kickServer({ secret, port, path = '/pitlane', onKick, onJob = ()
       const body = Buffer.concat(chunks);
       if (!verifySignature(secret, body, req.headers['x-hub-signature-256'])) return end(401);
       const verdict = classify(String(req.headers['x-github-event'] ?? ''), body.toString('utf8'));
-      if (verdict === 'bad') return end(400);
+      if (verdict === 'bad') return end(400, true);
       const timing = jobTiming(String(req.headers['x-github-event'] ?? ''), body.toString('utf8'));
       if (timing) {
         try { onJob(timing); } catch (err) { log(`job handler failed: ${err?.message ?? err}`); }
@@ -119,14 +126,23 @@ export function kickServer({ secret, port, path = '/pitlane', onKick, onJob = ()
         const id = createHash('sha256').update(body).digest('hex').slice(0, 8);
         log(`kick: a self-hosted job queued (delivery ${id})`);
         try { onKick(kickJob(String(req.headers['x-github-event'] ?? ''), body.toString('utf8'))); } catch (err) { log(`kick handler failed: ${err?.message ?? err}`); }
-        return end(202);
+        return end(202, true);
       }
-      return end(200);
+      return end(200, true);
     });
     req.on('error', () => {});
   });
+  // Node answers an Expect header it does not support with a 417 of its own and never calls the handler above,
+  // so that answer is given here, where it can close the connection like every other unverified one.
+  server.on('checkExpectation', (req, res) => {
+    res.writeHead(417, { 'Content-Type': 'text/plain', Connection: 'close' });
+    res.end('417\n');
+  });
   server.requestTimeout = 10000;
   server.headersTimeout = 5000;
+  // The tunnel keeps an idle connection for reuse for up to 90 s. Node closes one after 5 s by default, and a
+  // delivery the tunnel sends on a connection Node is closing is reset and lost, so this side must wait longer.
+  server.keepAliveTimeout = TUNNEL_IDLE_MS + 30000;
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => resolve(server));

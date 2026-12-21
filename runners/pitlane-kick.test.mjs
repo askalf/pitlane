@@ -1,8 +1,9 @@
 // node --test runners/pitlane-kick.test.mjs
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
+import { Agent, request } from 'node:http';
 import { test } from 'node:test';
-import { classify, jobTiming, kickJob, kickServer, makeWaker, verifySignature } from './pitlane-kick.mjs';
+import { TUNNEL_IDLE_MS, classify, jobTiming, kickJob, kickServer, makeWaker, verifySignature } from './pitlane-kick.mjs';
 import { jobOutcome } from './pitlane-outcomes.mjs';
 
 const SECRET = 'test-secret';
@@ -48,6 +49,47 @@ test('the server answers by signature, event and path, and kicks only for a real
     assert.equal(await post(server, { method: 'GET' }), 405);
     assert.equal(await post(server, { body: 'x'.repeat(300 * 1024), event: 'workflow_job' }).catch(() => 413), 413);
     assert.equal(kicks, 1);
+  } finally {
+    server.close();
+  }
+});
+
+/** The Connection header of the answer to one request sent the way the tunnel sends it: asking to keep the connection. */
+function connectionOf(server, { body = queued, event = 'workflow_job', sig = sign(body), path = '/pitlane', method = 'POST', expect = null } = {}) {
+  const agent = new Agent({ keepAlive: true });
+  const headers = { 'X-GitHub-Event': event, 'Content-Length': Buffer.byteLength(body) };
+  if (sig) headers['X-Hub-Signature-256'] = sig;
+  if (expect) headers.Expect = expect;
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port: server.address().port, path, method, headers, agent }, (res) => {
+      res.resume();
+      res.on('end', () => { agent.destroy(); resolve(`${res.statusCode} ${res.headers.connection}`); });
+    });
+    req.on('error', (err) => { agent.destroy(); reject(err); });
+    req.end(body);
+  });
+}
+
+test('only a delivery whose signature verified keeps its connection for reuse', async () => {
+  const server = await kickServer({ secret: SECRET, port: 0, onKick: () => {} });
+  try {
+    assert.equal(await connectionOf(server), '202 keep-alive');
+    assert.equal(await connectionOf(server, { event: 'ping', body: '{}' }), '200 keep-alive');
+    assert.equal(await connectionOf(server, { body: 'not json' }), '400 keep-alive');
+    assert.equal(await connectionOf(server, { sig: sign(queued, 'wrong') }), '401 close');
+    assert.equal(await connectionOf(server, { sig: null }), '401 close');
+    assert.equal(await connectionOf(server, { path: '/other' }), '404 close');
+    assert.equal(await connectionOf(server, { method: 'PUT' }), '405 close');
+    assert.equal(await connectionOf(server, { expect: 'something-else' }), '417 close');
+  } finally {
+    server.close();
+  }
+});
+
+test('the server keeps an idle connection open longer than the tunnel keeps it for reuse', async () => {
+  const server = await kickServer({ secret: SECRET, port: 0, onKick: () => {} });
+  try {
+    assert.ok(server.keepAliveTimeout > TUNNEL_IDLE_MS);
   } finally {
     server.close();
   }
