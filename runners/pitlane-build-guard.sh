@@ -28,8 +28,11 @@ shape='^[A-Za-z0-9-]+/[A-Za-z0-9._-]+ [A-Za-z0-9._/-]+ [A-Za-z0-9._-]+\.ya?ml$'
 # symlink or unreadable, or a line of another shape, names no job, and every job stops.
 # A fix row's line has `-` for its branch: the fix lane dispatches its workflow at the pull request's
 # own branch, so that job is held to its repository and file, on whatever branch it was dispatched at.
+# A probe row's file (an account in gha-probe, docs/isolation.md) has a line for each of its
+# repository's workflows on the host's list: any of them runs there, each on its line's branch, for a
+# push, a schedule or a workflow_dispatch, as on a root row.
 # The file is read only once the job's event has been checked (below).
-row_mode='' row_line=''
+row_mode='' row_line='' row_lines=()
 if [ -n "${PITLANE_ROW_ALLOW_FILE+x}" ]; then row_mode=1; bootstrap=''; fi
 worker="${PITLANE_RUNNER_WORKER:-Runner.Worker}"
 row="${RUNNER_NAME:-}"
@@ -82,20 +85,42 @@ wref="${GITHUB_WORKFLOW_REF:-}"
 # A row with a rule of its own runs the build lane's one job, which the lane dispatches: that event,
 # and no other, runs there. Only then is its rule read.
 if [ -n "$row_mode" ]; then
-  [ "$event" = workflow_dispatch ] || stop "a $event job never runs on this runner: only its one workflow_dispatch job does"
-  row_file="$PITLANE_ROW_ALLOW_FILE"
-  if [ -n "$row_file" ] && [ -f "$row_file" ] && [ ! -L "$row_file" ]; then
-    { IFS= read -r row_line || true; } 2>/dev/null <"$row_file" || row_line=''
-  fi
-  [[ "$row_line" =~ $shape ]] || row_line=''
   # A Redline row (its listener says so, or this account is in the review keys' group) admits a job
-  # only by a redline.yml rule: this one, read now, is the one that admits it, whatever rule its
-  # listener saw when it started. Groups that cannot be read admit no job of either class.
-  redline_row=''
+  # only by a redline.yml rule: the one read below is the one that admits it, whatever rule its
+  # listener saw when it started. Groups that cannot be read admit no job of any class.
+  redline_row='' probe_row='' groups_read=''
   [ "${PITLANE_REDLINE_ROW:-}" != 1 ] || redline_row=1
   if my_groups=$(id -Gn 2>/dev/null); then
+    groups_read=1
     case " $my_groups " in *" gha-redline "*) redline_row=1 ;; esac
-  else row_line=''; fi
+    # A probe row: an account in the probe lane's key group, as the system gives it its groups, and
+    # never a Redline row. Its jobs are its repository's scheduled watches, so a push and a schedule
+    # run there too, each held to a line of its file like a dispatch.
+    if [ -z "$redline_row" ]; then case " $my_groups " in *" gha-probe "*) probe_row=1 ;; esac; fi
+  fi
+  if [ -n "$probe_row" ]; then
+    case "$event" in
+      push | schedule | workflow_dispatch) ;;
+      *) stop "a $event job never runs on this runner: only push, schedule and workflow_dispatch jobs do" ;;
+    esac
+  else
+    [ "$event" = workflow_dispatch ] || stop "a $event job never runs on this runner: only its one workflow_dispatch job does"
+  fi
+  row_file="$PITLANE_ROW_ALLOW_FILE"
+  if [ -n "$row_file" ] && [ -f "$row_file" ] && [ ! -L "$row_file" ]; then
+    if [ -n "$probe_row" ]; then
+      # Every line of the right shape; a redline.yml line is never a probe row's. A file that cannot
+      # be read gives no line.
+      while IFS= read -r row_line || [ -n "$row_line" ]; do
+        if [[ "$row_line" =~ $shape ]] && [[ "$row_line" != *" redline.yml" ]]; then row_lines+=("$row_line"); fi
+      done 2>/dev/null <"$row_file" || row_lines=()
+      row_line=''
+    else
+      { IFS= read -r row_line || true; } 2>/dev/null <"$row_file" || row_line=''
+    fi
+  fi
+  [[ "$row_line" =~ $shape ]] || row_line=''
+  [ -n "$groups_read" ] || row_line=''
   if [ -n "$redline_row" ] && [[ "$row_line" != *" redline.yml" ]]; then row_line=''; fi
   # And the other way: a row that is not a Redline row (a build-lane listener, which may hold the build
   # lane's key group) admits no redline.yml rule put in place of its own while it waited.
@@ -107,7 +132,7 @@ if [ -n "$row_mode" ]; then
   # account in the fix lane's key group, as the system gives it its groups, and never on a Redline row,
   # whose review runs on the default branch alone: anywhere else such a line names a branch called `-`.
   any_branch=''
-  if [ -z "$redline_row" ] && [[ "$row_line" == *" - "* ]]; then
+  if [ -z "$redline_row" ] && [ -z "$probe_row" ] && [[ "$row_line" == *" - "* ]]; then
     case " ${my_groups:-} " in *" gha-fix "*) any_branch=1 ;; esac
   fi
 else
@@ -170,7 +195,12 @@ fi
 # A line is `<owner/repo> <branch> <file>`; # starts a comment. A line with a CR or a fourth field
 # matches no job, so a damaged list refuses jobs, never lets one through.
 listed='' missing=''
-if [ -n "$row_mode" ]; then
+if [ -n "$row_mode" ] && [ -n "$probe_row" ]; then
+  # A probe row: any line of its file, byte for byte.
+  for line in "${row_lines[@]}"; do
+    if [ "$line" = "$repo $branch $file" ]; then listed=1; break; fi
+  done
+elif [ -n "$row_mode" ]; then
   # A fix row's line names no branch (any_branch, above): its repository and file alone are compared.
   want="$repo $branch $file"
   if [ -n "$any_branch" ]; then want="$repo - $file"; fi

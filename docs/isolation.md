@@ -299,6 +299,7 @@ So each lane's key files have a group of their own, and only that lane's rows ar
 | `gha-fix` | `fix-exec.env`, `fix-prompt.md` | the `<repo>-fix-e1` rows, one per repository that calls the fix workflow | `<repo>-fix` |
 | `gha-buildlane` | the build lane's key file (a model key for builds alone, capped by the day, and `FIX_RUN_VIA`) and its prompt | the `<repo>-buildlane-e1` rows, one per repository that calls the build workflow, each listed with `runas`: a build hands every command a ticket asks for to the row's run account (run-accounts.md) | `<repo>-buildlane` |
 | `gha-review` | `review-lane.env` | the review lane's row (`<repo>-review-e1`) | `<repo>-review` |
+| `gha-probe` | what the host publishes for a repository's probes: a copy of a sign-in they borrow, say | the `<repo>-probe-e<n>` rows | `<repo>-probe` |
 | `gha-redline` | `redline.env`, `redline-prompt.md`, and the second lens's `redline-second.env`, `redline-second-prompt.md` | the `<repo>-redline-e<n>` rows and `oss-lane-redline-e1`; and the review door's account, `pitlane-review`, through its unit (run-accounts.md), no row | `redline` |
 | `gha-oss` | `oss-exec.env` | the OSS exec rows (`oss-1`, `oss-2`) | `oss` |
 | `gha-oss-read` | `oss-read.env` | the OSS read row (`oss-read-1`) | `oss-read` |
@@ -315,6 +316,18 @@ way only for an account in `gha-fix`. A job of a pull request, a push or a sched
 and so does a job of any other workflow file. The rule does not hold what the file says at that
 branch: an account that can push a branch to the repository and dispatch its workflows can still run
 a changed copy of `redline-fix.yml` there.
+
+**Only the listed workflows run on a probe row.** A probe is a scheduled watch that reads a key the
+host publishes for it. Its job account reads that key, so a job that only asked for the row's label
+must not run its steps there. The host's list of workflows, `runners.build-allow`, is root's, and a
+row's account cannot read it, so apply writes each row in `gha-probe` the list's lines for the row's
+repository as its rule file, and the listener starts no account in `gha-probe` whose drop-in names no
+rule file. The job-start guard holds a job there to one line of that file, its repository, branch and
+workflow file, for a push, a schedule or a `workflow_dispatch`. A pull request's job stops before its
+first step, and so does a job of a workflow the list does not name or on another branch. A row whose
+repository has no line in the list is held, with no rule. A `redline.yml` line is never a probe row's,
+and a Redline row is never a probe row. The rule holds the file's name and branch, not what the file
+says there: an account that can push to that branch can change what a listed workflow runs.
 
 The last four groups are the Redline and OSS tiers' own accounts' groups, which the key files already
 had. Every row of those tiers is listed with its tier's group, so the group opens no row directory (no
