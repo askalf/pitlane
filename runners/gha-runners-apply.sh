@@ -6,6 +6,11 @@
 #   apply [--restart-idle]  write the per-unit slice drop-ins and daemon-reload; with
 #                           --restart-idle also restart, when no job is running, the units whose
 #                           drop-ins changed and the ones an earlier apply left to restart
+#   apply --parked          with or without --restart-idle: a repository's ephemeral row this run
+#                           enables is left stopped under a park mark, as a pool row is, and not
+#                           started. For a host whose dispatcher (gha-ondemand) runs: it starts
+#                           the row for a queued job, inside its caps (docs/pools.md, Adding rows).
+#                           plan --parked prints the same
 #   apply-cpu               write only the ephemeral rows' CPU drop-ins (runners.cpu) and
 #                           daemon-reload: no account, group, directory or enable, no restart.
 #                           Run it after installing a changed runners.cpu (docs/cpu.md)
@@ -95,6 +100,7 @@ REDLINE_META_GROUP=gha-redline-meta
 # the one path the door's unit may write outside its own (pitlane-review@.service ReadWritePaths=).
 REVIEW_RECORDS="${GHA_REVIEW_RECORDS:-/var/lib/askalf/redline-approved}"
 PARK_DIR="${GHA_PARK_DIR:-/run/askalf/gha-ondemand}"   # the dispatcher's park marks (gha-ondemand.mjs)
+ENABLE_PARKED=0   # 1 with --parked: a repository row this run enables is parked, not started
 
 log() { printf '%s\n' "$*"; }
 die() { printf 'gha-runners: %s\n' "$*" >&2; exit 1; }
@@ -1228,7 +1234,17 @@ reconcile() {  # reconcile <plan|apply> [--restart-idle]
               date -u +%Y-%m-%dT%H:%M:%SZ > "$PARK_DIR/$unit"
             fi
           else
-            log "  ENABLE  $unit"
+            # --parked, for a row the dispatcher manages (gha-ondemand.mjs managedRows: ephemeral,
+            # one repository): enabled under a park mark, as the pool row above. Started here, every
+            # new row listens at once and GitHub hands a listening row a queued job whatever the
+            # dispatcher's caps say, until it has parked the idle ones.
+            local park_new=0
+            if [ "${ENABLE_PARKED:-0}" = 1 ] && [ "$(scope_kind "$scope")" = repo ]; then park_new=1; fi
+            if [ "$park_new" = 1 ]; then
+              log "  ENABLE  $unit (parked: the dispatcher starts it for a queued job, or because it is kept warm)"
+            else
+              log "  ENABLE  $unit"
+            fi
             # Enable, then start, as two steps. An enable that fails has started nothing, so nothing is
             # stopped (the unit may already be running, started by hand). A unit enabled that then
             # does not start would read as done at the next apply (is-enabled), which would never
@@ -1248,6 +1264,9 @@ reconcile() {  # reconcile <plan|apply> [--restart-idle]
                 for q in "${to_restart[@]}"; do if [ "${q%%|*}" = "$unit" ]; then kept+=("$q"); else keep+=("$q"); fi; done
                 to_restart=("${keep[@]}")
                 failed=1
+              elif [ "$park_new" = 1 ]; then
+                mkdir -p -m 700 "$PARK_DIR"   # root's alone: a mark names its row (docs/isolation.md)
+                date -u +%Y-%m-%dT%H:%M:%SZ > "$PARK_DIR/$unit"
               elif ! systemctl start "$unit"; then
                 if systemctl disable --now "$unit"; then
                   log "  ERR     $unit did not start; it is stopped and its enable undone, so the next apply tries it again"
@@ -1552,14 +1571,16 @@ status() {
 # ── main ────────────────────────────────────────────────────────────────────
 [ "$(id -u)" = 0 ] || die "run as root"
 cmd=${1:-plan}; shift || true
+restart=''
+case "$cmd" in plan|apply) for arg in "$@"; do case "$arg" in --restart-idle) restart=$arg ;; --parked) ENABLE_PARKED=1 ;; esac; done ;; esac
 case "$cmd" in
   plan)      reconcile plan ;;
-  apply)     reconcile apply "${1:-}" ;;
+  apply)     reconcile apply "$restart" ;;
   apply-cpu) reconcile_cpu ;;
   bootstrap) bootstrap ;;
   upgrade)   upgrade "${1:-}" ;;
   layout)    layout_pool ;;
   register)  register "${1:?register <name>}" ;;
   status)    status ;;
-  *) die "usage: $0 {plan|apply [--restart-idle]|apply-cpu|bootstrap|upgrade [--restart-idle]|layout|register <name>|status}" ;;
+  *) die "usage: $0 {plan [--parked]|apply [--restart-idle] [--parked]|apply-cpu|bootstrap|upgrade [--restart-idle]|layout|register <name>|status}" ;;
 esac
