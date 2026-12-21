@@ -987,6 +987,36 @@ test('apply closes the socket of a row taken off the list, once, leaves the brok
   assert.doesNotMatch(e.callLog(), /(enable|disable) --now pitlane-runas\.socket/);
 });
 
+test('a fix row runs only its repository\'s fix workflow, at whatever branch: its rule names no branch, goes with its group, and needs its repo: scope', posixOnly, () => {
+  const FIX = 'app-fix-e1';
+  const unit = `gha-ephemeral-first-party@${FIX}.service`;
+  const turn = (scope = 'repo:example-org/app') => `isolate_row apply ${FIX} ${unit} gha-exec /srv/gha/${FIX} ${scope}; echo rc=$?`;
+  const h = host(`${FIX} groups=gha-fix\n`);
+  h.write('users', `gx-${FIX}\n`);
+  const dropinPath = join(h.units, `${unit}.d`, '20-isolated.conf');
+  const ruleFile = join(h.root, 'rules', FIX);
+  const r = h.sh(turn());
+  assert.match(r.stdout, /RULE {4}\S+\/rules\/app-fix-e1 for app-fix-e1[\s\S]*rc=0/);
+  assert.equal(readFileSync(ruleFile, 'utf8'), 'example-org/app - redline-fix.yml\n', 'its repository and the fix workflow, no branch');
+  assert.equal(statSync(ruleFile).mode & 0o777, 0o640);
+  assert.match(h.callLog(), new RegExp(`^chown root:gx-${FIX} \\S+/rules/\\.${FIX}\\.\\S+$`, 'm'), 'root\'s, its account\'s group');
+  assert.match(readFileSync(dropinPath, 'utf8'), /^Environment=PITLANE_ROW_ALLOW_FILE=\S+\/rules\/app-fix-e1$/m);
+  assert.doesNotMatch(readFileSync(dropinPath, 'utf8'), /redline-fix/, 'the drop-in, which every account reads, names no job');
+  // The sweep gives the row the same line, so the next apply keeps its rule.
+  const line = h.sh(`rule_line ${FIX} '${FIX}  repo:example-org/app  exec  gha-exec  /srv/gha/${FIX}  self-hosted,app-fix  ephemeral'`);
+  assert.equal(line.stdout, 'example-org/app - redline-fix.yml\n');
+  // Out of the fix lane's group: its rule is taken away.
+  h.write('isolated', `${FIX} groups=none\n`);
+  assert.match(h.sh(turn()).stdout, /RULE- {3}\S+: app-fix-e1 no longer has a workflow rule in the lists[\s\S]*rc=0/);
+  assert.ok(!existsSync(ruleFile));
+  // No repo: scope: held, with no drop-in and no rule.
+  const n = host(`${FIX} groups=gha-fix\n`);
+  n.write('users', `gx-${FIX}\n`);
+  assert.match(n.sh(turn('pool:askalf')).stdout, /hold {4}\S+: a fix row needs its repo: scope for its workflow guard\nrc=1/);
+  assert.ok(!existsSync(join(n.units, `${unit}.d`, '20-isolated.conf')));
+  assert.ok(!existsSync(join(n.root, 'rules', FIX)));
+});
+
 test('a runas row\'s runner gets its lane\'s group and no broker group: its broker socket is its own account\'s', posixOnly, () => {
   const h = host(`${ROW} groups=gha-buildlane runas\napp-fix-e1 groups=gha-fix\n`);
   h.write('users', `${ACCT}\ngx-app-fix-e1\n`);
@@ -1003,8 +1033,9 @@ test('a runas row\'s runner gets its lane\'s group and no broker group: its brok
   assert.equal(statSync(ruleFile).mode & 0o777, 0o640);
   assert.match(h.callLog(), new RegExp(`^chown root:${ACCT} \\S+/rules/\\.${ROW}\\.\\S+$`, 'm'), 'root\'s, its account\'s group');
   assert.match(h.callLog(), /^install -d -m 0711 -o root -g root \S+\/rules$/m);
-  assert.doesNotMatch(dropin('app-fix-e1'), /PITLANE_ROW_ALLOW/, 'which a row outside the build lane has none of');
-  assert.ok(!existsSync(join(h.root, 'rules', 'app-fix-e1')));
+  // The fix row beside it has a rule of its own, the fix lane's.
+  assert.match(dropin('app-fix-e1'), /^Environment=PITLANE_ROW_ALLOW_FILE=\S+\/rules\/app-fix-e1$/m);
+  assert.equal(readFileSync(join(h.root, 'rules', 'app-fix-e1'), 'utf8'), 'example-org/app - redline-fix.yml\n');
   // Out of the build lane: its file is taken away.
   h.write('isolated', `${ROW} groups=none\n`);
   const out = h.sh(`isolate_row apply ${ROW} gha-ephemeral-first-party@${ROW}.service gha-exec /srv/gha/${ROW} repo:example-org/app`);

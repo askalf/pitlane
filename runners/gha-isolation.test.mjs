@@ -241,19 +241,19 @@ test('groups=none drops the tier group; any other row on the list keeps it', () 
 });
 
 test('groups=<group> puts that group in place of the tier group; apply creates it when the host has none', () => {
-  const list = 'pitlane-exec-e1 groups=gha-fix  # reads the fix lane key file only\n';
+  const list = 'pitlane-exec-e1 groups=gha-review  # reads the review lane key file only\n';
   const p = run({ mode: 'plan', list });
-  assert.match(p.out.join('\n'), /^\s*GROUP\+  gha-fix for pitlane-exec-e1$/m);
+  assert.match(p.out.join('\n'), /^\s*GROUP\+  gha-review for pitlane-exec-e1$/m);
   assert.doesNotMatch(p.seen, /groupadd/, 'plan creates no group');
   const a = run({ mode: 'apply', list });
-  assert.match(a.seen, /^groupadd --system gha-fix$/m);
-  assert.match(a.dropin, /^SupplementaryGroups=gha-fix$/m);
+  assert.match(a.seen, /^groupadd --system gha-review$/m);
+  assert.match(a.dropin, /^SupplementaryGroups=gha-review$/m);
   assert.doesNotMatch(a.dropin, /gha-exec/, 'the tier group is gone, not added to');
-  const have = run({ mode: 'apply', list, groups: ['gha-fix'] });
+  const have = run({ mode: 'apply', list, groups: ['gha-review'] });
   assert.doesNotMatch(have.seen, /groupadd/);
   assert.ok(!have.out.some((l) => l.includes('GROUP+')));
-  assert.match(have.dropin, /^SupplementaryGroups=gha-fix$/m);
-  const moved = run({ mode: 'apply', list, existing: ['gx-pitlane-exec-e1'], groups: ['gha-fix'], priorDropin: run({ mode: 'apply', list: 'pitlane-exec-e1\n' }).dropin });
+  assert.match(have.dropin, /^SupplementaryGroups=gha-review$/m);
+  const moved = run({ mode: 'apply', list, existing: ['gx-pitlane-exec-e1'], groups: ['gha-review'], priorDropin: run({ mode: 'apply', list: 'pitlane-exec-e1\n' }).dropin });
   assert.match(moved.out.at(-1), /changed=1/, 'a row that moves from the tier group to its own is rewritten');
 });
 
@@ -265,8 +265,8 @@ test('a groups= value that is not a group name, or a group apply cannot create, 
     assert.equal(r.seen, '', `${bad}: no account, group or cache is made`);
     assert.match(r.out.at(-1), /changed=0 restart=$/, bad);
   }
-  const failed = run({ mode: 'apply', list: 'pitlane-exec-e1 groups=gha-fix\n', groupaddFails: true });
-  assert.match(failed.out.join('\n'), /^\s*hold    gha-ephemeral-first-party@pitlane-exec-e1\.service: could not create group gha-fix$/m);
+  const failed = run({ mode: 'apply', list: 'pitlane-exec-e1 groups=gha-review\n', groupaddFails: true });
+  assert.match(failed.out.join('\n'), /^\s*hold    gha-ephemeral-first-party@pitlane-exec-e1\.service: could not create group gha-review$/m);
   assert.equal(failed.dropin, null);
   assert.match(failed.out.at(-1), /changed=0 restart=$/);
 });
@@ -734,12 +734,17 @@ test('the box state no job may list or read (docs/isolation.md, Host state files
   }
 });
 
-test('an account in the key file\'s group, as its own groups say, starts no listener without a row rule, whatever its drop-in made of it', () => {
-  for (const groups of ['gha-buildlane', 'gx-app-e1 gha-buildlane gha-runas']) {
+test('an account in a lane\'s key file group, as its own groups say, starts no listener without a row rule, whatever its drop-in made of it', () => {
+  for (const [groups, said] of [
+    ['gha-buildlane', /this account is in gha-buildlane, which reads the build lane's key file, and its row names no workflow rule: it starts no listener/],
+    ['gx-app-e1 gha-buildlane gha-runas', /this account is in gha-buildlane, which reads the build lane's key file, and its row names no workflow rule: it starts no listener/],
+    ['gha-fix', /this account is in gha-fix, which reads the fix lane's key file, and its row names no workflow rule: it starts no listener/],
+    ['gx-app-fix-e1 gha-fix gha-review-broker', /this account is in gha-fix, which reads the fix lane's key file, and its row names no workflow rule: it starts no listener/],
+  ]) {
     const r = runStep((dir) => `${dir} app-exec\n`, { guard: 'exec', uid: 1000, groups });
     assert.notEqual(r.status, 0, `${groups}: it does not start`);
     assert.doesNotMatch(r.text, /RUNNER --jitconfig/, groups);
-    assert.match(r.text, /this account is in gha-buildlane, which reads the build lane's key file, and its row names no workflow rule: it starts no listener/, groups);
+    assert.match(r.text, said, groups);
   }
   const unread = runStep((dir) => `${dir} app-exec\n`, { guard: 'exec', uid: 1000, groups: null });
   assert.notEqual(unread.status, 0);
@@ -748,7 +753,10 @@ test('an account in the key file\'s group, as its own groups say, starts no list
   const ruled = runStep((dir) => `${dir} app-buildlane\n`, { guard: 'exec', uid: 1000, groups: 'gha-buildlane', env: { PITLANE_ROW_ALLOW_FILE: '/srv/rules/app-build-e1' } });
   assert.equal(ruled.status, 0, ruled.text);
   assert.ok(ruled.text.includes(`STARTED=${ruled.guardPath}\n`), ruled.text);
-  const plain = runStep((dir) => `${dir} app-exec\n`, { guard: 'exec', uid: 1000, groups: 'gx-app-e1 gha-fix gha-buildlane-old' });
+  const fixRuled = runStep((dir) => `${dir} app-fix\n`, { guard: 'exec', uid: 1000, groups: 'gx-app-fix-e1 gha-fix', env: { PITLANE_ROW_ALLOW_FILE: '/srv/rules/app-fix-e1' } });
+  assert.equal(fixRuled.status, 0, fixRuled.text);
+  assert.ok(fixRuled.text.includes(`STARTED=${fixRuled.guardPath}\n`), fixRuled.text);
+  const plain = runStep((dir) => `${dir} app-exec\n`, { guard: 'exec', uid: 1000, groups: 'gx-app-e1 gha-fix-old gha-buildlane-old' });
   assert.equal(plain.status, 0, plain.text);
   assert.ok(plain.text.includes('STARTED=unset\n'), plain.text);
   // Root's groups are not asked: a root row is guarded by its list.

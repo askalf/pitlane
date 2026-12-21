@@ -62,8 +62,8 @@ if [ -n "$hook" ] && [ -x "$hook" ] && [ ! -L "$hook" ]; then export ACTIONS_RUN
 # job-started hook, which stops the job unless runners.build-allow lists its workflow on that branch.
 # With no guard on the host a root row's job runs unchecked, so the host-scripts deploy that installs
 # the guard can always run. A job account's row gets the guard only when its drop-in carries the one
-# job it may run (PITLANE_ROW_ALLOW_FILE: a build-lane row, whose job account reads a key file, so a
-# job that asked only for `self-hosted` must not run its steps there). With no guard on the host such
+# job it may run (PITLANE_ROW_ALLOW_FILE: a build-lane row or a fix row, whose job account reads a key
+# file, so a job that asked only for `self-hosted` must not run its steps there). With no guard on the host such
 # a row starts no listener: its registration, minted already, stays offline, and Restart=always tries
 # again at its next cycle.
 guard="${PITLANE_BUILD_GUARD:-/opt/askalf/pitlane-build-guard.sh}"
@@ -71,6 +71,9 @@ guard="${PITLANE_BUILD_GUARD:-/opt/askalf/pitlane-build-guard.sh}"
 # process, not the drop-in's: an account in the key file's group whose row names no rule starts no
 # listener, and neither does one whose groups cannot be read.
 key_group="${PITLANE_KEY_GROUP:-gha-buildlane}"
+# The fix lane's key file group, held the same way. Its name is fixed, the one apply's lists give
+# (gha-runners-apply.sh FIX_GROUP).
+fix_group=gha-fix
 # A Redline row (its labels include redline, any case, or this account is in the review keys' group,
 # as the system gives it its groups) runs only its review's dispatch. It is decided first, for every
 # account: such a row never runs as root, and it starts no listener (its registration, minted already,
@@ -117,6 +120,7 @@ fi
 if [ "$(id -u)" != 0 ] && [ -z "${PITLANE_ROW_ALLOW_FILE+x}" ]; then
   case " $my_groups " in
     *" $key_group "*) fail "this account is in $key_group, which reads the build lane's key file, and its row names no workflow rule: it starts no listener" ;;
+    *" $fix_group "*) fail "this account is in $fix_group, which reads the fix lane's key file, and its row names no workflow rule: it starts no listener" ;;
   esac
 fi
 if [ "$(id -u)" != 0 ] && [ -z "${PITLANE_ROW_ALLOW_FILE+x}" ]; then unset ACTIONS_RUNNER_HOOK_JOB_STARTED
