@@ -19,7 +19,7 @@ const BOOTSTRAP = 'askalf/app main host-deploy.yml';
 const WITH_DEPLOY = `${LIST}${BOOTSTRAP}\n`;
 const EXAMPLE = readFileSync(join(HERE, 'examples', 'runners.build-allow'), 'utf8');
 const EXAMPLE_ENV = readFileSync(join(HERE, 'examples', 'pitlane-build.env'), 'utf8');
-const HINT = 'This runner runs only the workflows on its list, each on the branch the list names: any other job stops here, before its first step.';
+const HINT = 'This runner runs only the workflows on its list, each on the branch the list names for it, if it names one: any other job stops here, before its first step.';
 const linux = { skip: process.platform !== 'linux' && 'the walk to the worker reads /proc' };
 
 /** The GITHUB_* values the runner gives the hook for a job of `file` in `repo` on `branch`. */
@@ -41,12 +41,12 @@ function job({ repo = 'askalf/app', branch = 'main', file = 'web-deploy.yml', ev
  * Returns the outcome, the output and what the stubs saw, or null when the box cannot make a symlink.
  */
 const TIP = 'a'.repeat(40);
-function guard(vars, { list = LIST, bootstrap = BOOTSTRAP, cgroup = '0::/system.slice/pl-no-such-unit.service', parent = false, row = 'app-build-e1', rule, ruleMode = 0o640, inUnit = false, unitPids = [], idFails = false, liveDefault = undefined, liveTip = TIP } = {}) {
+function guard(vars, { list = LIST, bootstrap = BOOTSTRAP, cgroup = '0::/system.slice/pl-no-such-unit.service', parent = false, row = 'app-build-e1', rule, ruleMode = 0o640, inUnit = false, unitPids = [], idFails = false, liveDefault = undefined, liveTip = TIP, groups = 'gx-test' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'guard-')).split(sep).join('/');
   mkdirSync(`${dir}/bin`);
   for (const name of ['logger', 'systemctl', 'sleep']) writeFileSync(`${dir}/bin/${name}`, `#!/bin/sh\necho "$*" >> '${dir}/${name}.calls'\n`, { mode: 0o755 });
   // Groups of the test's own account would decide its Redline class wherever the suite runs: a stand-in.
-  writeFileSync(`${dir}/bin/id`, idFails ? '#!/bin/sh\necho gx-test\nexit 1\n' : '#!/bin/sh\necho gx-test\n', { mode: 0o755 });
+  writeFileSync(`${dir}/bin/id`, idFails ? '#!/bin/sh\necho gx-test\nexit 1\n' : `#!/bin/sh\necho ${groups}\n`, { mode: 0o755 });
   // GitHub's live answer for a Redline row (curl reads its token from stdin): null, no answer.
   if (liveDefault !== undefined) {
     writeFileSync(`${dir}/meta.env`, 'REDLINE_METADATA_TOKEN=tok_ok\n');
@@ -329,6 +329,39 @@ test('a row whose drop-in names its rule file runs that file\'s one job alone: t
   assertRefused(guard(rd({ file: 'other.yml' }), { list: 'askalf/app main other.yml\n', rule: RULE }), notListed('askalf/app', 'other.yml', 'main'), 'a job the list names');
   const [brepo, bbranch, bfile] = BOOTSTRAP.split(' ');
   assertRefused(guard(rd({ repo: brepo, branch: bbranch, file: bfile }), { rule: RULE }), notListed(brepo, bfile, bbranch), 'the bootstrap deploy');
+});
+
+test('a fix row\'s rule names no branch: its repository\'s fix workflow runs when it is dispatched, at whatever branch, and no other job does', () => {
+  const RULE = 'askalf/app - redline-fix.yml\n';
+  // The fix row's account, as the system gives it its groups.
+  const fix = { rule: RULE, groups: 'gx-test gha-fix gha-review-broker' };
+  for (const branch of ['main', 'feat/x', 'dependabot/npm_and_yarn/non-major-1']) {
+    assertRan(guard(rd({ file: 'redline-fix.yml', branch }), { ...fix, list: null }), `askalf/app redline-fix.yml on ${branch} (workflow_dispatch) is on this runner's list`, branch);
+  }
+  // A branch whose name has a character outside the guard's shape is a branch too: its job runs, and the name is not printed.
+  const unshown = 'a branch whose name is not shown';
+  for (const branch of ['fix/issue-#123', 'release/1.2+patch']) {
+    assertRan(guard(rd({ file: 'redline-fix.yml', branch }), { ...fix, list: null }), `askalf/app redline-fix.yml on ${unshown} (workflow_dispatch) is on this runner's list`, branch);
+    assertRefused(guard(rd({ file: 'ci.yml', branch }), fix), notListed('askalf/app', 'ci.yml', unshown), `another workflow on ${branch}`);
+    // A rule that names a branch takes no such name.
+    assertRefused(guard(rd({ branch }), { rule: 'askalf/app main web-deploy.yml\n' }), 'GITHUB_REF is not a branch', `a rule with a branch, on ${branch}`);
+  }
+  assertRefused(guard({ ...rd({ file: 'redline-fix.yml' }), GITHUB_REF: 'refs/tags/v1+x' }, fix), 'GITHUB_REF is not a branch', 'a tag');
+  for (const event of ['pull_request', 'pull_request_target', 'push', 'schedule']) {
+    assertRefused(guard(job({ file: 'redline-fix.yml', branch: 'feat/x', event }), fix), `a ${event} job never runs on this runner: only its one workflow_dispatch job does`, event);
+  }
+  assertRefused(guard(rd({ file: 'ci.yml', branch: 'feat/x' }), fix), notListed('askalf/app', 'ci.yml', 'feat/x'), 'another workflow of the repository');
+  assertRefused(guard(rd({ repo: 'askalf/other', file: 'redline-fix.yml' }), fix), notListed('askalf/other', 'redline-fix.yml', 'main'), 'another repository');
+  // A rule that names a branch still holds its job to that branch, in the fix lane's group too.
+  assertRefused(guard(rd({ branch: 'next' }), { ...fix, rule: 'askalf/app main web-deploy.yml\n' }), notListed('askalf/app', 'web-deploy.yml', 'next'), 'a rule with a branch');
+  // An account outside the fix lane's group reads `-` as a branch's name: the fix rule left for it admits nothing.
+  assertRefused(guard(rd({ file: 'redline-fix.yml' }), { rule: RULE }), notListed('askalf/app', 'redline-fix.yml', 'main'), 'an account not in gha-fix');
+  assertRefused(guard(rd({ file: 'redline-fix.yml' }), { rule: RULE, idFails: true }), notListed('askalf/app', 'redline-fix.yml', 'main'), 'groups unreadable');
+  // Never on a Redline row, whatever rule its listener handed on: its review runs on the default branch alone.
+  const red = { PITLANE_REDLINE_ROW: '1', PITLANE_REDLINE_RULE: 'askalf/app - redline.yml', GITHUB_WORKFLOW_SHA: TIP };
+  assertRefused(guard({ ...rd({ file: 'redline.yml' }), ...red }, { ...fix, list: null, rule: 'askalf/app - redline.yml\n', liveDefault: 'main' }), notListed('askalf/app', 'redline.yml', 'main'), 'a Redline row');
+  // And a row that is not a Redline row runs no redline.yml by such a rule.
+  assertRefused(guard(rd({ file: 'redline.yml' }), { ...fix, list: null, rule: 'askalf/app - redline.yml\n' }), notListed('askalf/app', 'redline.yml', 'main'), 'a redline.yml rule with no branch');
 });
 
 test("on a Redline row the rule that admits a job must be the very redline.yml rule its listener verified, on the default branch GitHub gives at job start", () => {

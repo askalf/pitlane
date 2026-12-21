@@ -304,6 +304,18 @@ So each lane's key files have a group of their own, and only that lane's rows ar
 | `gha-oss-read` | `oss-read.env` | the OSS read row (`oss-read-1`) | `oss-read` |
 | `gha-oss-write` | `oss-write.env` | the OSS write row (`oss-write-1`) | `oss-write` |
 
+**One workflow runs on a fix row.** Its job account reads the fix lane's key file, so a job that only
+asked for the row's label must not run its steps there. apply writes each row in `gha-fix` a rule like
+a build-lane row's (run-accounts.md), `<owner/repo> - redline-fix.yml`, and the listener starts no
+account in `gha-fix` whose drop-in names no rule file. (A file that is named but missing lets the
+listener start, and the guard then stops every job.) The fix lane dispatches that workflow at the pull
+request's own branch, so the rule names no branch (`-`): the job-start guard holds a job to the row's
+repository, that file and the `workflow_dispatch` event, on a branch of any name, and reads `-` that
+way only for an account in `gha-fix`. A job of a pull request, a push or a schedule stops before its first step,
+and so does a job of any other workflow file. The rule does not hold what the file says at that
+branch: an account that can push a branch to the repository and dispatch its workflows can still run
+a changed copy of `redline-fix.yml` there.
+
 The last four groups are the Redline and OSS tiers' own accounts' groups, which the key files already
 had. Every row of those tiers is listed with its tier's group, so the group opens no row directory (no
 row runs as the tier account), only its tier's key files.

@@ -549,7 +549,8 @@ test('a review row\'s runner gets gha-review-broker beside its lane\'s group, so
   assert.match(r.stdout, /GROUP\+ {2}gha-review-broker for the review door's socket/);
   assert.match(dropin(ROW), /^SupplementaryGroups=gha-fix gha-review-broker$/m);
   assert.match(dropin('other-fix-e1'), /^SupplementaryGroups=gha-fix$/m, 'a row without review gets no such group');
-  assert.doesNotMatch(dropin(ROW), /PITLANE_ROW_ALLOW_FILE/, 'review makes no build-lane row of it');
+  assert.match(dropin(ROW), /^Environment=PITLANE_ROW_ALLOW_FILE=\S+\/rules\/\S+$/m, 'a fix row keeps its own rule, with review or without');
+  assert.match(dropin('other-fix-e1'), /^Environment=PITLANE_ROW_ALLOW_FILE=\S+\/rules\/other-fix-e1$/m);
   // Taken off review: the group goes with the next drop-in.
   h.write('isolated', `${ROW} groups=gha-fix\n`);
   h.sh(`isolate_row apply ${ROW} gha-ephemeral-first-party@${ROW}.service gha-exec /srv/gha/${ROW} repo:example-org/app`);

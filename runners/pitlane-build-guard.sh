@@ -21,11 +21,13 @@ allow="${PITLANE_BUILD_ALLOW:-/etc/askalf/runners.build-allow}"
 bootstrap="${PITLANE_BUILD_BOOTSTRAP:-}"
 shape='^[A-Za-z0-9-]+/[A-Za-z0-9._-]+ [A-Za-z0-9._/-]+ [A-Za-z0-9._-]+\.ya?ml$'
 [[ "$bootstrap" =~ $shape ]] || bootstrap=''
-# A job account's row that reads a key file (a build-lane row, docs/run-accounts.md, or a Redline row
-# listed with dispatch=, docs/isolation.md) has the one job
+# A job account's row that reads a key file (a build-lane row, docs/run-accounts.md, or a fix row or a
+# Redline row listed with dispatch=, docs/isolation.md) has the one job
 # it runs in a file of its own, `<owner/repo> <branch> <file>` on one line, named by its drop-in: set,
 # it alone decides, and neither the list nor a bootstrap deploy is read. A file that is missing, a
 # symlink or unreadable, or a line of another shape, names no job, and every job stops.
+# A fix row's line has `-` for its branch: the fix lane dispatches its workflow at the pull request's
+# own branch, so that job is held to its repository and file, on whatever branch it was dispatched at.
 # The file is read only once the job's event has been checked (below).
 row_mode='' row_line=''
 if [ -n "${PITLANE_ROW_ALLOW_FILE+x}" ]; then row_mode=1; bootstrap=''; fi
@@ -38,7 +40,7 @@ row="${RUNNER_NAME:-}"
 # the host.
 stop() {
   printf '::error title=pitlane build guard::%s\n' "$1"
-  echo "This runner runs only the workflows on its list, each on the branch the list names: any other job stops here, before its first step."
+  echo "This runner runs only the workflows on its list, each on the branch the list names for it, if it names one: any other job stops here, before its first step."
   logger -t pitlane-build-guard -- "$row: refused: $1" 2>/dev/null
   # The worker sends the step's log and annotations to GitHub about every half second.
   sleep 5
@@ -101,6 +103,13 @@ if [ -n "$row_mode" ]; then
   # A Redline row admits only the very rule its listener verified when it started (PITLANE_REDLINE_RULE,
   # set by gha-ephemeral-run.sh), not one put in its place while it waited.
   if [ -n "$redline_row" ] && [ "$row_line" != "${PITLANE_REDLINE_RULE:-}" ]; then row_line=''; fi
+  # A line whose branch is `-` names no branch, so the job's own branch is not compared. Only for an
+  # account in the fix lane's key group, as the system gives it its groups, and never on a Redline row,
+  # whose review runs on the default branch alone: anywhere else such a line names a branch called `-`.
+  any_branch=''
+  if [ -z "$redline_row" ] && [[ "$row_line" == *" - "* ]]; then
+    case " ${my_groups:-} " in *" gha-fix "*) any_branch=1 ;; esac
+  fi
 else
   case "$event" in
     push | schedule | workflow_dispatch) ;;
@@ -108,8 +117,12 @@ else
   esac
 fi
 [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || stop "GITHUB_REPOSITORY is not a repository name"
-[[ "$ref" =~ ^refs/heads/([A-Za-z0-9._/-]+)$ ]] || stop "GITHUB_REF is not a branch"
-branch="${BASH_REMATCH[1]}"
+if [[ "$ref" =~ ^refs/heads/([A-Za-z0-9._/-]+)$ ]]; then branch="${BASH_REMATCH[1]}"
+# A pull request's branch may have a character outside that shape (git takes `+`, `#` and more). A
+# line that names no branch takes such a job too, held to the refs/heads/ prefix; its name has matched
+# no shape, so it is never printed.
+elif [ -n "${any_branch:-}" ] && [[ "$ref" == refs/heads/?* ]]; then branch='a branch whose name is not shown'
+else stop "GITHUB_REF is not a branch"; fi
 # GITHUB_WORKFLOW_REF is <owner/repo>/.github/workflows/<file>@<ref>, the file the job came from.
 [[ "$wref" == "$repo/.github/workflows/"*"@$ref" ]] || stop "GITHUB_WORKFLOW_REF is not a workflow of $repo on $branch"
 file="${wref#"$repo/.github/workflows/"}"
@@ -158,7 +171,10 @@ fi
 # matches no job, so a damaged list refuses jobs, never lets one through.
 listed='' missing=''
 if [ -n "$row_mode" ]; then
-  [ -n "$row_line" ] && [ "$row_line" = "$repo $branch $file" ] && listed=1
+  # A fix row's line names no branch (any_branch, above): its repository and file alone are compared.
+  want="$repo $branch $file"
+  if [ -n "$any_branch" ]; then want="$repo - $file"; fi
+  [ -n "$row_line" ] && [ "$row_line" = "$want" ] && listed=1
 elif [ -f "$allow" ] && [ ! -L "$allow" ]; then
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%%#*}"
