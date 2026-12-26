@@ -27,6 +27,16 @@
 
 ### Runners
 
+- The dispatcher no longer parks an idle listener that a waiting job may be handed. GitHub picks which
+  idle listener gets a queued job; with two of them idle for one job (a repository's warm row and a
+  pool row registered there, or two rows of the repository), the dispatcher counted one as taking the
+  job and parked the other at its idle time, and a job GitHub had given to that one waited about 75 s
+  for GitHub to take it back. A job a webhook has just announced keeps its listeners the same way
+  while the listing catches up. The review cap still stops an idle review listener a waiting review
+  could reach: that park is what keeps reviews at the cap.
+- A row started for a slot that a park frees at the exec cap is started after the park, and waits for
+  the next tick when the park left its listener running. Before, the start came first, and a listener
+  that a job reached during its park put the host one over the cap.
 - The supervisor reports `jobs-stopped`, critical, when a job in the dispatcher's queue that an enabled
   row could take has waited 15 minutes and no job ran on the host in that time, whatever the cause.
 - A runner whose token has spent GitHub's hourly requests waits for the hour to start over instead of

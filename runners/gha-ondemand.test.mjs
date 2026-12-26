@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DEFAULT_REDLINE_CAP, REDLINE_ROW_MB, POOL_IDLE_MS, RateFloorError, appToken, cgroupsOf, claimOf, fileToken, tokensByOwner, clearedMarks, collectJobs, deployRecord, idleClock, jobsOf, kickPlan, limitPool, managedRows, plan, askable, findUnseen, oneAtATime, oneAtATimeEach, rowsThatTook, promised, readDeploy, tookJobs, unseenJobs, unseenList, recent, recordEnded, registeredIn, releaseRegistration, repoJobs, stateDoc, syncQueue, unitFor, watchedRows, writeState } from './gha-ondemand.mjs';
+import { DEFAULT_REDLINE_CAP, KICK_KEEP_MS, REDLINE_ROW_MB, POOL_IDLE_MS, RateFloorError, afterParks, claimLabels, execLoad, kickLoad, offeredRows, recentKicks, wakesOnEnd, appToken, cgroupsOf, claimOf, fileToken, tokensByOwner, clearedMarks, collectJobs, deployRecord, idleClock, jobsOf, kickPlan, limitPool, managedRows, plan, askable, findUnseen, oneAtATime, oneAtATimeEach, rowsThatTook, promised, readDeploy, tookJobs, unseenJobs, unseenList, recent, recordEnded, registeredIn, releaseRegistration, repoJobs, stateDoc, syncQueue, unitFor, watchedRows, writeState } from './gha-ondemand.mjs';
 
 test('the state document: every row with its unit reading and what the tick did to it, each queued job and where it went, the knobs, the budget, the events; and it serialises', () => {
   const state = {
@@ -552,6 +552,265 @@ test('an idle pool row parks after poolIdleMs, long before idleMs, and is never 
   assert.deepEqual(plan(POOLED, state, [], { now: 45000, idleMs: 10 * MIN }).park, ['pool-e1']);
 });
 
+// GitHub picks which idle listener a waiting job goes to. The plan counts one of them as taking it;
+// the others that could be handed it must not be stopped while it waits (the job would wait out
+// GitHub's hand-back, about 75 s, beside the listener that was kept).
+const CI_LABELS = ['self-hosted', 'linux', 'x64', 'ci-exec'];
+/** An idle pool row registered in `claimed` with `labels` (the labels of the job it claimed). */
+const registeredPool = (claimed, labels = CI_LABELS) => ({ ...idlePool(claimed), claimedLabels: labels });
+
+test('a pool row registered where a job waits is not parked, though an idle row of the repository is counted as taking the job', () => {
+  const state = { 'pool-e1': registeredPool('askalf/ci'), 'ci-exec-e1': { active: true, busy: false, idleSince: 0 } };
+  const opts = { now: 45000, idleMs: 10 * MIN, warm: ['ci-exec-e1'] };
+  assert.deepEqual(plan(POOLED, state, [], opts).park, ['pool-e1'], 'nothing waits: it parks at its idle time');
+  const r = plan(POOLED, state, [ciJob], opts);
+  assert.deepEqual(r.park, [], 'GitHub may be handing it the job');
+  assert.deepEqual(r.start, []);
+  assert.deepEqual(r.queue, [], 'the repository\'s idle row is still the one counted for the job');
+  // A pool row registered in another repository is not one GitHub can give this job to.
+  assert.deepEqual(plan(POOLED, { ...state, 'pool-e1': registeredPool('askalf/dario') }, [ciJob], opts).park, ['pool-e1']);
+  // Nor is it kept for a job its registration's labels do not cover, or when those labels are not known.
+  const lane = { id: 102, repo: 'askalf/ci', labels: ['self-hosted', 'ci-fix'] };
+  assert.deepEqual(plan(POOLED, state, [lane], opts).park, ['pool-e1']);
+  assert.deepEqual(plan(POOLED, { ...state, 'pool-e1': idlePool('askalf/ci') }, [ciJob], opts).park, ['pool-e1']);
+});
+
+// A pool row registers with the labels of the job it claimed. One registered for a job that asked only
+// for self-hosted cannot be handed a job that also asks for ci-exec: kept, it would hold the only exec
+// slot every tick while the row that can run the job stays stopped.
+test('a pool row whose registration does not cover the waiting job is still parked for room at the exec cap', () => {
+  const state = { 'pool-e1': registeredPool('askalf/ci', ['self-hosted']) };
+  const r = plan(POOLED, state, [ciJob], { now: 5 * MIN, idleMs: 10 * MIN, execCap: 1 });
+  assert.deepEqual(r.room, ['pool-e1']);
+  assert.deepEqual(r.start, ['ci-exec-e1']);
+  assert.deepEqual(r.afterPark, ['ci-exec-e1'], 'the start spends the slot the park frees');
+  assert.equal(r.held, 0);
+  // Registered with the labels the job asks for, GitHub may hand it the job: it is kept, and the job waits on the cap.
+  const able = plan(POOLED, { 'pool-e1': registeredPool('askalf/ci') }, [ciJob], { now: 5 * MIN, idleMs: 10 * MIN, execCap: 1 });
+  assert.deepEqual(able.room, []);
+  assert.deepEqual(able.park, []);
+});
+
+test('with two idle rows of a repository and one queued job, neither is parked, however long both have idled', () => {
+  const idle = { active: true, busy: false, idleSince: 0 };
+  const state = { 'app-exec-e1': idle, 'app-exec-e2': idle };
+  assert.deepEqual(plan(rows, state, [], { now: 11 * MIN, idleMs: 10 * MIN }).park, ['app-exec-e1', 'app-exec-e2']);
+  assert.deepEqual(plan(rows, state, [job('askalf/app', 'app-exec')], { now: 11 * MIN, idleMs: 10 * MIN }).park, []);
+  // A job of another repository, or one their labels do not cover, keeps neither.
+  assert.deepEqual(plan(rows, state, [job('askalf/dario', 'redline')], { now: 11 * MIN, idleMs: 10 * MIN }).park, ['app-exec-e1', 'app-exec-e2']);
+  assert.deepEqual(plan(rows, state, [job('askalf/app', 'app-build')], { now: 11 * MIN, idleMs: 10 * MIN }).park, ['app-exec-e1', 'app-exec-e2']);
+});
+
+test('a job a webhook announced that the listing does not show yet keeps a listener from parking, and starts nothing', () => {
+  const state = { 'pool-e1': registeredPool('askalf/ci'), 'ci-exec-e1': { active: true, busy: false, idleSince: 0 } };
+  const r = plan(POOLED, state, [], { now: 11 * MIN, idleMs: 10 * MIN, expected: [ciJob] });
+  assert.deepEqual(r.park, []);
+  assert.deepEqual(r.start, []);
+  assert.deepEqual(r.queue, []);
+  // It takes no row either: with the repository's row stopped, the kick started it (kickPlan), not the plan.
+  const off = plan(POOLED, {}, [], { now: 0, idleMs: 10 * MIN, expected: [ciJob] });
+  assert.deepEqual(off.start, []);
+  assert.deepEqual(off.queue, []);
+});
+
+test('an idle exec listener a waiting job may be handed is not parked to make room at the exec cap', () => {
+  // The cap is full: dario's two idle rows hold two slots and cordon's job needs a third.
+  const idle = { active: true, busy: false, idleSince: 0 };
+  const state = { 'dario-exec-e1': idle, 'dario-exec-e2': idle, 'dario-exec-e3': busy };
+  const opts = { now: 5 * MIN, idleMs: 10 * MIN, execCap: 3 };
+  const before = plan(CAPPED, state, [job('askalf/cordon', 'cordon-exec')], opts);
+  assert.deepEqual(before.room, ['dario-exec-e1'], 'no dario job waits: one idle row makes room');
+  assert.deepEqual(before.afterPark, ['cordon-exec-e1'], 'and the start it makes room for waits for the park');
+  // A dario job waits too. e1 is counted as taking it, and e2 may be the one GitHub hands it to.
+  const r = plan(CAPPED, state, [job('askalf/dario', 'dario-exec'), job('askalf/cordon', 'cordon-exec')], opts);
+  assert.deepEqual(r.room, []);
+  assert.deepEqual(r.park, []);
+  assert.equal(r.held, 1, 'cordon\'s job waits for a slot');
+});
+
+test('the review cap still parks an idle review listener a waiting review could reach: that park is the cap', () => {
+  const idle = { active: true, busy: false, idleSince: 0 };
+  const state = { 'dario-redline-e1': busy, 'dario-redline-e2': idle };
+  const r = plan(REDLINED, state, [review('askalf/dario')], { now: 1000, idleMs: 10 * MIN, redlineCap: 1 });
+  assert.deepEqual(r.room, ['dario-redline-e2']);
+});
+
+test('offeredRows: the idle listeners of a job\'s repository that cover it, and the pool rows registered there with labels that cover it', () => {
+  const idle = { active: true, busy: false, idleSince: 0 };
+  const state = { 'ci-exec-e1': idle, 'dario-exec-e1': idle, 'pool-e1': registeredPool('askalf/ci'), 'pool-e2': idlePool(null) };
+  assert.deepEqual([...offeredRows(POOLED, state, [ciJob])].sort(), ['ci-exec-e1', 'pool-e1']);
+  assert.deepEqual([...offeredRows(POOLED, state, [])], []);
+  // A pool row registered with other labels, or with labels that are not known, is handed nothing.
+  assert.deepEqual([...offeredRows(POOLED, { 'pool-e1': registeredPool('askalf/ci', ['self-hosted']) }, [ciJob])], []);
+  assert.deepEqual([...offeredRows(POOLED, { 'pool-e1': idlePool('askalf/ci') }, [ciJob])], []);
+  // A listener with a job, and a unit that is not running, are handed nothing.
+  assert.deepEqual([...offeredRows(POOLED, { 'ci-exec-e1': busy, 'pool-e1': { active: false, busy: false, claimed: 'askalf/ci', claimedLabels: CI_LABELS } }, [ciJob])], []);
+  // A webhook spells the repository as GitHub does, the manifest as it was typed.
+  assert.deepEqual([...offeredRows(POOLED, state, [{ ...ciJob, repo: 'AskAlf/CI' }])].sort(), ['ci-exec-e1', 'pool-e1']);
+});
+
+test('an exec start is named in afterPark only when it spends a slot a room park frees', () => {
+  const idle = { active: true, busy: false, idleSince: 0 };
+  // Cap 3, two running (one idle and spare, one busy): cordon's first job takes the free slot, its second the one the park frees.
+  const state = { 'dario-exec-e1': idle, 'dario-exec-e3': busy };
+  const r = plan(CAPPED, state, [job('askalf/cordon', 'cordon-exec'), job('askalf/cordon', 'cordon-exec')], { now: 5 * MIN, idleMs: 10 * MIN, execCap: 3 });
+  assert.deepEqual(r.room, ['dario-exec-e1']);
+  assert.deepEqual(r.start, ['cordon-exec-e1', 'cordon-exec-e2']);
+  assert.deepEqual(r.afterPark, ['cordon-exec-e2']);
+  // No park, no afterPark: the answer has the shape it always had.
+  assert.equal('afterPark' in plan(CAPPED, {}, [job('askalf/cordon', 'cordon-exec')], { now: 0, idleMs: 10 * MIN, execCap: 3 }), false);
+});
+
+// The tick's path past its parks: the plan, the parks that were kept, the starts that follow, the state
+// file it publishes and the wake a job's end gives the jobs left waiting.
+test('a kept room park leaves its start for the next tick: the state file counts the job as held, and a job that ends wakes the dispatcher', () => {
+  const idle = { raw: 'active', active: true, busy: false, idleSince: 0 };
+  const state = { 'dario-exec-e1': idle, 'dario-exec-e2': { ...busy, raw: 'active' }, 'dario-exec-e3': { ...busy, raw: 'active' } };
+  const queued = [{ id: 1, ...job('askalf/cordon', 'cordon-exec') }];
+  const decided = plan(CAPPED, state, queued, { now: 5 * MIN, idleMs: 10 * MIN, execCap: 3 });
+  assert.deepEqual([decided.room, decided.start, decided.afterPark, decided.held], [['dario-exec-e1'], ['cordon-exec-e1'], ['cordon-exec-e1'], 0]);
+  const publish = (done) => stateDoc({ now: 5 * MIN, mode: 'on', rows: CAPPED, state, marks: [], queued, decided: done, knobs: { pollSec: 30, idleMin: 10, execCap: 3, poolMax: 0, warm: [] }, load: 3, github: {}, events: [] });
+  const tickOf = (doc, name) => doc.rows.find((r) => r.name === name).tick;
+
+  // The park went through: the start follows it, nothing waits, and a job's end has nobody to wake the dispatcher for.
+  const through = afterParks(CAPPED, decided, new Set());
+  assert.deepEqual([through.begin, through.waits], [['cordon-exec-e1'], []]);
+  assert.equal(publish(through.done).held, 0);
+  assert.deepEqual([tickOf(publish(through.done), 'cordon-exec-e1'), tickOf(publish(through.done), 'dario-exec-e1')], ['start', 'park-room']);
+  assert.equal(wakesOnEnd(through.done.held), false);
+
+  // The park kept its listener (a job reached it, or one was announced for it): it still holds the slot.
+  const kept = afterParks(CAPPED, decided, new Set(['dario-exec-e1']));
+  assert.deepEqual([kept.begin, kept.waits], [[], ['cordon-exec-e1']]);
+  const doc = publish(kept.done);
+  assert.equal(doc.held, 1, 'the job whose start was left is published as held');
+  assert.deepEqual([tickOf(doc, 'cordon-exec-e1'), tickOf(doc, 'dario-exec-e1')], [null, null], 'neither the start nor the park is reported as made');
+  assert.equal(wakesOnEnd(kept.done.held), true, 'a job that ends wakes the dispatcher for it');
+});
+
+test('afterParks: parks pay off a load above the exec cap before any start', () => {
+  // Cap 3 and four running: two idle, two busy. Two cordon jobs share the one stopped cordon row.
+  const idle = { active: true, busy: false, idleSince: 0 };
+  const state = { 'dario-exec-e1': idle, 'dario-exec-e2': idle, 'dario-exec-e3': busy, 'cordon-exec-e1': busy };
+  const decided = plan(CAPPED, state, [job('askalf/cordon', 'cordon-exec'), job('askalf/cordon', 'cordon-exec')], { now: 5 * MIN, idleMs: 10 * MIN, execCap: 3 });
+  assert.deepEqual([decided.room, decided.afterPark, decided.excess, decided.held], [['dario-exec-e1', 'dario-exec-e2'], ['cordon-exec-e2'], 1, 1]);
+  // Both parks through: four less two is two running, and the start makes three.
+  assert.deepEqual(afterParks(CAPPED, decided, new Set()).begin, ['cordon-exec-e2']);
+  // One park kept: the other only brings the load down to the cap. A start would make four again.
+  const one = afterParks(CAPPED, decided, new Set(['dario-exec-e2']));
+  assert.deepEqual([one.begin, one.waits, one.done.held], [[], ['cordon-exec-e2'], 2]);
+  // Under the cap there is nothing to pay off: with more parks than starts, a kept park costs no start.
+  const under = { start: ['cordon-exec-e2'], park: ['dario-exec-e1', 'dario-exec-e2'], room: ['dario-exec-e1', 'dario-exec-e2'], held: 0, queue: [], afterPark: ['cordon-exec-e2'] };
+  assert.deepEqual(afterParks(CAPPED, under, new Set(['dario-exec-e2'])).begin, ['cordon-exec-e2']);
+  // A review row parked for room frees no exec slot.
+  const review = { ...under, room: ['dario-redline-e1'], park: ['dario-redline-e1'] };
+  assert.deepEqual(afterParks(CAPPED, review, new Set()).waits, ['cordon-exec-e2']);
+});
+
+test('afterParks: a row a kick started while the parks were out is neither started again nor counted as waiting', () => {
+  const decided = { start: ['cordon-exec-e1', 'cordon-exec-e2'], park: ['dario-exec-e1', 'dario-exec-e2'], room: ['dario-exec-e1', 'dario-exec-e2'], held: 0, queue: [], afterPark: ['cordon-exec-e1', 'cordon-exec-e2'] };
+  const started = (name) => name === 'cordon-exec-e2';
+  // Its park was kept, so its start would have been left: the kick made it, and no job is held for it.
+  const left = afterParks(CAPPED, decided, new Set(['dario-exec-e2']), { active: started });
+  assert.deepEqual([left.begin, left.waits, left.done.held, left.done.start], [['cordon-exec-e1'], [], 0, ['cordon-exec-e1', 'cordon-exec-e2']]);
+  // Both parks through: it is not started twice.
+  assert.deepEqual(afterParks(CAPPED, decided, new Set(), { active: started }).begin, ['cordon-exec-e1']);
+  // It keeps its place in the budget: a kick-started first row does not hand its slot to the second.
+  const first = afterParks(CAPPED, decided, new Set(['dario-exec-e2']), { active: (name) => name === 'cordon-exec-e1' });
+  assert.deepEqual([first.begin, first.waits], [[], ['cordon-exec-e2']]);
+});
+
+// The tick's exec budget, as the dispatcher carries it: the load the kick path counts (execLoad), a kick's
+// decision under it (kickPlan) and what that adds (kickLoad), then the starts that waited for the parks
+// (afterParks). Four repositories: a's row is warm, b's listeners are idle and cold, c's and d's are stopped.
+const BUDGET = managedRows(`
+a-exec-e1 repo:askalf/a exec gha-exec /srv/gha/a-exec-e1 self-hosted,Linux,X64,a-exec ephemeral
+b-exec-e1 repo:askalf/b exec gha-exec /srv/gha/b-exec-e1 self-hosted,Linux,X64,b-exec ephemeral
+b-exec-e2 repo:askalf/b exec gha-exec /srv/gha/b-exec-e2 self-hosted,Linux,X64,b-exec ephemeral
+c-exec-e1 repo:askalf/c exec gha-exec /srv/gha/c-exec-e1 self-hosted,Linux,X64,c-exec ephemeral
+c-exec-e2 repo:askalf/c exec gha-exec /srv/gha/c-exec-e2 self-hosted,Linux,X64,c-exec ephemeral
+d-exec-e1 repo:askalf/d exec gha-exec /srv/gha/d-exec-e1 self-hosted,Linux,X64,d-exec ephemeral
+`);
+const BUDGET_WARM = ['a-exec-e1'];
+/** One tick, then one kick while its parks are out, then the starts that waited: the rows holding an exec slot at the end. */
+function tickThenKick(state, queued, kick, cap) {
+  const decided = plan(BUDGET, state, queued, { now: 5 * MIN, idleMs: 10 * MIN, warm: BUDGET_WARM, execCap: cap });
+  const late = new Set(decided.afterPark ?? []);
+  const view = { ...state };
+  for (const name of decided.start.filter((n) => !late.has(n))) view[name] = { active: true, busy: false, idleSince: null };
+  let load = execLoad(BUDGET, view, BUDGET_WARM, decided.warmTook ?? 0);
+  const fast = kickPlan(BUDGET, view, kick, { execCap: cap, load });
+  load += kickLoad(BUDGET.find((r) => r.name === fast.take) ?? null, fast, BUDGET_WARM);
+  const after = afterParks(BUDGET, decided, new Set(), { load, cap });
+  // Every park went through: the load, less the parked listeners, plus the starts made now.
+  return { decided, fast, after, holders: load - decided.room.length + after.begin.length };
+}
+
+test('a warm row given a listed job holds its slot in the kick path\'s count: a kick for another repository does not start a row in it', () => {
+  // Cap 2. The listing shows a job for a (its warm idle row takes it) and one for c (its row is stopped); b's
+  // idle listener is parked to make room for c's start, which waits for that park.
+  const idle = { active: true, busy: false, idleSince: 0 };
+  const state = { 'a-exec-e1': idle, 'b-exec-e1': idle };
+  const r = tickThenKick(state, [job('askalf/a', 'a-exec'), job('askalf/c', 'c-exec')], job('askalf/d', 'd-exec'), 2);
+  assert.deepEqual([r.decided.room, r.decided.afterPark, r.decided.warmTook], [['b-exec-e1'], ['c-exec-e1'], 1]);
+  assert.equal(execLoad(BUDGET, state, BUDGET_WARM, r.decided.warmTook), 2, 'b\'s listener and the warm row with a listed job');
+  assert.equal(execLoad(BUDGET, state, BUDGET_WARM), 1, 'the unit readings alone show one: the count a kick was given before');
+  // d's job is announced while the park is out: the cap is full, so its row is not started; the tick that follows takes it.
+  assert.deepEqual(r.fast, { queue: false, start: null, take: null });
+  assert.deepEqual(r.after.begin, ['c-exec-e1']);
+  assert.equal(r.holders, 2, 'a\'s warm row and c\'s start: within the cap');
+});
+
+test('a warm row that takes a kicked job while the parks are out takes its slot from the starts that waited for them', () => {
+  // Cap 2, both slots held by b's idle listeners. Two jobs for c: both listeners are parked, both starts wait.
+  const idle = { active: true, busy: false, idleSince: 0 };
+  const state = { 'a-exec-e1': idle, 'b-exec-e1': idle, 'b-exec-e2': idle };
+  const r = tickThenKick(state, [job('askalf/c', 'c-exec'), job('askalf/c', 'c-exec')], job('askalf/a', 'a-exec'), 2);
+  assert.deepEqual([r.decided.room, r.decided.afterPark], [['b-exec-e1', 'b-exec-e2'], ['c-exec-e1', 'c-exec-e2']]);
+  // a's job is announced while the parks are out and its warm idle row takes it: no start, one more slot holder.
+  assert.deepEqual(r.fast, { queue: false, start: null, take: 'a-exec-e1' });
+  assert.deepEqual([r.after.begin, r.after.waits, r.after.done.held], [['c-exec-e1'], ['c-exec-e2'], 1]);
+  assert.equal(r.holders, 2, 'a\'s warm row and one of c\'s starts: within the cap');
+  // With no kick both starts are made.
+  const decided = r.decided;
+  const quiet = afterParks(BUDGET, decided, new Set(), { load: execLoad(BUDGET, state, BUDGET_WARM), cap: 2 });
+  assert.deepEqual([quiet.begin, quiet.waits], [['c-exec-e1', 'c-exec-e2'], []]);
+  // A kick that started one of the waiting rows itself is in the load already, and is not charged twice.
+  const own = afterParks(BUDGET, decided, new Set(), { load: 3, cap: 2, active: (name) => name === 'c-exec-e1' });
+  assert.deepEqual([own.begin, own.waits], [['c-exec-e2'], []]);
+  // No exec cap (0): there are no room parks then, and nothing here reads the load.
+  assert.deepEqual(afterParks(BUDGET, decided, new Set(), { load: 9, cap: 0 }).begin, ['c-exec-e1', 'c-exec-e2']);
+});
+
+test('kickLoad: a start and a warm idle row taking the job add a slot holder; an idle cold row was counted already', () => {
+  const row = (name) => BUDGET.find((r) => r.name === name);
+  assert.equal(kickLoad(row('d-exec-e1'), { queue: false, start: 'd-exec-e1', take: 'd-exec-e1' }, BUDGET_WARM), 1);
+  assert.equal(kickLoad(row('a-exec-e1'), { queue: false, start: null, take: 'a-exec-e1' }, BUDGET_WARM), 1);
+  assert.equal(kickLoad(row('b-exec-e1'), { queue: false, start: null, take: 'b-exec-e1' }, BUDGET_WARM), 0);
+  assert.equal(kickLoad(null, { queue: false, start: null, take: null }, BUDGET_WARM), 0);
+});
+
+test('afterParks: with a review cap, the plan\'s count of held exec jobs grows with the total', () => {
+  const idle = { active: true, busy: false, idleSince: 0 };
+  const state = { 'dario-exec-e1': idle, 'dario-exec-e2': busy, 'dario-exec-e3': busy };
+  const decided = plan(CAPPED, state, [job('askalf/cordon', 'cordon-exec')], { now: 5 * MIN, idleMs: 10 * MIN, execCap: 3, redlineCap: 2 });
+  assert.deepEqual(decided.heldBy, { exec: 0, redline: 0 });
+  const kept = afterParks(CAPPED, decided, new Set(['dario-exec-e1']), { load: 3, cap: 3 });
+  assert.deepEqual([kept.done.held, kept.done.heldBy], [1, { exec: 1, redline: 0 }]);
+  // Without a review cap the plan has no breakdown, and none is made up.
+  const plain = plan(CAPPED, state, [job('askalf/cordon', 'cordon-exec')], { now: 5 * MIN, idleMs: 10 * MIN, execCap: 3 });
+  assert.equal('heldBy' in afterParks(CAPPED, plain, new Set(['dario-exec-e1']), { load: 3, cap: 3 }).done, false);
+});
+
+test('recentKicks: the jobs announced in the last 15 s, and the older ones dropped', () => {
+  const kicks = new Map([[1, { job: { id: 1 }, at: 1000 }], [2, { job: { id: 2 }, at: 9000 }]]);
+  assert.deepEqual(recentKicks(kicks, 1000 + KICK_KEEP_MS - 1).map((j) => j.id), [1, 2]);
+  assert.deepEqual(recentKicks(kicks, 1000 + KICK_KEEP_MS).map((j) => j.id), [2]);
+  assert.deepEqual([...kicks.keys()], [2]);
+  assert.deepEqual(recentKicks(kicks, 9000 + KICK_KEEP_MS), []);
+  assert.equal(kicks.size, 0);
+});
+
 test('kickPlan: an idle row of the repository takes the job; else the job is queued and one pool row starts, under the cap', () => {
   assert.deepEqual(kickPlan(POOLED, { 'ci-exec-e1': { active: true, busy: false } }, ciJob), { queue: false, start: null, take: 'ci-exec-e1' });
   assert.deepEqual(kickPlan(POOLED, { 'ci-exec-e1': busy }, ciJob), { queue: true, start: 'pool-e1', take: 'pool-e1' });
@@ -626,6 +885,11 @@ test('syncQueue writes one entry per routed job by id, keeps them while routed, 
   assert.deepEqual(readdirSync(dir).sort(), ['.pool-e1', '101']);
   assert.equal(claimOf(dir, 'pool-e1'), 'askalf/ci');
   assert.equal(claimOf(dir, 'pool-e2'), null);
+  // The labels the row registered with, in lower case; none for no claim or a claim that names none.
+  assert.deepEqual(claimLabels(dir, 'pool-e1'), ['self-hosted', 'linux', 'x64', 'ci-exec']);
+  assert.equal(claimLabels(dir, 'pool-e2'), null);
+  writeFileSync(join(dir, '.pool-e3'), 'repo:askalf/ci\n');
+  assert.equal(claimLabels(dir, 'pool-e3'), null);
 });
 
 const found = (repo) => ({ queued: [job(repo, 'x')], taken: [`${repo}-busy`] });
@@ -1089,6 +1353,17 @@ test('an idle registration is removed before the stop', async () => {
   assert.equal(gh.calls[0].path, 'repos/askalf/ci/actions/runners?name=pool-e1&per_page=100');
   assert.equal(gh.calls[1].path, 'repos/askalf/ci/actions/runners/7');
   assert.ok(gh.calls.every((c) => c.auth === 'Bearer tk'));
+});
+
+test('a registration a job was announced for after the listing is left where it is: asked between the listing and the removal', async () => {
+  const gh = fakeGitHub({ [LIST]: { status: 200, body: { runners: [{ id: 7, name: 'pool-e1', busy: false }] } }, 'DELETE repos/askalf/ci/actions/runners/7': { status: 204 } });
+  let asked = 0;
+  assert.deepEqual(await releaseRegistration('askalf/ci', 'pool-e1', 'tk', { http: gh.http, keep: () => { asked += 1; assert.equal(gh.calls.length, 1, 'after the listing'); return true; } }), { outcome: 'wanted', id: 7 });
+  assert.equal(asked, 1);
+  assert.deepEqual(gh.calls.map((c) => c.method), ['GET']);
+  // Not asked for a registration that is busy or gone: there is nothing to remove.
+  const gone = fakeGitHub({ [LIST]: { status: 200, body: { runners: [] } } });
+  assert.deepEqual(await releaseRegistration('askalf/ci', 'pool-e1', 'tk', { http: gone.http, keep: () => { throw new Error('not asked'); } }), { outcome: 'gone' });
 });
 
 test('a registration GitHub lists busy is kept, and nothing is removed', async () => {
