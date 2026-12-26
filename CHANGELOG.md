@@ -9,6 +9,14 @@
   and `feltMs` (queued to done). Every earlier field is kept. The page is reorganised into Start,
   Run, Stable, how it is measured, and the method.
 - [docs/method.md](docs/method.md) says where every published number comes from and how to check it.
+- The record: the page and `stats.json` (`days`) carry each of the last 30 complete UTC days, with
+  the jobs that finished in it, their median and p90 start, their median run and the
+  runner-suspected failures. The page counts the days that met both start targets and draws one bar
+  a day. Before, the last 24 hours were all a reader could check, so a bad week left no trace a day
+  later. The days come from the outcome files the host already keeps for 45 days, so a host that
+  has run for a month shows a full record at the first tick after the upgrade.
+- The numbers behind the hourly and the daily bars are in two tables at the end of the page. Before, a
+  sighted reader saw them only by holding a mouse over a bar.
 
 ### Install
 
@@ -19,6 +27,17 @@
 
 ### Runners
 
+- The supervisor reports `jobs-stopped`, critical, when a job in the dispatcher's queue that an enabled
+  row could take has waited 15 minutes and no job ran on the host in that time, whatever the cause.
+- A runner whose token has spent GitHub's hourly requests waits for the hour to start over instead of
+  asking again every 30 seconds, and is no longer held for those failures. The supervisor no longer
+  stops checking a repository's registrations until its next restart because of one such refusal, and a
+  hold made under one runner version is lifted once the row runs another.
+- The supervisor asks GitHub once an hour when the pinned runner version stops getting jobs, and
+  reports it (`version-ending`) from the moment a day is named. A row whose runs keep ending without
+  a job is reported as a crash loop from 5 in 5 minutes, and in heal mode it is held for an hour from
+  10. A runner whose version GitHub refuses exits 0, so it was started again at once, without end,
+  and used up the GitHub App's hourly requests.
 - The dispatcher and the supervisor manage the rows of any owner the manifest names
   (`repo:<owner>/<repo>`, `pool:<owner>`); before, only the `askalf` owner's rows were managed and
   any other was skipped without a word. `gha-runners-apply.sh status` reads the token file
@@ -26,6 +45,9 @@
 - The mint step keeps a digest of the previous job's worker log before each cycle's reset, so the
   time between a job's last step and the runner reporting it done can be attributed
   ([docs/run-time.md](docs/run-time.md)).
+- A new runner version is unpacked beside its place and moved in at once, so a row that starts during the
+  upgrade copies the whole version or the old one. A row whose pinned version is not installed yet goes on
+  with the version it has; before, a new pin stopped every row until `upgrade` had run.
 - Rows whose labels are listed in `PITLANE_SUMMARY_SKIP_LABELS` (default `fleet-status`) run no
   job-completed hook: two fewer uploaded files on short status jobs.
 - Rows for status-check jobs run on the read tier, off the exec tier's cap, with a second such row per

@@ -515,12 +515,13 @@ export function ownJobRecords(dir, rowsRoot) {
 
 /**
  * The numbers anyone may read (docs/showcase.md): the 24 h totals from summarize().all and
- * summarizeOutcomes(), and when given, the last hour (summarize().all over one hour) and the hour
- * buckets from hourly(). Nothing here names a repository or a row. Run and felt time come from the
+ * summarizeOutcomes(), and when given, the last hour (summarize().all over one hour), the hour
+ * buckets from hourly() and the record's days from dailyRecord() in pitlane-outcomes.mjs. Nothing
+ * here names a repository or a row. Run and felt time come from the
  * outcome record (runMs, feltMs), so they count the jobs that finished in the window, while the queue
  * wait counts the jobs that started in it; every key a reader had before stays where it was.
  */
-export function publicStats(waits24, outcomes24, now, { lastHour, hours } = {}) {
+export function publicStats(waits24, outcomes24, now, { lastHour, hours, days } = {}) {
   const stats = {
     at: new Date(now).toISOString(),
     window: '24h',
@@ -535,6 +536,7 @@ export function publicStats(waits24, outcomes24, now, { lastHour, hours } = {}) 
   };
   if (lastHour) stats.lastHour = { jobs: lastHour.n ?? 0, p50: lastHour.p50 ?? null, p90: lastHour.p90 ?? null };
   if (hours) stats.hours = hours.map((h) => ({ from: new Date(h.from).toISOString(), jobs: h.n, p50: h.p50, p90: h.p90 }));
+  if (days) stats.days = days.map((d) => ({ day: d.day, jobs: d.jobs, p50: d.p50, p90: d.p90, runP50: d.runP50, runnerSuspect: d.runnerSuspect }));
   return stats;
 }
 

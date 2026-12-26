@@ -205,6 +205,25 @@ test('a held row is released once holdMs has passed, heal mode only; a mark with
   assert.deepEqual([r.release, r.findings[0].msg], [[], crash('a').msg]);
 });
 
+test('a started row still in its mint step has not come back: its record stays, and down again inside the hour is reported, not started once more', () => {
+  const unit = 'gha-ephemeral-first-party@a.service';
+  const started = { [unit]: NOW - 60000 };
+  const plan = (active, now, findings = []) => planHeals({ findings, rows: [row('a', { active })], started, now, mode: 'heal' });
+  assert.deepEqual([plan('activating', NOW).cleared, started], [[], { [unit]: NOW - 60000 }]);
+  const again = plan('inactive', NOW + 9 * 60000, [{ class: 'down', severity: 'warn', row: 'a', msg: 'down' }]);
+  assert.deepEqual([again.heals, again.findings.map((f) => f.msg)], [[], ['down; started again 10m ago and still not serving']]);
+  assert.deepEqual([plan('active', NOW + 20 * 60000).cleared, started], [[unit], {}]);
+});
+
+test('a hold made under one runner version is lifted as soon as the row runs another; a mark that names none waits its hour', () => {
+  const plan = (heldVersion, version, mode = 'heal') => planHeals({ findings: [crash('a')], rows: [row('a', { held: true, heldAt: NOW - 60000, heldVersion, version })], started: {}, now: NOW, mode }).release;
+  assert.deepEqual(plan('2.337.0', '2.339.1'), ['gha-ephemeral-first-party@a.service']);
+  assert.deepEqual(plan('2.339.1', '2.339.1'), []);
+  assert.deepEqual(plan(null, '2.339.1'), []);
+  assert.deepEqual(plan('2.337.0', null), [], 'the version it runs is not known');
+  assert.deepEqual(plan('2.337.0', '2.339.1', 'observe'), []);
+});
+
 const stopped = (cause) => ({ class: 'dispatcher-stopped', severity: 'crit', msg: 'gha-ondemand.service is not running', cause });
 
 test('dispatcher stopped: restarted when systemd holds it failed or its beat is stale, never after a pause or between systemd\'s own restarts', () => {

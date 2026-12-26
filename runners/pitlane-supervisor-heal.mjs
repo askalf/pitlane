@@ -7,10 +7,12 @@
 // on a later tick inside that hour; past the hour it is healed again rather than reported forever.
 // A third, `unclaimed-queue`: a row online and idle beside a queued job it has not claimed is
 // restarted (`systemctl restart`), so its mint step registers it afresh, once per row per hour.
-// A fourth, `crash-loop`: a row whose exit status names the fault, or that failed holdFailures times
-// in 5 min, is held: its mark written, the unit stopped and reset-failed, so systemd's Restart=always
+// A fourth, `crash-loop`: a row whose exit status names the fault, or that failed or ended with no job
+// done holdFailures times in 5 min, is held: its mark written, the unit stopped and reset-failed, so systemd's Restart=always
 // and the dispatcher's starts both stop. The hold lapses after holdMs: the mark goes and the row may
-// start again; one still broken loops and is held again. Fewer failures are reported and left running.
+// start again; one still broken loops and is held again. It lapses at once when the runner version the
+// row runs is no longer the one it was held under: a row held because GitHub refuses a version is not held after
+// the upgrade. Fewer failures are reported and left running.
 // A fifth, `dispatcher-stopped`: gha-ondemand is restarted when systemd holds it failed or its
 // heartbeat is stale, once per dispatcherRenagMs; never after a pause by hand.
 // The crash-loop and dispatcher-stopped findings always stand: the heal is told, not hidden.
@@ -26,7 +28,7 @@ export const HEAL = {
   maxPerTick: 5,
   // A held row's mark is removed this long after it was written.
   holdMs: 60 * 60000,
-  // Failed exits in 5 min that hold a row (a crash loop runs to dozens). Three to nine is
+  // Failed exits and empty runs in 5 min that hold a row (a crash loop runs to dozens). Three to nine is
   // reported and left running; an exit status of 226, 203 or 217 holds at once.
   holdFailures: 10,
   dispatcherRenagMs: 30 * 60000,
@@ -40,13 +42,15 @@ const hhmm = (ms) => `${new Date(ms).toISOString().slice(11, 16)}Z`;
  * planHeals({ findings, rows, started, deregistered, recycled, restarted, now, mode }, h) ->
  *   { heals: [{ class, row, unit, why, repo?, id? }], findings: the findings that still stand, cleared: [unit], release: [unit] }
  * `started` is the supervisor's record of unit -> epoch ms of its last start, and is updated here:
- * a row that is serving again drops out of it (and is named in `cleared`). `deregistered` is the
+ * a row that is active again drops out of it (and is named in `cleared`); one still activating is in its
+ * mint step, which can wait minutes for GitHub and fail, so its record stays. `deregistered` is the
  * record of row -> { at, id } of the registration last deleted (for a pool row's leftover in another
  * repository, keyed row@repository); it is dropped once that id is no longer a registration the row
  * is listed with, so a fresh registration of the same name starts clean. `recycled` is unit -> epoch
  * ms of its last unclaimed-queue restart, dropped after renagMs. `restarted` is the same for the
  * dispatcher's restarts, dropped after dispatcherRenagMs. `release` names the held units whose hold
- * has lapsed (heldAt older than holdMs), whose marks the caller removes; heal mode only.
+ * has lapsed (heldAt older than holdMs, or a heldVersion other than the `version` the row runs now), whose marks the caller
+ * removes; heal mode only.
  *
  * A finding that names its own `repo` and `id` (a pool row's registration: pitlane-supervisor-detect,
  * staleRegistration) is deleted there. A leftover of an earlier claim (`id` other than the row's
@@ -60,7 +64,7 @@ export function planHeals({ findings, rows, started, deregistered = {}, recycled
   const byName = new Map(rows.map((r) => [r.name, r]));
   for (const unit of Object.keys(started)) {
     const row = rows.find((r) => r.unit === unit);
-    if (!row || row.active === 'active' || row.active === 'activating') { delete started[unit]; cleared.push(unit); }
+    if (!row || row.active === 'active') { delete started[unit]; cleared.push(unit); }
   }
   for (const key of Object.keys(deregistered)) {
     const row = byName.get(key.split('@')[0]);
@@ -116,7 +120,8 @@ export function planHeals({ findings, rows, started, deregistered = {}, recycled
       if (row.held) {
         // A mark with no readable time is never released here: a person wrote it, a person removes it.
         const lapse = Number.isFinite(row.heldAt) ? row.heldAt + h.holdMs : null;
-        if (lapse !== null && now >= lapse) { release.push(row.unit); stand.push({ ...f, msg: `${f.msg}; the hold lapsed and is lifted` }); }
+        const upgraded = Boolean(row.version && row.heldVersion) && row.heldVersion !== row.version;
+        if (lapse !== null && (now >= lapse || upgraded)) { release.push(row.unit); stand.push({ ...f, msg: `${f.msg}; the hold lapsed and is lifted` }); }
         else stand.push(lapse === null ? f : { ...f, msg: `${f.msg}; the hold lapses at ${hhmm(lapse)}` });
         continue;
       }

@@ -642,11 +642,11 @@ export async function tokensByOwner(repos, fallback, app = appToken) {
  * Any other read error (a file root cannot read, a directory) is thrown. Exported for the supervisor
  * and the tests.
  */
-export function fileToken(path) {
+export function fileToken(path, key = 'GITHUB_TOKEN') {
   let text;
   try { text = readFileSync(path, 'utf8'); } catch (err) { if (err?.code === 'ENOENT') return ''; throw err; }
-  const line = text.split('\n').find((l) => l.startsWith('GITHUB_TOKEN='));
-  return line ? line.slice('GITHUB_TOKEN='.length).replace(/^"|"$/g, '').trim() : '';
+  const line = text.split('\n').find((l) => l.startsWith(`${key}=`));
+  return line ? line.slice(key.length + 1).replace(/^"|"$/g, '').trim() : '';
 }
 
 const token = () => fileToken(TOKEN_ENV);

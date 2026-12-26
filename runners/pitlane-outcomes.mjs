@@ -17,12 +17,14 @@
 //                           (withOomKill, from the host's kernel log): out of memory, not a lost runner
 //   other                   any other conclusion
 // `bad` keeps the non-success step names of a suspect job so the classes can be refined from real data.
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { appendPrivate, percentile } from './pitlane-waits.mjs';
+import { appendPrivate, ofHost, percentile } from './pitlane-waits.mjs';
 
 export const KEEP_DAYS = 45;
 export const SUSPECT_CLASSES = ['setup-failed', 'runner-lost-suspect'];
+/** The complete UTC days the public record carries (docs/showcase.md, The record): fewer than KEEP_DAYS, so every day it shows still has its file. */
+export const RECORD_DAYS = 30;
 
 const DAY_MS = 86400000;
 const day = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -199,4 +201,62 @@ export function summarizeOutcomes(entries, now, windowMs) {
     n: inWin.length, classes, suspect: { n: suspect, rate: inWin.length ? suspect / inWin.length : null, runners },
     runMs: pct('runMs'), waitMs: pct('waitMs'), feltMs: { n: felt.length, p50: percentile(felt, 50), p90: percentile(felt, 90) },
   };
+}
+
+/** One day file's entries, a job once: the lines readOutcomes would take, stamped inside that UTC day. A file that cannot be read throws: it is not a day with no jobs. */
+function readDay(file, dayText) {
+  const byId = new Map();
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (!line) continue;
+    try {
+      const e = JSON.parse(line);
+      if (Number.isFinite(e.at) && Number.isFinite(e.id) && typeof e.repo === 'string' && typeof e.class === 'string' && day(e.at) === dayText && !byId.has(e.id)) byId.set(e.id, e);
+    } catch { /* a half-written line */ }
+  }
+  return [...byId.values()];
+}
+
+/**
+ * One UTC day of the record from that day's finished jobs: how many there were, the start (queue wait)
+ * median and p90 of the ones a runner started, the run median, and the runner-suspected count. Nulls,
+ * not zeros, for a number no job gave. Pure, exported for tests.
+ */
+export function daySummary(dayText, entries) {
+  const sorted = (key) => entries.map((e) => e[key]).filter(Number.isFinite).sort((a, b) => a - b);
+  const wait = sorted('waitMs'), run = sorted('runMs');
+  return {
+    day: dayText, jobs: entries.length, p50: percentile(wait, 50), p90: percentile(wait, 90), runP50: percentile(run, 50),
+    runnerSuspect: entries.filter((e) => SUSPECT_CLASSES.includes(e.class)).length,
+  };
+}
+
+/**
+ * The record: the last `days` complete UTC days before `now`, oldest first, each daySummary() of the
+ * jobs this host's rows finished that day (ofHost against rowNames, as the 24 h numbers are). Today is
+ * not in it: the 24 h window has today, and a day is added once it is over. A day with no file is a
+ * day with no jobs. A file that is there and cannot be looked at or read throws, with nothing kept for
+ * that day: a failed read is not a count of zero, and the next call reads the file again.
+ *
+ * `cache` (a Map the caller keeps between calls) holds each day's summary beside its file's size and
+ * modification time and the row names it was read for, so a tick reads a day's file again only when
+ * a late line reached it or the host's rows changed; without one every call reads every file.
+ */
+export function dailyRecord(dir, rowNames, now = Date.now(), { days = RECORD_DAYS, cache = null } = {}) {
+  const names = [...rowNames].sort().join(' ');
+  const today = Date.parse(`${day(now)}T00:00:00Z`);
+  const out = [], wanted = new Set();
+  for (let i = days; i >= 1; i--) {
+    const dayText = day(today - i * DAY_MS);
+    const file = join(dir, `outcomes-${dayText}.jsonl`);
+    let stamp = 'none';
+    try { const st = statSync(file); stamp = `${st.size} ${st.mtimeMs}`; } catch (err) { if (err?.code !== 'ENOENT') throw err; /* no file: no jobs that day */ }
+    wanted.add(dayText);
+    const held = cache?.get(dayText);
+    if (held && held.stamp === stamp && held.names === names) { out.push(held.summary); continue; }
+    const summary = daySummary(dayText, stamp === 'none' ? [] : ofHost(readDay(file, dayText), rowNames));
+    cache?.set(dayText, { stamp, names, summary });
+    out.push(summary);
+  }
+  if (cache) for (const k of cache.keys()) if (!wanted.has(k)) cache.delete(k);
+  return out;
 }

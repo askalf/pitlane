@@ -222,3 +222,111 @@ test('instance_dir_group is the isolated account when the row is listed and the 
   assert.match(SCRIPT, /\[ "\$\(stat -c %G "\$dir" 2>\/dev\/null\)" != "\$acct" \][\s\S]{0,240}chown "root:\$acct" "\$dir"/, 'apply moves an existing directory to the isolated account');
   assert.match(SCRIPT, /UNISOLATE[\s\S]{0,200}chown "root:\$tier_user" "\$dir"/, 'a row leaving the list goes back to the tier account');
 });
+
+/** install_pinned for 9.9.9 with a tarball holding `files`; curl copies it, chown is a no-op. `before` runs first; `unpack` replaces tar. */
+function install({ files = { 'bin/Runner.Listener': '#!/bin/sh\n', 'run.sh': '#!/bin/sh\n' }, before = '', unpack = '', lock = ':' } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'install-')).replace(/\\/g, '/');
+  const body = [
+    'set -euo pipefail',
+    `cd '${dir}'; mkdir -p src/bin root`,
+    ...Object.entries(files).map(([name, text]) => `printf '%s' '${text}' > 'src/${name}'; chmod 755 'src/${name}'`),
+    'command tar -czf good.tgz -C src .',
+    'printf \'9.9.9 %s\\n\' "$(sha256sum good.tgz | cut -d" " -f1)" > pin',
+    'log() { printf \'%s\\n\' "$*"; }', fn(/^die\(\) .*$/m), 'chown() { :; }; ln() { :; }',
+    'curl() { cp good.tgz "$3"; }',
+    // A row that starts once the files are out and before install_pinned goes on would find what is in the version's place.
+    `tar() { ${unpack || 'command tar "$@"'}; [ ! -e root/9.9.9/bin/Runner.Listener ] || echo "in place before it was whole"; }`,
+    `flock() { ${lock}; }`, 'lock_dir() { mkdir -p locks; }; APPLY_LOCK_DIR=locks; APPLY_LOCK_WAIT=30',
+    'INSTALL_ROOT=root; VERSION_FILE=pin', fn(/^pinned\(\) \{[\s\S]*?^\}$/m), fn(/^install_pinned\(\) \{[\s\S]*?^\}$/m), fn(/^unpack_pinned\(\) \{[\s\S]*?^\}$/m),
+    before, 'install_pinned',
+  ].join('\n');
+  const r = spawnSync('bash', ['-c', body], { encoding: 'utf8', timeout: 60000 });
+  const ls = spawnSync('bash', ['-c', `cd '${dir}/root' && find . -mindepth 1 | sort`], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean);
+  return { status: r.status, out: r.stdout, err: r.stderr, ls };
+}
+
+test('a new runner version appears whole: nothing is in its place while it unpacks, and nothing is left beside it', () => {
+  const r = install();
+  assert.equal(r.status, 0, r.err);
+  assert.doesNotMatch(r.out, /in place before/);
+  assert.deepEqual(r.ls, ['./9.9.9', './9.9.9/bin', './9.9.9/bin/Runner.Listener', './9.9.9/run.sh']);
+});
+
+test('an unpack that fails, or brings no listener, changes nothing and says so', () => {
+  for (const o of [{ unpack: 'command tar "$@"; return 1' }, { files: { 'run.sh': 'x' } }]) {
+    const r = install(o);
+    assert.equal(r.status, 1);
+    assert.match(r.err, /runner 9\.9\.9 could not be unpacked; nothing changed/);
+    assert.deepEqual(r.ls, []);
+  }
+});
+
+test('a version left without its listener by an unpack that was cut short is replaced; an installed one is not touched', () => {
+  assert.deepEqual(install({ before: 'mkdir -p root/9.9.9/externals; touch root/9.9.9/externals/half' }).ls, ['./9.9.9', './9.9.9/bin', './9.9.9/bin/Runner.Listener', './9.9.9/run.sh']);
+  const kept = install({ before: 'mkdir -p root/9.9.9/bin; cp src/run.sh root/9.9.9/bin/Runner.Listener' });
+  assert.match(kept.out, /runner 9\.9\.9 installed/);
+  assert.deepEqual(kept.ls, ['./9.9.9', './9.9.9/bin', './9.9.9/bin/Runner.Listener']);
+});
+
+test('a command that fails inside the install ends it, and nothing after it runs', () => {
+  const r = install({ before: 'mktemp() { return 1; }; curl() { echo "downloaded to $3"; }' });
+  assert.equal(r.status, 1);
+  assert.doesNotMatch(r.out, /downloaded|LINK/);
+  assert.deepEqual(r.ls, []);
+});
+
+test('an install that waited for another one finds it done, downloads nothing and leaves it alone', () => {
+  const r = install({ lock: 'mkdir -p root/9.9.9/bin; cp src/run.sh root/9.9.9/bin/Runner.Listener; touch root/9.9.9/theirs', before: 'curl() { echo downloaded; }' });
+  assert.equal(r.status, 0, r.err);
+  assert.match(r.out, /installed by another run/);
+  assert.doesNotMatch(r.out, /downloaded/);
+  assert.deepEqual(r.ls, ['./9.9.9', './9.9.9/bin', './9.9.9/bin/Runner.Listener', './9.9.9/theirs']);
+});
+
+const hasFlock = spawnSync('bash', ['-c', 'command -v flock'], { encoding: 'utf8' }).status === 0;
+test('two installs at once: one unpacks, the other waits for it, and the version is never taken away', { skip: hasFlock ? false : 'no flock here' }, () => {
+  const r = install({ lock: 'command flock "$@"', unpack: 'sleep 1; command tar "$@"', before: [
+    'install_pinned > first.txt 2>&1 & a=$!; install_pinned > second.txt 2>&1 & b=$!',
+    // From the moment it is there, it stays there.
+    'for i in $(seq 500); do [ ! -x root/9.9.9/bin/Runner.Listener ] || break; sleep 0.02; done; for i in $(seq 60); do [ -x root/9.9.9/bin/Runner.Listener ] || echo "taken away"; sleep 0.02; done',
+    'ra=0; wait $a || ra=$?; rb=0; wait $b || rb=$?; cat first.txt second.txt; [ "$ra $rb" = "0 0" ]',
+  ].join('\n') });
+  assert.equal(r.status, 0, r.err);
+  assert.doesNotMatch(r.out, /taken away/);
+  assert.deepEqual([r.out.match(/INSTALL runner/g)?.length, r.out.match(/installed by another run/g)?.length], [1, 1]);
+});
+
+test('a row whose pinned version is not installed runs the one it has, if that is installed, and its layout is left alone', () => {
+  const mint = readFileSync(join(HERE, 'gha-ephemeral-mint.sh'), 'utf8');
+  // From the row's version to the end of the layout, as the mint step runs it.
+  const piece = mint.slice(mint.indexOf('row_version() {'), mint.indexOf('# The copy must still be root'));
+  assert.ok(piece.includes('cp -a "$INSTALL_ROOT/$ver/bin" "$dir/bin"'));
+  /** One pass with `installed` versions, a row marked `row`, and `during` run as soon as the row's version is chosen. */
+  const cycle = (installed, row, during = ':') => {
+    const at = mkdtempSync(join(tmpdir(), 'pinned-')).replace(/\\/g, '/');
+    const put = (v) => `mkdir -p root/${v}/bin root/${v}/externals; printf '#!/bin/sh\\n#${v}\\n' > root/${v}/bin/Runner.Listener; printf x > root/${v}/run.sh; printf x > root/${v}/a.template; chmod 755 root/${v}/bin/Runner.Listener`;
+    const lay = (v) => `rm -rf row/bin row/externals; cp -a root/${v}/bin root/${v}/externals row/; printf '%s link\\n' ${v} > row/.pinned`;
+    const body = ['set -Eeuo pipefail', `cd '${at}'; mkdir row`, ...installed.map(put), row === null ? ':' : (/^[\d.]+$/.test(row) && installed.includes(row) ? lay(row) : `printf '%s\\n' '${row}' > row/.pinned`),
+      'INSTALL_ROOT=root; dir=row; pin=2.0.0; chown() { :; }; fail() { echo "FAIL $*"; exit 255; }', `log() { echo "$*"; case "$*" in "runner 2.0.0 is pinned"*) ${during.replace('PUT', put('2.0.0')).replace('LAY', lay('2.0.0'))} ;; esac; }`,
+      piece, 'echo "runs $(tail -n 1 row/bin/Runner.Listener | tr -d "#") marked $(cat row/.pinned)"'].join('\n');
+    const r = spawnSync('bash', ['-c', body], { encoding: 'utf8' });
+    return r.stdout.trim().split('\n').at(-1) || r.stderr;
+  };
+  assert.equal(cycle(['1.0.0', '2.0.0'], '1.0.0'), 'runs 2.0.0 marked 2.0.0 copy');
+  assert.equal(cycle(['1.0.0'], '1.0.0'), 'runs 1.0.0 marked 1.0.0 link', 'the pin is ahead of the install');
+  assert.equal(cycle(['1.0.0'], '1.0.0', 'PUT; LAY'), 'runs 2.0.0 marked 2.0.0 link', 'an upgrade that finished meanwhile is not undone');
+  for (const row of ['1.0.0', '../root/1.0.0 link', null]) {
+    assert.match(cycle(row === '1.0.0' ? [] : ['1.0.0'], row), /^FAIL pinned runner 2\.0\.0 not installed/, String(row));
+  }
+});
+
+test('upgrade restarts the idle rows without waiting for any of them, and leaves a busy one and a stopped one', () => {
+  const body = ['set -euo pipefail', 'install_pinned() { :; }; layout_pool() { :; }; log() { echo "$*"; }', 'INSTALL_ROOT=root',
+    'rows() { for n in idle busy off; do echo "$n repo:acme/a exec u /srv/$n l ephemeral"; done; echo "kept repo:acme/a exec u /srv/kept l adopt"; }',
+    'unit_for() { echo "$1.service"; }; busy() { [ "$1" = /srv/busy ]; }',
+    'systemctl() { if [ "$1" = is-active ]; then [ "${*: -1}" != off.service ]; else echo "systemctl $*"; fi; }',
+    fn(/^upgrade\(\) \{[\s\S]*?^\}$/m), 'upgrade --restart-idle'].join('\n');
+  const r = spawnSync('bash', ['-c', body], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.stdout.trim().split('\n').map((l) => l.trim()), ['systemctl restart --no-block idle.service', 'restart idle.service (picks up current)', 'defer   busy.service: job running']);
+});

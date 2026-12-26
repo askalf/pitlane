@@ -76,6 +76,13 @@ class, the suspect share by runner, run and wait percentiles) in `status.json`, 
 `pitlane_jobs{window,class}`, `pitlane_runner_suspect_jobs{window}` and `pitlane_job_run_p50_ms` and
 `_p90_ms`. A `runner-suspect` warning names the rows when any job in the last hour is suspect.
 
+The files are also the public record: each tick the supervisor summarizes the last 30 complete UTC
+days from them, one line of numbers a day and no name (`dailyRecord`, [docs/method.md](method.md),
+The record). It keeps each day's summary and reads a day's file again only when the file's size or
+time changed or the host's rows did, so a tick does not read a month of jobs. A day's file that is
+there and cannot be read is not a day with no jobs: that tick publishes no days at all and says so
+in the journal, nothing is kept for the day, and the next tick reads it again.
+
 ## Limits
 
 - For a repository whose deliveries arrive, it sees a job only through its `completed` delivery, so

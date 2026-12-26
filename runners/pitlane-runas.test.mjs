@@ -625,7 +625,7 @@ const fn = (name) => {
   return m[0];
 };
 const PIECES = ['log', 'die', 'drop_rule', 'scope_kind', 'scope_target', 'is_isolated', 'isolated_account', 'isolated_groups', 'isolated_account_rows', 'isolated_dispatch', 'isolated_dispatch_words', 'valid_branch', 'redline_fields', 'redline_row_of', 'dispatch_rule', 'isolated_dropin', 'running_uid', 'moves_now',
-  'write_dropin', 'write_rule', 'isolated_keyrow', 'rule_line', 'rules_sweep', 'isolated_text', 'isolate_row', 'isolated_runas', 'isolated_buildrunas', 'isolated_review', 'review_rows', 'review_door', 'runas_account', 'runas_is_ready', 'runas_rows', 'runas_accounts', 'reconcile']
+  'lock_dir', 'write_dropin', 'write_rule', 'isolated_keyrow', 'rule_line', 'rules_sweep', 'isolated_text', 'isolate_row', 'isolated_runas', 'isolated_buildrunas', 'isolated_review', 'review_rows', 'review_door', 'runas_account', 'runas_is_ready', 'runas_rows', 'runas_accounts', 'reconcile']
   .map((n) => (n === 'log' ? "log() { printf '%s\\n' \"$*\"; }" : fn(n))).join('\n');
 
 /**

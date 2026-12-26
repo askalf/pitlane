@@ -43,6 +43,31 @@ where each number comes from, what is left out, and how to check it.
 - **Counts.** `jobs` counts the jobs that started in the window and `finished` (and `ran`) the jobs
   that finished in it, so the two differ by the jobs still running at either edge.
 
+## The record
+
+The 24 h window forgets: a burst on Monday is gone from it by Wednesday. The record keeps the same
+measurements by the day, for the last 30 complete UTC days (`days` in stats.json, oldest first).
+
+- **A day.** 00:00 to 24:00 UTC. Today is not in the record; the 24 h window has it, and a day is
+  added at the first tick after it ends.
+- **Its jobs.** The jobs that finished in that day and that one of this host's rows took, from the
+  outcome files ([docs/outcomes.md](outcomes.md)), which are kept on disk for 45 days. The queue-wait
+  file the 24 h start numbers read is not kept that long, so a day's start numbers come from the
+  finished job's own `created_at` and `started_at`, the same two times. A job that waited before
+  midnight and finished after it counts in the day it finished.
+- **Its numbers.** `jobs` (finished), `p50` and `p90` (the start, over the jobs a runner started),
+  `runP50` (the median run) and `runnerSuspect`. Nearest rank, as above. A day with no jobs has
+  nulls, not zeros.
+- **Met or not.** A day met its targets when its `p50` is under `targets.p50Ms` and its `p90` under
+  `targets.p90Ms`. The page counts those days among the days that have a start number, and says
+  how many days had no jobs and how many had jobs with no start time; neither is in either count. Nothing in stats.json carries the verdict: it is these two comparisons,
+  for a reader to make again.
+- **A day can still change.** A job's outcome that arrives late (a delivery GitHub sent again, or
+  one the dispatcher found by asking) is written to the day the job finished, and the supervisor
+  reads that day again (`dailyRecord` in [runners/pitlane-outcomes.mjs](../runners/pitlane-outcomes.mjs)).
+  A row that leaves `runners.retired` takes its jobs out of every day it ran in, as it does out of
+  the 24 h window.
+
 ## What is left out
 
 - Jobs that ran anywhere else, on GitHub-hosted runners or another self-hosted pool, are not in the
@@ -95,6 +120,7 @@ curl -s https://pitlane.askalf.org/stats.json
 | `runnerSuspect` | runner-suspected failures among the finished jobs |
 | `lastHour` | `jobs`, `p50`, `p90` of the start over the last 60 minutes |
 | `hours` | 24 buckets of `from`, `jobs`, `p50`, `p90` |
+| `days` | the record: up to 30 days of `day` (UTC date), `jobs` (finished), `p50`, `p90` (start), `runP50`, `runnerSuspect` |
 
 On your own host, the same numbers come from the files the supervisor reads: the job records under
 `/run/askalf/pitlane` and the outcome files described in [docs/outcomes.md](outcomes.md).

@@ -584,6 +584,14 @@ test('hourly splits the day into hour buckets ending now, oldest first; publicSt
   assert.equal('lastHour' in publicStats({ n: 1, p50: 1, p90: 1 }, null, now), false);
 });
 
+test('publicStats carries the record\'s days as six fields each, and no days key without them', () => {
+  const day = { day: '2026-11-02', jobs: 1500, p50: 2000, p90: 15000, runP50: 18000, runnerSuspect: 1, runners: { 'leak-exec-e1': 1 } };
+  const s = publicStats({ n: 1, p50: 1, p90: 1 }, null, AT, { days: [day] });
+  assert.deepEqual(s.days, [{ day: '2026-11-02', jobs: 1500, p50: 2000, p90: 15000, runP50: 18000, runnerSuspect: 1 }]);
+  assert.doesNotMatch(JSON.stringify(s), /leak/);
+  assert.equal('days' in publicStats({ n: 1, p50: 1, p90: 1 }, null, AT), false);
+});
+
 test('badgeDoc is CI measured: the median start and the median run, colored by the start targets', () => {
   const badge = (p50, p90, n = 10, run = 18200) => badgeDoc(stats({ n, p50, p90 }, { n, suspect: { n: 0 }, runMs: { n, p50: run, p90: run } }));
   assert.deepEqual(badge(2049, 16000), { schemaVersion: 1, label: 'CI measured', cacheSeconds: 300, message: 'start 2 s · run 18 s', color: 'brightgreen' });
