@@ -429,6 +429,10 @@ export function jobRecorder({ waits, jobs, rowsRoot, gid = readerGid(), now = Da
       }
       if (errors.length) throw errors[0];
     },
+    /** Whether a runner has had the job: its id is kept from its first sighting, or from the wait on file at a start. */
+    ran(id) {
+      return known.has(id);
+    },
     /** The jobs of a listing to record: each with an id that started less than keepMs ago. */
     listed(started) {
       sweep();

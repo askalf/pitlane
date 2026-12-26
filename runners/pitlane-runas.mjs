@@ -100,7 +100,23 @@ export const egressDir = (runAs) => `${EGRESS_DIR}/${runAs}`;
 export const NET_VAR = 'PITLANE_RUNAS_NET';
 export const FORWARD_PORT = 3128;
 const PROXY_URL = `http://127.0.0.1:${FORWARD_PORT}`;
-export const NET_ENV = Object.freeze({ HTTPS_PROXY: PROXY_URL, https_proxy: PROXY_URL, HTTP_PROXY: PROXY_URL, http_proxy: PROXY_URL });
+// NODE_USE_ENV_PROXY: Node's own fetch reads the proxy variables only when it is set, and corepack fetches
+// pnpm and yarn with that fetch. Without it corepack looks the registry's name up itself, which fails in a
+// command's unit (EAI_AGAIN), and the install of every pnpm or yarn checkout ends there. Node reads it from
+// 22.21.0 on the 22 line and from 24.0.0; an older Node still looks the name up itself.
+// NO_PROXY: with the variable above Node sends every request to the proxy, one to a server in the command's
+// own unit too, which the proxy refuses. The loopback is named so that such a request stays direct; the
+// IPv6 one with and without brackets, because Node 22.24.0, 24.13.0, 24.24.0 and 26.4.0 did not match it
+// without them and 26.15.0 did.
+// YARN_HTTPS_PROXY: yarn from version 2 on reads its proxy from its own settings, which this variable is one
+// of, and not from HTTPS_PROXY; without it yarn fetches the packages past the proxy.
+// NODE_NO_WARNINGS: Node's fetch prints a warning that its proxy support is experimental, over and over in
+// one install, and the end of the output, which is what a failed install is reported with, held nothing else.
+const LOOPBACK = '127.0.0.1,localhost,::1,[::1]';
+export const NET_ENV = Object.freeze({
+  HTTPS_PROXY: PROXY_URL, https_proxy: PROXY_URL, HTTP_PROXY: PROXY_URL, http_proxy: PROXY_URL, NODE_USE_ENV_PROXY: '1',
+  NO_PROXY: LOOPBACK, no_proxy: LOOPBACK, YARN_HTTPS_PROXY: PROXY_URL, NODE_NO_WARNINGS: '1',
+});
 
 const ACCOUNT = /^gx-[a-z0-9][a-z0-9-]*$/;
 const ROW = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -617,17 +633,84 @@ export function innerExit(code, signal) {
   return Number.isInteger(code) ? code : CLIENT_FAILED;
 }
 
+/** What pitlane-egress@.socket accepts at once (MaxConnections); systemd closes a connection past it unanswered. */
+export const EGRESS_CONNECTIONS = 8;
+/** What a client may send before the proxy's first byte: the proxy's own limit on a request (MAX_HEAD, pitlane-egress.mjs). */
+export const MAX_UNANSWERED = 8 * 1024;
+/**
+ * Clients the forwarder has at once, the waiting ones with them; one past that is closed as it comes.
+ * pnpm 12 opens one for each package at once (3,117 in an install of vite) and fails when they are closed.
+ */
+export const MAX_CLIENTS = 8192;
+
 /**
  * The forwarder on the command unit's own loopback (127.0.0.1:FORWARD_PORT): each connection is handed
- * to the egress proxy's socket, bytes both ways and nothing read. Resolves once it listens.
+ * to the egress proxy's socket, bytes both ways and nothing read. It has `max` of them open at the socket
+ * and lets the others wait in order: an install opens dozens, and yarn and pnpm fail on a package whose
+ * connections were closed. While one waits, one the proxy has answered and nothing was sent on either way
+ * for `idleMs` is closed for it: npm keeps its connections open between requests, and its others would
+ * wait for good. When the client was the last to send, a request may be waiting for its answer, and a
+ * registry can be slow to give one: that connection is left for `askedMs`, as long as pnpm and yarn wait
+ * themselves, and closed then, so one that is quiet for good still gives its place up. One the socket took
+ * and closed before the proxy's first byte is made again after `retryMs`, `tries` times: a proxy process
+ * that has not ended yet still counts at the socket. Until that byte the forwarder keeps what the client
+ * sent, and closes a client that sends more than MAX_UNANSWERED. It has `clients` of them at most, so what
+ * it keeps is bounded. `later` runs a function after so many ms (tests). Resolves once it listens.
  */
-export function forwarder({ port = FORWARD_PORT, socket = EGRESS_SOCKET } = {}) {
+export function forwarder({ port = FORWARD_PORT, socket = EGRESS_SOCKET, max = EGRESS_CONNECTIONS, clients = MAX_CLIENTS, idleMs = 5000, askedMs = 60000, retryMs = 100, tries = 100, later = setTimeout } = {}) {
+  let open = 0;
+  const waiting = new Set();
+  const idle = new Set();
+  // Closed for a waiting one, their close not seen yet: each still counts in `open`, and is one place to come.
+  const closing = new Set();
+  const next = () => {
+    for (const dial of waiting) {
+      if (open >= max) {
+        for (const conn of idle) {
+          if (closing.size >= waiting.size) break;
+          idle.delete(conn); closing.add(conn); conn.destroy();
+        }
+        return;
+      }
+      waiting.delete(dial); open++; dial();
+    }
+  };
   const server = createServer((c) => {
-    const up = createConnection(socket);
-    c.on('error', () => up.destroy()); up.on('error', () => c.destroy());
-    c.on('close', () => up.destroy()); up.on('close', () => c.destroy());
-    c.pipe(up); up.pipe(c);
+    // One buffer for each client, not the reads: many small ones would take far more than their bytes.
+    let sent; let size = 0;
+    let up; let left = tries;
+    const keep = (d) => {
+      if (size + d.length > MAX_UNANSWERED) { c.destroy(); return; }
+      sent ??= Buffer.allocUnsafeSlow(MAX_UNANSWERED);
+      size += d.copy(sent, size); up?.write(d);
+    };
+    const done = () => { open--; c.destroy(); next(); };
+    const dial = () => {
+      if (c.destroyed) return done();
+      let taken = false; let answered = false;
+      const conn = up = createConnection(socket);
+      if (sent) up.write(sent.subarray(0, size));
+      up.on('error', () => {}); up.on('connect', () => { taken = true; });
+      up.once('data', (d) => {
+        answered = true; sent = undefined;
+        c.off('data', keep); c.write(d); c.pipe(conn); conn.pipe(c);
+        // Each time it is idle, not the first alone: a listener given to setTimeout itself is called once.
+        conn.setTimeout(idleMs); conn.on('timeout', () => { idle.add(conn); next(); });
+        // How long it may be quiet goes by who sent last: the client, which asked, or the proxy, which answered.
+        const spoke = (ms) => () => { idle.delete(conn); if (conn.timeout !== ms) conn.setTimeout(ms); };
+        c.on('data', spoke(askedMs)); conn.on('data', spoke(idleMs));
+      });
+      up.on('close', () => {
+        up = undefined; idle.delete(conn); closing.delete(conn);
+        if (!taken || answered || c.destroyed || left-- <= 0) return done();
+        later(dial, retryMs);
+      });
+    };
+    c.on('data', keep); c.on('error', () => {});
+    c.on('close', () => { waiting.delete(dial); up?.destroy(); });
+    waiting.add(dial); next();
   });
+  server.maxConnections = clients;
   return new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', () => resolve(server)); });
 }
 

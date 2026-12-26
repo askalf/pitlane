@@ -9,7 +9,12 @@
 // the watch starts while the row holds it, or by a tick's. So is the job of a row that had a worker
 // at two looks under a new registration, and one taken while the first listing is on its way; and
 // one repository's search does not wait for another's, and between ticks only a repository whose
-// row still holds its job is searched. systemctl and GitHub are
+// row still holds its job is searched. A row a webhook gave a job stays counted, and is given to
+// no second job, across the tick whose listing misses that job, until a delivery says the job has
+// its runner or 15 s have passed; a start that waited for its slot is made then, with no poll in
+// between. A job a delivery says has started is given no second row, and the row that has it holds
+// its slot before its worker is seen. A pool entry a row has claimed is
+// not written again. systemctl and GitHub are
 // stand-ins (a script first on PATH, a fetch loaded ahead of the dispatcher); the cgroup is a real
 // file and the worker a real process, read the way the dispatcher reads the host's. A row's
 // registration file is what its mint step leaves (gha-isolation.test.mjs holds the mint step to it).
@@ -20,7 +25,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -38,10 +43,17 @@ async function until(what, ok, ms) {
 }
 
 // Every unit is running, in a cgroup named for its row: what `systemctl show -p <properties> <unit>...` prints.
+// A row with a file of its name under FAKE_STOPPED is a stopped unit: inactive, in no cgroup. A start takes
+// FAKE_START_SECS and leaves the unit as it was.
 const SYSTEMCTL = `#!/bin/sh
+[ "$1" = start ] && sleep "\${FAKE_START_SECS:-0}"
 [ "$1" = show ] || exit 0
 shift 3
-for u in "$@"; do n=\${u#*@}; n=\${n%.service}; printf 'Id=%s\\nActiveState=active\\nControlGroup=/t/%s\\n\\n' "$u" "$n"; done
+for u in "$@"; do
+  n=\${u#*@}; n=\${n%.service}
+  if [ -n "$FAKE_STOPPED" ] && [ -e "$FAKE_STOPPED/$n" ]; then printf 'Id=%s\\nActiveState=inactive\\nControlGroup=\\n\\n' "$u"
+  else printf 'Id=%s\\nActiveState=active\\nControlGroup=/t/%s\\n\\n' "$u" "$n"; fi
+done
 `;
 
 // GitHub's answers come from a file the test rewrites, one set per repository: runs by their status,
@@ -71,20 +83,21 @@ const iso = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
 const label = (row) => row.replace(/-e\d+$/, '');
 
 /**
- * A host for one test: `rows` maps each row to its repository and its registration. The dispatcher
+ * A host for one test: `rows` maps each row to its repository (or, a pool row, its owner) and its registration. The dispatcher
  * is started on it with `extra` in its environment, and GitHub answering `first` (no runs when not
  * given); the worker is a process whose command line names Runner.Worker, as a runner's job process does.
+ * `waited` is the jobs whose waits are on file from before it started.
  */
-function host(t, rows, extra = {}, first = null) {
+function host(t, rows, extra = {}, first = null, waited = []) {
   const base = mkdtempSync(join(tmpdir(), 'ondemand-watch-'));
   const p = (...a) => join(base, ...a);
   for (const d of ['bin', 'run/regs', 'park', 'state']) mkdirSync(p(d), { recursive: true });
   let manifest = '';
-  for (const [name, { repo, reg }] of Object.entries(rows)) {
+  for (const [name, { repo, pool, reg }] of Object.entries(rows)) {
     for (const d of [`rows/${name}`, `cg/t/${name}`]) mkdirSync(p(d), { recursive: true });
     writeFileSync(p('run', 'regs', name), `${reg}\n`);
     writeFileSync(p(`cg/t/${name}/cgroup.procs`), '');
-    manifest += `${name}  repo:${repo}  exec  gha-exec  /srv/gha/${name}  self-hosted,Linux,X64,${label(name)}  ephemeral\n`;
+    manifest += `${name}  ${pool ? `pool:${pool}` : `repo:${repo}`}  exec  gha-exec  /srv/gha/${name}  self-hosted,Linux,X64,${label(name)}  ephemeral\n`;
   }
   writeFileSync(p('manifest'), manifest);
   writeFileSync(p('token.env'), 'GITHUB_TOKEN=stand-in\n');
@@ -94,6 +107,7 @@ function host(t, rows, extra = {}, first = null) {
   const answer = (doc) => { writeFileSync(p('github.json.tmp'), JSON.stringify(doc)); renameSync(p('github.json.tmp'), p('github.json')); };
   answer(first ?? Object.fromEntries(Object.values(rows).map(({ repo }) => [repo, NO_RUNS])));
 
+  if (waited.length) writeFileSync(p('run', 'waits.jsonl'), waited.map((e) => `${JSON.stringify(e)}\n`).join(''));
   const env = {
     ...process.env, PATH: `${p('bin')}:${process.env.PATH}`, MODE: 'dry', POLL_SEC: String(POLL_SEC), HOOK_SECRET: '', WARM: '',
     GHA_MANIFEST: p('manifest'), PITLANE_DIR: p('run'), PARK_DIR: p('park'), POOL_QUEUE: p('run', 'pool-queue'), PITLANE_STATE_DIR: p('state'),
@@ -119,6 +133,8 @@ function host(t, rows, extra = {}, first = null) {
 const listed = (id, runId, row, reg, startedAt) => ({ id, run_id: runId, run_attempt: 1, runner_id: reg, status: 'in_progress', labels: ['self-hosted', 'Linux', 'X64', label(row)], runner_name: row, created_at: iso(startedAt - 4000), started_at: iso(startedAt) });
 const finished = (job, startedAt) => ({ ...job, status: 'completed', conclusion: 'success', completed_at: iso(startedAt + 30000), steps: [] });
 
+// Each test has a host, a dispatcher and a port of its own and mostly waits, so several run side by side.
+describe('the dispatcher on a fake host', { concurrency: 6 }, () => {
 test('no delivery: a row taking a job ticks the dispatcher, and the first page of that tick\'s listing writes the job\'s wait and row record before the next poll, with the run\'s second page still to answer; when the job\'s worker is gone, under the same registration and with the listing still showing the job in progress, its outcome is asked for and written', LINUX, async (t) => {
   const h = host(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 } });
   const { p } = h;
@@ -466,4 +482,416 @@ test('two repositories: between ticks only the one whose row still holds a job b
     err.message += `\n--- dispatcher output ---\n${h.out}`;
     throw err;
   }
+});
+
+/**
+ * A host with a webhook: `deliver(action, id, repo, more)` sends a signed delivery for a self-hosted job of
+ * example/<repo> (its labels <repo>-exec) and answers the status. `stopped` names the rows whose unit is stopped.
+ */
+async function hooked(t, rows, stopped, extra = {}, waited = []) {
+  const SECRET = 'a-stand-in-secret';
+  const port = await freePort();
+  const off = mkdtempSync(join(tmpdir(), 'ondemand-stopped-'));
+  for (const name of stopped) writeFileSync(join(off, name), '');
+  const h = host(t, rows, { HOOK_SECRET: SECRET, HOOK_PORT: String(port), FAKE_STOPPED: off, ...extra }, null, waited);
+  h.deliver = async (action, id, repo, more = {}) => {
+    const body = JSON.stringify({ action, repository: { full_name: `example/${repo}` }, workflow_job: { id, labels: jobLabels(repo), ...more } });
+    const res = await fetch(`http://127.0.0.1:${port}/pitlane`, {
+      method: 'POST', body,
+      headers: { 'content-type': 'application/json', 'x-github-event': 'workflow_job', 'x-hub-signature-256': `sha256=${createHmac('sha256', SECRET).update(body).digest('hex')}` },
+    });
+    return res.status;
+  };
+  /** The row's unit stops, and the dispatcher is not told. */
+  h.stops = (row) => writeFileSync(join(off, row), '');
+  h.started = (id, repo, runner) => {
+    const at = Math.floor(Date.now() / 1000) * 1000;
+    return h.deliver('in_progress', id, repo, { run_id: 9000 + id, run_attempt: 1, runner_id: 501, runner_name: runner, created_at: iso(at - 2000), started_at: iso(at) });
+  };
+  h.ended = (id, repo, runner) => {
+    const at = Math.floor(Date.now() / 1000) * 1000;
+    return h.deliver('completed', id, repo, { run_id: 9000 + id, run_attempt: 1, runner_id: 501, runner_name: runner, conclusion: 'success', steps: [], created_at: iso(at - 4000), started_at: iso(at - 2000), completed_at: iso(at) });
+  };
+  h.doc = () => JSON.parse(readFileSync(h.p('run', 'dispatcher.json'), 'utf8'));
+  h.starts = () => h.doc().events.filter((e) => e.kind === 'start').map((e) => e.row);
+  // The tick a queued delivery starts: the state file written after it.
+  h.queues = async (id, repo) => {
+    const ticked = () => statSync(h.p('run', 'dispatcher.json')).mtimeMs;
+    const before = ticked();
+    assert.equal(await h.deliver('queued', id, repo), 202);
+    await until('the tick after the delivery', () => ticked() > before, 10000);
+    return h.doc();
+  };
+  await until('the first tick', () => existsSync(h.p('run', 'dispatcher.json')), 20000);
+  return h;
+}
+const jobLabels = (repo) => ['self-hosted', 'Linux', 'X64', `${repo}-exec`];
+/** Runs a test's steps, with the dispatcher's output on a failure. */
+async function shown(h, steps) {
+  try { await steps(); } catch (err) {
+    err.message += `\n--- dispatcher output ---\n${h.out}`;
+    throw err;
+  }
+}
+
+test('a webhook\'s job the listing misses: the warm row it was given stays counted across the tick, the same delivery again starts nothing, a second job is given the stopped row, and the warm row holds its slot until the job has ended', LINUX, async (t) => {
+  // app's first row is warm and idle, its second stopped; lib's row is an idle listener, one slot of three.
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 }, 'app-exec-e2': { repo: 'example/app', reg: 502 }, 'lib-exec-e1': { repo: 'example/lib', reg: 601 } },
+    ['app-exec-e2'], { WARM: 'app-exec-e1', EXEC_CAP: '3' });
+  await shown(h, async () => {
+    assert.equal(h.doc().load, 1, 'lib\'s idle listener; a warm idle row holds no slot');
+    // GitHub lists no run for the whole test: every listing misses the jobs the deliveries announce.
+    assert.equal((await h.queues(900, 'app')).load, 2, 'the warm row is promised to job 900, which no listing shows');
+    assert.deepEqual(h.starts(), []);
+    // The same delivery again: the job has its row.
+    assert.equal((await h.queues(900, 'app')).load, 2);
+    assert.deepEqual(h.starts(), []);
+    // A second job of the repository: the warm row is taken, so the stopped row is started for it.
+    assert.equal((await h.queues(901, 'app')).load, 3);
+    assert.deepEqual(h.starts(), ['app-exec-e2']);
+    // Job 900 is in progress on the warm row, where no worker shows: the row holds its slot until the job has ended.
+    assert.equal(await h.started(900, 'app', 'app-exec-e1'), 200);
+    assert.equal((await h.queues(901, 'app')).load, 3);
+    assert.equal(await h.ended(900, 'app', 'app-exec-e1'), 200);
+    assert.equal((await h.queues(901, 'app')).load, 2, 'lib\'s listener and the row started for job 901');
+    assert.deepEqual(h.starts(), ['app-exec-e2']);
+  });
+});
+
+// Two slots: lib's row has a worker for the whole test, and app's row is promised to a job no listing shows. tool's
+// row is stopped, and its job waits on the cap until that promise is over; GitHub lists it unless `listed` is false.
+async function heldByAPromise(t, { listed: shows = true, stopped = [], extra = { WARM: 'app-exec-e1' } } = {}) {
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 }, 'lib-exec-e1': { repo: 'example/lib', reg: 601 }, 'tool-exec-e1': { repo: 'example/tool', reg: 701 } },
+    ['tool-exec-e1', ...stopped], { EXEC_CAP: '2', ...extra });
+  h.takes('lib-exec-e1');
+  await until('lib\'s job seen', () => h.doc().rows.find((r) => r.name === 'lib-exec-e1').busy, 10000);
+  const promisedAt = Date.now();
+  await h.queues(900, 'app');
+  const list = () => h.answer({ 'example/app': NO_RUNS, 'example/lib': NO_RUNS, 'example/tool': { ...NO_RUNS, queued: { workflow_runs: [{ id: 9910 }] }, jobs: { jobs: [{ id: 910, status: 'queued', labels: jobLabels('tool') }] } } });
+  if (shows) list();
+  const d = await h.queues(910, 'tool');
+  assert.deepEqual([d.load, d.held, h.starts().includes('tool-exec-e1')], [2, shows ? 1 : 0, false], 'lib\'s job and the promised row: tool\'s job waits');
+  // How long after app's delivery tool's row was started.
+  const toolAfter = async (ms) => {
+    const start = () => h.doc().events.find((e) => e.kind === 'start' && e.row === 'tool-exec-e1');
+    return (await until('tool\'s start', start, ms)).at - promisedAt;
+  };
+  return { h, list, toolAfter };
+}
+
+test('a promise no delivery and no listing ends is over after 15 s: the start that waited for its slot is made then, before the next poll', LINUX, async (t) => {
+  const { h, toolAfter } = await heldByAPromise(t);
+  await shown(h, async () => {
+    const ms = await toolAfter(25000);
+    assert.ok(ms >= 15000 && ms < 17000, `started ${ms} ms after the delivery`);
+    assert.deepEqual(h.starts(), ['tool-exec-e1']);
+  });
+});
+
+test('the 15 s are counted from the delivery, not from the end of the start it made', LINUX, async (t) => {
+  // app's row is stopped: the delivery starts it, which takes 3 s, and it never comes up.
+  const { h, toolAfter } = await heldByAPromise(t, { stopped: ['app-exec-e1'], extra: { MODE: 'on', FAKE_START_SECS: '3' } });
+  await shown(h, async () => {
+    const ms = await toolAfter(25000);
+    assert.ok(ms >= 15000 && ms < 17000, `started ${ms} ms after the delivery`);
+  });
+});
+
+test('a promised job that starts on another runner: the start that waited for the promised row\'s slot is made at the delivery that says so, though no listing showed its job before', LINUX, async (t) => {
+  const { h, list, toolAfter } = await heldByAPromise(t, { listed: false });
+  await shown(h, async () => {
+    list();
+    assert.equal(await h.started(900, 'app', 'elsewhere'), 200);
+    const ms = await toolAfter(6000);
+    assert.ok(ms < 15000, `started ${ms} ms after the queued delivery`);
+    assert.deepEqual(h.starts(), ['tool-exec-e1']);
+  });
+});
+
+test('a promised job whose completed delivery comes with no in_progress one before it: the start that waited is made at that delivery', LINUX, async (t) => {
+  const { h, list, toolAfter } = await heldByAPromise(t, { listed: false });
+  await shown(h, async () => {
+    list();
+    assert.equal(await h.ended(900, 'app', 'app-exec-e1'), 200);
+    const ms = await toolAfter(6000);
+    assert.ok(ms < 15000, `started ${ms} ms after the queued delivery`);
+  });
+});
+
+test('a job a delivery says has started is given no second row, by a queued delivery sent again or by a tick whose listing still shows it queued', LINUX, async (t) => {
+  // app's first row is warm and idle, its second stopped, and there is no cap in the way.
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 }, 'app-exec-e2': { repo: 'example/app', reg: 502 } }, ['app-exec-e2'], { WARM: 'app-exec-e1' });
+  await shown(h, async () => {
+    // GitHub's listing shows job 900 queued for the whole test, as one read just before it started does.
+    h.answer({ 'example/app': { ...NO_RUNS, queued: { workflow_runs: [{ id: 9900 }] }, jobs: { jobs: [{ id: 900, status: 'queued', labels: jobLabels('app') }] } } });
+    const d = await h.queues(900, 'app');
+    assert.deepEqual([d.queued.map((j) => j.id), h.starts()], [[900], []], 'listed, and promised the warm row');
+    // It starts there. Its queued delivery comes again before the next tick, and that tick lists it as queued.
+    h.takes('app-exec-e1');
+    assert.equal(await h.started(900, 'app', 'app-exec-e1'), 200);
+    const again = await h.queues(900, 'app');
+    assert.deepEqual([again.rows.find((r) => r.name === 'app-exec-e1').busy, again.queued.map((j) => j.id), h.starts()], [true, [900], []]);
+    // A job of its own is still given the stopped row.
+    await h.queues(901, 'app');
+    assert.deepEqual(h.starts(), ['app-exec-e2']);
+  });
+});
+
+test('a delivery just after its row went down: the row is promised as the last tick saw it, and started by the tick that reads it stopped, not 15 s later', LINUX, async (t) => {
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 } }, []);
+  await shown(h, async () => {
+    h.answer({ 'example/app': { ...NO_RUNS, queued: { workflow_runs: [{ id: 9900 }] }, jobs: { jobs: [{ id: 900, status: 'queued', labels: jobLabels('app') }] } } });
+    h.stops('app-exec-e1');
+    // The tick the delivery starts is the one that starts the row.
+    await h.queues(900, 'app');
+    assert.deepEqual(h.starts(), ['app-exec-e1']);
+  });
+});
+
+test('a pool entry another row claimed is not written again when the row the job was promised goes down', LINUX, async (t) => {
+  // app's own row has a job. Both pool rows are up with no claim, as they are while they look for an entry.
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 }, 'pool-e1': { pool: 'example', reg: 801 }, 'pool-e2': { pool: 'example', reg: 802 } }, []);
+  const queue = (...a) => h.p('run', 'pool-queue', ...a);
+  await shown(h, async () => {
+    h.takes('app-exec-e1');
+    await until('app\'s job seen', () => h.doc().rows.find((r) => r.name === 'app-exec-e1').busy, 10000);
+    const app = { ...NO_RUNS, queued: { workflow_runs: [{ id: 9900 }] }, jobs: { jobs: [{ id: 900, status: 'queued', labels: jobLabels('app') }] } };
+    h.answer({ 'example/app': { ...app, slow: true } });
+    const { at } = h.doc();
+    assert.equal(await h.deliver('queued', 900, 'app'), 202);
+    assert.deepEqual(readdirSync(queue()), ['900']);
+    // The first row had looked a moment before, and parks itself. The second finds the entry.
+    h.stops('pool-e1');
+    renameSync(queue('900'), queue('.pool-e2'));
+    h.answer({ 'example/app': app });
+    await until('the tick that lists the job', () => h.doc().at > at, 10000);
+    assert.deepEqual([h.doc().queued.map((j) => [j.id, j.pool]), h.starts(), readdirSync(queue())], [[[900, true]], [], ['.pool-e2']]);
+  });
+});
+
+test('a pool row that claimed a job\'s entry and was given another job: the row started in its place finds the entry written again', LINUX, async (t) => {
+  // app's own row has a job. One pool row is up and looks for an entry, and the other is stopped.
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 }, 'pool-e1': { pool: 'example', reg: 801 }, 'pool-e2': { pool: 'example', reg: 802 } }, ['pool-e2']);
+  const queue = (...a) => h.p('run', 'pool-queue', ...a);
+  await shown(h, async () => {
+    h.takes('app-exec-e1');
+    await until('app\'s job seen', () => h.doc().rows.find((r) => r.name === 'app-exec-e1').busy, 10000);
+    const app = { ...NO_RUNS, queued: { workflow_runs: [{ id: 9900 }] }, jobs: { jobs: [{ id: 900, status: 'queued', labels: jobLabels('app') }] } };
+    h.answer({ 'example/app': { ...app, slow: true } });
+    const { at } = h.doc();
+    assert.equal(await h.deliver('queued', 900, 'app'), 202);
+    renameSync(queue('900'), queue('.pool-e1'));
+    h.takes('pool-e1');
+    h.answer({ 'example/app': app });
+    await until('the tick that lists the job', () => h.doc().at > at, 10000);
+    assert.deepEqual([h.starts(), readdirSync(queue()).sort()], [['pool-e2'], ['.pool-e1', '900']]);
+  });
+});
+
+test('a pool row that claimed an entry after its last job, which a listing still shows: the entry is not written again', LINUX, async (t) => {
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 }, 'pool-e1': { pool: 'example', reg: 801 }, 'pool-e2': { pool: 'example', reg: 802 } }, ['pool-e2']);
+  const queue = (...a) => h.p('run', 'pool-queue', ...a);
+  await shown(h, async () => {
+    h.takes('app-exec-e1');
+    await until('app\'s job seen', () => h.doc().rows.find((r) => r.name === 'app-exec-e1').busy, 10000);
+    // The listing: job 900 is queued, and job 890, which pool-e1 has finished, is in progress there.
+    const jobs = [{ id: 900, status: 'queued', labels: jobLabels('app') }, { ...listed(890, 9900, 'pool-e1', 800, Date.now() - 20000), labels: jobLabels('app') }];
+    const app = { ...NO_RUNS, queued: { workflow_runs: [{ id: 9900 }] }, jobs: { jobs } };
+    h.answer({ 'example/app': { ...app, slow: true } });
+    const { at } = h.doc();
+    assert.equal(await h.deliver('queued', 900, 'app'), 202);
+    renameSync(queue('900'), queue('.pool-e1'));
+    h.answer({ 'example/app': app });
+    await until('the tick that lists the job', () => h.doc().at > at, 10000);
+    assert.deepEqual([h.doc().rows.find((r) => r.name === 'pool-e1').busy, readdirSync(queue())], [true, ['.pool-e1']]);
+  });
+});
+
+test('a job that starts while a tick\'s listing is out: that tick reads its row before the worker is seen, and the row keeps the one slot', LINUX, async (t) => {
+  // One slot. app's warm row is promised to job 900; tool's row is stopped.
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 }, 'tool-exec-e1': { repo: 'example/tool', reg: 701 } }, ['tool-exec-e1'], { WARM: 'app-exec-e1', EXEC_CAP: '1' });
+  await shown(h, async () => {
+    await h.queues(900, 'app');
+    const app = { ...NO_RUNS, queued: { workflow_runs: [{ id: 9900 }] }, jobs: { jobs: [{ id: 900, status: 'queued', labels: jobLabels('app') }] } };
+    const tool = { ...NO_RUNS, queued: { workflow_runs: [{ id: 9910 }] }, jobs: { jobs: [{ id: 910, status: 'queued', labels: jobLabels('tool') }] } };
+    h.answer({ 'example/app': { ...app, slow: true }, 'example/tool': tool });
+    const asked = h.asked().length;
+    const before = h.doc().at;
+    assert.equal(await h.deliver('queued', 900, 'app'), 202);
+    await until('the next tick\'s listing', () => h.asked().length > asked, 10000);
+    // The delivery comes while GitHub has not answered; no worker shows on the row for the rest of the test.
+    assert.equal(await h.started(900, 'app', 'app-exec-e1'), 200);
+    h.answer({ 'example/app': app, 'example/tool': tool });
+    await until('that tick', () => h.doc().at > before, 10000);
+    // The tick lists job 900 as queued, reads its row idle, and holds tool's job: the slot is taken.
+    const d = h.doc();
+    assert.deepEqual([d.queued.map((j) => j.id).sort(), d.rows.find((r) => r.name === 'app-exec-e1').busy, d.load, d.held, h.starts()], [[900, 910], false, 1, 1, []]);
+    // Nor does the webhook of another job of tool's, which no listing shows, find it free. It is once job 900 has ended.
+    assert.equal((await h.queues(911, 'tool')).load, 1);
+    assert.deepEqual(h.starts(), []);
+    assert.equal(await h.ended(900, 'app', 'app-exec-e1'), 200);
+    await until('tool\'s start', () => h.starts().length, 6000);
+    assert.deepEqual(h.starts(), ['tool-exec-e1']);
+  });
+});
+
+test('a job turned away at the cap whose repository\'s listing fails is looked at when the job in its slot ends, not at the next poll', LINUX, async (t) => {
+  // One slot. Job 900 runs on app's warm row; tool's row is stopped, and GitHub answers nothing for tool.
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 }, 'tool-exec-e1': { repo: 'example/tool', reg: 701 } }, ['tool-exec-e1'], { WARM: 'app-exec-e1', EXEC_CAP: '1' });
+  await shown(h, async () => {
+    h.answer({ 'example/app': NO_RUNS, 'example/tool': { denied: true } });
+    await h.queues(900, 'app');
+    h.takes('app-exec-e1');
+    assert.equal(await h.started(900, 'app', 'app-exec-e1'), 200);
+    const d = await h.queues(910, 'tool');
+    assert.deepEqual([d.load, d.held, h.starts()], [1, 0, []]);
+    // Longer than a listing that answers has to show a job. No tick is asked for while tool does not answer, and the
+    // one a delivery starts says nothing about its job.
+    await new Promise((r) => setTimeout(r, 16000));
+    assert.equal(h.doc().at, d.at);
+    assert.deepEqual([(await h.queues(900, 'app')).held, h.starts()], [0, []]);
+    h.answer({ 'example/app': NO_RUNS, 'example/tool': { ...NO_RUNS, queued: { workflow_runs: [{ id: 9910 }] }, jobs: { jobs: [{ id: 910, status: 'queued', labels: jobLabels('tool') }] } } });
+    h.letsGo('app-exec-e1');
+    assert.equal(await h.ended(900, 'app', 'app-exec-e1'), 200);
+    await until('tool\'s start', () => h.starts().length, 6000);
+    assert.deepEqual(h.starts(), ['tool-exec-e1']);
+  });
+});
+
+test('a job whose promised row another job took, and that the listing misses, is looked for again in seconds, not at the next poll', LINUX, async (t) => {
+  // lib's first row is warm and promised to job 910, and its second is stopped. No cap.
+  const h = await hooked(t, { 'lib-exec-e1': { repo: 'example/lib', reg: 601 }, 'lib-exec-e2': { repo: 'example/lib', reg: 602 } }, ['lib-exec-e2'], { WARM: 'lib-exec-e1' });
+  await shown(h, async () => {
+    await h.queues(910, 'lib');
+    // GitHub gives the warm row another job, and the tick that reads it busy lists neither.
+    h.takes('lib-exec-e1');
+    assert.equal(await h.started(911, 'lib', 'lib-exec-e1'), 200);
+    const lost = await h.queues(911, 'lib');
+    assert.deepEqual([lost.held, h.starts()], [0, []]);
+    h.answer({ 'example/lib': { ...NO_RUNS, queued: { workflow_runs: [{ id: 9910 }] }, jobs: { jobs: [{ id: 910, status: 'queued', labels: jobLabels('lib') }] } } });
+    await until('lib\'s second row', () => h.starts().length, 9000);
+    const { at } = h.doc().events.find((e) => e.kind === 'start');
+    assert.deepEqual(h.starts(), ['lib-exec-e2']);
+    // Before the promise's own 15 s are over, too.
+    assert.ok(at - lost.at < 9000, `started ${at - lost.at} ms after the row was lost`);
+  });
+});
+
+test('a delivery that spells the repository in another case than the manifest starts its row, before the listing', LINUX, async (t) => {
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 } }, ['app-exec-e1']);
+  await shown(h, async () => {
+    // No listing shows the job at any time.
+    await h.queues(900, 'App');
+    assert.deepEqual(h.starts(), ['app-exec-e1']);
+  });
+  // Its entry for the pool names it as the manifest does: the mint step compares the owner as it is written.
+  const p = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 }, 'pool-e1': { pool: 'example', reg: 801 } }, ['pool-e1']);
+  await shown(p, async () => {
+    p.takes('app-exec-e1');
+    await until('app\'s job seen', () => p.doc().rows.find((r) => r.name === 'app-exec-e1').busy, 10000);
+    assert.equal(await p.deliver('queued', 901, 'App'), 202);
+    assert.match(readFileSync(p.p('run', 'pool-queue', '901'), 'utf8'), /^repo:example\/app /);
+  });
+});
+
+test('a job of a repository the manifest drops is not looked for again', LINUX, async (t) => {
+  // One slot, taken; tool's job is turned away and no listing shows it.
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 }, 'tool-exec-e1': { repo: 'example/tool', reg: 701 } }, ['tool-exec-e1'], { WARM: 'app-exec-e1', EXEC_CAP: '1' });
+  await shown(h, async () => {
+    h.takes('app-exec-e1');
+    await until('app\'s job seen', () => h.doc().rows.find((r) => r.name === 'app-exec-e1').busy, 10000);
+    await h.queues(910, 'tool');
+    writeFileSync(h.p('manifest'), readFileSync(h.p('manifest'), 'utf8').split('\n').filter((l) => !l.startsWith('tool-')).join('\n'));
+    await until('the tick without tool', () => h.doc().rows.length === 1, 9000);
+    const { at } = h.doc();
+    await new Promise((r) => setTimeout(r, 6500));
+    assert.equal(h.doc().at, at);
+  });
+});
+
+test('a look asked for is not made when a tick that began before it was due finds nothing to look for', LINUX, async (t) => {
+  // One slot, held by lib's idle listener, and tool's job waits for it: the tick asks for a look in 5 s.
+  const h = await hooked(t, { 'lib-exec-e1': { repo: 'example/lib', reg: 601 }, 'tool-exec-e1': { repo: 'example/tool', reg: 701 } }, ['tool-exec-e1'], { EXEC_CAP: '1' });
+  await shown(h, async () => {
+    const tool = { ...NO_RUNS, queued: { workflow_runs: [{ id: 9910 }] }, jobs: { jobs: [{ id: 910, status: 'queued', labels: jobLabels('tool') }] } };
+    h.answer({ 'example/lib': NO_RUNS, 'example/tool': tool });
+    const { at: first, held } = await h.queues(910, 'tool');
+    assert.equal(held, 1);
+    // Each tick asks for tool's runs twice, the queued ones and those in progress.
+    const listings = () => h.asked().filter((path) => path === '/repos/example/tool/actions/runs').length / 2;
+    const before = listings();
+    // A delivery that needs nothing starts the next tick two seconds on, and GitHub takes longer than the look to
+    // answer it. By then tool's job is gone.
+    h.answer({ 'example/lib': { ...NO_RUNS, slow: true }, 'example/tool': NO_RUNS });
+    assert.equal(await h.deliver('queued', 911, 'lib', { labels: ['self-hosted', 'gpu'] }), 202);
+    await new Promise((r) => setTimeout(r, 6500));
+    assert.deepEqual([h.doc().at, listings()], [first, before + 1], 'that tick is still listing');
+    h.answer({ 'example/lib': NO_RUNS, 'example/tool': NO_RUNS });
+    await until('that tick', () => h.doc().at > first, 5000);
+    await new Promise((r) => setTimeout(r, 4500));
+    assert.equal(listings(), before + 1, 'and no other after it');
+  });
+});
+
+test('a job no row here can take is not looked for again, and the end of another job starts no tick for it', LINUX, async (t) => {
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 } }, [], { WARM: 'app-exec-e1' });
+  await shown(h, async () => {
+    const before = h.doc().at;
+    assert.equal(await h.deliver('queued', 900, 'app', { labels: ['self-hosted', 'gpu'] }), 202);
+    await until('the tick after the delivery', () => h.doc().at > before, 10000);
+    const { at } = h.doc();
+    assert.equal(await h.ended(899, 'app', 'app-exec-e1'), 200);
+    // Neither at once, which is two seconds after the last tick began, nor as a second look, which is after five.
+    await new Promise((r) => setTimeout(r, 6500));
+    assert.equal(h.doc().at, at);
+  });
+});
+
+test('a queued delivery for a job whose wait is on file starts nothing, after a restart too', LINUX, async (t) => {
+  const waited = [{ at: Date.now() - 3600000, repo: 'example/app', runner: 'app-exec-e1', waitMs: 2000, job: 900 }];
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 } }, ['app-exec-e1'], {}, waited);
+  await shown(h, async () => {
+    await h.queues(900, 'app');
+    assert.deepEqual(h.starts(), []);
+    await h.queues(901, 'app');
+    assert.deepEqual(h.starts(), ['app-exec-e1']);
+  });
+});
+
+test('a pool entry a row has claimed is not written again, by the next webhook or by a tick that lists its job; the state file says the job waits for the pool', LINUX, async (t) => {
+  // app's own row has a job, so its next one goes to the pool, whose one row is stopped and is started for it.
+  const h = await hooked(t, { 'app-exec-e1': { repo: 'example/app', reg: 501 }, 'pool-e1': { pool: 'example', reg: 801 } }, ['pool-e1']);
+  const entries = () => readdirSync(h.p('run', 'pool-queue')).sort();
+  await shown(h, async () => {
+    h.takes('app-exec-e1');
+    await until('app\'s job seen', () => h.doc().rows.find((r) => r.name === 'app-exec-e1').busy, 10000);
+    await h.queues(900, 'app');
+    assert.deepEqual([h.starts(), entries()], [['pool-e1'], ['900']], 'no listing shows job 900: its entry stays');
+    // The mint step claims it: the entry becomes the row's claim file.
+    renameSync(h.p('run', 'pool-queue', '900'), h.p('run', 'pool-queue', '.pool-e1'));
+    h.answer({ 'example/app': { ...NO_RUNS, queued: { workflow_runs: [{ id: 9900 }] }, jobs: { jobs: [{ id: 900, status: 'queued', labels: jobLabels('app') }] } } });
+    const d = await h.queues(901, 'app');
+    assert.deepEqual(entries(), ['.pool-e1', '901']);
+    assert.deepEqual(d.queued.map((j) => [j.id, j.pool]), [[900, true]]);
+    // Job 900 starts, and its queued delivery comes once more.
+    assert.equal(await h.started(900, 'app', 'pool-e1'), 200);
+    assert.equal(await h.deliver('queued', 900, 'app'), 202);
+    assert.deepEqual(entries(), ['.pool-e1', '901']);
+  });
+});
+
+test('a job that waits on the cap behind an idle listener it cannot use: the listener is parked and the job\'s row started 10 s after it went idle, not at the poll', LINUX, async (t) => {
+  // One slot, held by lib's idle listener. tool's row is stopped, and GitHub lists its job. No job ends meanwhile.
+  const h = await hooked(t, { 'lib-exec-e1': { repo: 'example/lib', reg: 601 }, 'tool-exec-e1': { repo: 'example/tool', reg: 701 } }, ['tool-exec-e1'], { EXEC_CAP: '1' });
+  await shown(h, async () => {
+    const since = h.doc().rows.find((r) => r.name === 'lib-exec-e1').idleSince;
+    h.answer({ 'example/lib': NO_RUNS, 'example/tool': { ...NO_RUNS, queued: { workflow_runs: [{ id: 9910 }] }, jobs: { jobs: [{ id: 910, status: 'queued', labels: jobLabels('tool') }] } } });
+    const d = await h.queues(910, 'tool');
+    assert.deepEqual([d.held, h.starts()], [1, []]);
+    await until('tool\'s start', () => h.starts().length, 20000);
+    const { at } = h.doc().events.find((e) => e.kind === 'start');
+    assert.deepEqual([h.starts(), h.doc().events.filter((e) => e.kind === 'park').map((e) => e.row)], [['tool-exec-e1'], ['lib-exec-e1']]);
+    assert.ok(at - since >= 10000 && at - since < 18000, `started ${at - since} ms after the listener went idle`);
+  });
+});
 });

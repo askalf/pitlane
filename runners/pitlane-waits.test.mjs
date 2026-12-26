@@ -162,9 +162,12 @@ test('jobRecorder: a job its delivery and a listing both show gets one wait entr
   const d = recorderDirs();
   const rec = d.make();
   const a = seenJob(71, 5);
+  assert.equal(rec.ran(71), false);
   rec.record(a);
   rec.record(a);
   assert.deepEqual(readWaits(d.waits).map((e) => [e.job, e.runner, e.waitMs]), [[71, 'r1', 2049]]);
+  // It has had its runner, for this process and for the next one, which reads the wait on file.
+  assert.deepEqual([rec.ran(71), d.make().ran(71), rec.ran(72)], [true, true, false]);
   assert.equal(d.row(), '18000000071 1 2049 2 s\n501\n');
   // A timing with no job id cannot be told from itself: an entry every time, as before ids were kept.
   rec.record(seenJob(null, 4));

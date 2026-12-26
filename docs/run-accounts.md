@@ -220,7 +220,22 @@ row's broker socket, and revokes the same way), with these differences:
   `/run/pitlane-egress` into its unit (no other row's), and its first process runs a forwarder on
   the unit's own loopback, `127.0.0.1:3128`, that hands each connection to the proxy's socket. The
   command gets `HTTPS_PROXY`, `HTTP_PROXY`, `https_proxy` and `http_proxy` naming it, beside the fixed
-  environment; git, curl, npm, pip, go and cargo read them. A forwarder that cannot listen fails the
+  environment; git, curl, npm, pip, go and cargo read them. It gets `NODE_USE_ENV_PROXY=1` too:
+  Node's own `fetch` reads the proxy variables only with it, and corepack fetches pnpm and yarn with
+  that `fetch`. Node reads the variable from 22.21.0 on the 22 line and from 24.0.0; corepack run
+  by an older Node still looks the registry's name up itself, which fails. `NO_PROXY` and
+  `no_proxy` name the loopback (`127.0.0.1`, `localhost`, `::1`, `[::1]`), so that Node's request to
+  a server in the command's own unit goes to that server and not to the proxy. `YARN_HTTPS_PROXY`
+  names the proxy too: yarn from version 2 on does not read `HTTPS_PROXY`. `NODE_NO_WARNINGS=1` keeps
+  Node's repeated warning about its proxy support out of an install's output. The forwarder has 8
+  connections open at the socket, which takes no more, and lets the others wait in order: an install
+  opens dozens. While one waits, one the proxy has answered and nothing was sent on either way for 5
+  seconds is closed for it, because npm keeps its connections open between requests. When the client
+  sent last, a request may be waiting on a slow registry: that one is closed after 60 seconds of
+  nothing, as long as pnpm and yarn give a request by default. One the socket
+  took and closed before the proxy's first byte is made again after 100 ms, 100 times at most, and a
+  client that sends more than 8 KiB before that byte is closed. The forwarder has 8192 clients at most,
+  the waiting ones with them, and closes one past that (pnpm 12 opens one for each package at once). A forwarder that cannot listen fails the
   command before it starts: it never runs without its proxy. Without `--net` an upstream row's
   command has no network, as every other command.
 
@@ -230,7 +245,7 @@ row's broker socket, and revokes the same way), with these differences:
 `pitlane-egress@<run account>.socket` (`/run/pitlane-egress/<run account>/proxy.sock`, root's, the
 run account's group, 0660), one process per connection (`Accept=yes`, `pitlane-egress@.service`)
 as a dynamic user with no capability, in `gha-exec.slice`, so its work counts against the CI
-limits. At most 8 connections of one socket at once. The proxy follows the upstream grant: when a
+limits. At most 8 connections of one socket at once; systemd closes one past them unanswered. The proxy follows the upstream grant: when a
 row is no longer listed with `runas=<repo>` (taken off, or listed with `runas`), apply stops and
 disables its run account's socket, then stops the connections it accepted (systemd names each
 `pitlane-egress@<n>-<pid>-<uid>.service`, the uid the run account's). A command admitted with
@@ -249,10 +264,10 @@ lives at most an hour. One request per connection:
    is, or a line `.domain` for the names below that domain. A list that is missing fails the
    connection's start; one that cannot be read, or has a line of any other shape, allows nothing. It
    names the registries the lanes' toolchains use (npm, PyPI, the Go module proxy and checksum
-   database, crates.io) and GitHub's clone and download hosts. The shared storage host Go's module
-   proxy redirects to is not on it, so any download the proxy redirects fails: Go's toolchain
-   downloads always (the runner's own Go must be the one a module asks for), and a module zip
-   whenever the proxy sends it there.
+   database, crates.io) and GitHub's clone and download hosts. It names `storage.googleapis.com`
+   too, where Go's module proxy redirects a toolchain download and, when it chooses to, a module
+   zip. That name serves every bucket of Google Cloud Storage, not the module proxy's alone, so a
+   `--net` command reaches any of them.
 3. **The addresses.** The proxy resolves the name itself (through the host's resolver) and connects
    only when every address it gives is public unicast, to one of those addresses: never to loopback,
    private, shared, link-local, multicast, documentation, benchmark or reserved ranges, and in IPv6
