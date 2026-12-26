@@ -120,6 +120,16 @@ test('a narrowed ask: one repository and the permissions named, in the token req
   b.done();
 });
 
+test('a repository whose name starts with a dot is one like any other', () => {
+  const b = box();
+  const first = b.run('askalf', '.github', 'contents=read');
+  assert.equal(first.status, 0, first.err);
+  assert.match(b.tokenAsks()[0], /data=\{"repositories":\["\.github"\],"permissions":\{"contents":"read"\}\} /);
+  assert.notEqual(b.run('askalf', 'github', 'contents=read').out, first.out, 'another repository\'s token is another one');
+  assert.equal(b.run('askalf', '.github', 'contents=read').out, first.out, 'and its own is kept');
+  b.done();
+});
+
 test('each ask is cached apart, and the installation id is looked up once for all of them', () => {
   const b = box();
   const a1 = b.run('askalf', 'dario', 'administration=write').out;
@@ -228,7 +238,7 @@ test('a failed token request forgets the installation id, so the next run looks 
 
 test('arguments that are not a GitHub login, repository or permission list are refused first', () => {
   const b = box();
-  for (const args of [['../etc'], ['a b'], ['x;y'], ['askalf', '../x'], ['askalf', '.git'], ['askalf', 'dario', 'administration=admin'], ['askalf', 'dario', 'administration=write}'], ['askalf', '-', 'a=read,']]) {
+  for (const args of [['../etc'], ['a b'], ['x;y'], ['askalf', '../x'], ['askalf', '.git'], ['askalf', '.'], ['askalf', '..'], ['askalf', 'dario', 'administration=admin'], ['askalf', 'dario', 'administration=write}'], ['askalf', '-', 'a=read,']]) {
     const r = b.run(...args);
     assert.equal(r.status, 1, args.join(' '));
     assert.equal(r.out, '');

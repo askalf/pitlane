@@ -56,7 +56,7 @@ NOT_INSTALLED_SECS="${GHA_APP_NOT_INSTALLED_SECS:-900}"
 # Every argument ends up in a file name or a JSON body below, so each is held to the characters
 # GitHub itself allows there.
 case "$ACCOUNT" in *[!A-Za-z0-9-]*|'') echo "gha-app-token: bad account name: $ACCOUNT" >&2; exit 1 ;; esac
-case "$REPO" in *[!A-Za-z0-9._-]*|.*) echo "gha-app-token: bad repository name: $REPO" >&2; exit 1 ;; esac
+case "$REPO" in *[!A-Za-z0-9._-]*|.|..|.git) echo "gha-app-token: bad repository name: $REPO" >&2; exit 1 ;; esac
 [ -z "$PERMS" ] || [[ "$PERMS" =~ ^[a-z_]+=(read|write)(,[a-z_]+=(read|write))*$ ]] \
   || { echo "gha-app-token: bad permissions: $PERMS (want name=read|write,...)" >&2; exit 1; }
 # The account's own App, when it has one (the name was checked above, so it is safe in a path).
