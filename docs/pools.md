@@ -179,6 +179,31 @@ start:
    (`keep` in the journal, `park-kept` in the events) and takes it. A removal that fails any other way
    is logged and the stop goes ahead. The removal also spares the next start its 409 and the
    stale-registration listing.
+
+   No park stops a listener a waiting job may be handed. GitHub picks which idle listener gets a
+   queued job, and has picked by the time the job is listed or announced: with a repository's warm
+   row and a pool row registered there both idle, the job goes to either. The dispatcher counts one
+   of them as taking the job, and it used to park the other when its idle time was up; when that was
+   the one GitHub had picked, the job waited out the hand-back above beside the listener that was
+   kept (in one measured day, 25 of 1,683 jobs started exactly 77 s after queueing). So every running
+   idle listener registered where a job waits, with labels that cover it, is kept while the job is
+   queued or was announced by a webhook in the last 15 s (the listing can lag a delivery). A pool
+   row's labels are those of the job it claimed, the ones it registered with, so a pool row
+   registered for another kind of job is not kept for this one. Each park reads the announcements
+   twice more: before it asks GitHub anything, and between listing the registration and removing it
+   (or once the listing or the removal has failed). A job announced while a removal that succeeds
+   is out is not seen; that is the window left. The one
+   park that still stops such a listener is the review cap's: it is there so that GitHub cannot
+   give a review to a listener above the cap.
+
+   An exec start that spends a slot the parks free at the exec cap is made after them, one for
+   each slot they did free past the cap. A park that left its listener running (a job reached it,
+   or one was announced for it) frees none: the listener still holds its slot. Parks pay off a
+   load above the cap before they pay for a start. A warm row holds a slot from the moment it is
+   given a job, listed or announced, though its unit shows none yet: one given a listed job is in
+   the count a webhook's start is checked against, and one that takes an announced job while the
+   parks are out takes its slot from these starts. A job whose start is left counts as held, and
+   is planned again at the next tick, about 5 s later at most.
 4. Leftovers: a registration a pool row left in a repository where it took no job is removed by
    the mint step at its next start (one listing, only on a repository switch after an empty
    cycle) and by the supervisor's stale-registration heal (it joins a pool row's name over every
