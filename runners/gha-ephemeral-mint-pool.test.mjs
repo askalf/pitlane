@@ -203,11 +203,11 @@ test('every other exit of the mint step is 255, the ExecCondition= exit that fai
   assert.equal(run('ok() { return 1; }\nif ok; then :; fi\nok || true\nexit 0').status, 0, 'a tested status is no failure');
 });
 
-/** limit_wait on `answer`, with GitHub's hour ending `inSecs` from now (null: rate_limit cannot be read). The sleep is recorded, not slept. */
+/** limit_wait on `answer`, with GitHub's hour ending `inSecs` from now (null: rate_limit cannot be read), `ran` seconds into the start. The clock stands still, and the sleep is recorded, not slept. */
 function limitWait(answer, inSecs, ran = 0) {
   const gh = inSecs === null ? 'gh() { return 1; }' : `gh() { [ "$*" = "api rate_limit -q .resources.core.reset" ] && echo $(( $(date +%s) + ${inSecs} )); }`;
-  const body = [fn(/^set -Eeuo pipefail$/m), fn(/^trap 'exit 255' ERR$/m), 'log() { printf \'%s\\n\' "$*"; }', 'sleep() { echo "slept $1"; }', gh,
-    `token_source=app; LIMIT_WAIT_SECS=420; SECONDS=${ran}`, fn(/^limit_wait\(\) \{[\s\S]*?^\}$/m), `limit_wait '${answer}'`, 'echo returned'].join('\n');
+  const body = [fn(/^set -Eeuo pipefail$/m), fn(/^trap 'exit 255' ERR$/m), 'log() { printf \'%s\\n\' "$*"; }', 'sleep() { echo "slept $1"; }', 'date() { if [ "$*" = +%s ]; then echo 1700000000; else command date "$@"; fi; }', gh,
+    `token_source=app; LIMIT_WAIT_SECS=420; unset SECONDS; SECONDS=${ran}`, fn(/^limit_wait\(\) \{[\s\S]*?^\}$/m), `limit_wait '${answer}'`, 'echo returned'].join('\n');
   const r = spawnSync('bash', ['-c', body], { encoding: 'utf8' });
   return { status: r.status, out: r.stdout.trim().split('\n') };
 }
@@ -220,8 +220,7 @@ test('a spent hour is waited out in the start, until LIMIT_WAIT_SECS after it be
   assert.equal(limitWait(spent, 3000, 90).out.at(-1), 'slept 330', 'a start that waited 90 s before has that much less');
   assert.deepEqual(limitWait(spent, 3000, 400), { status: 0, out: ['returned'] }, 'no room left: it fails as any refusal does');
   const short = limitWait(spent, 100);
-  assert.equal(short.status, 255);
-  assert.ok(['slept 100', 'slept 101'].includes(short.out.at(-1)), short.out.at(-1));
+  assert.deepEqual([short.status, short.out.at(-1)], [255, 'slept 101'], 'to the second after the hour ends');
   for (const [answer, inSecs] of [[spent, 20], [spent, -5], [spent, null], ['gh: Bad credentials (HTTP 401)', 3000]]) {
     assert.deepEqual(limitWait(answer, inSecs), { status: 0, out: ['returned'] }, `${answer} ${inSecs}`);
   }

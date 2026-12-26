@@ -7,16 +7,18 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  ARGV_VAR, BASE_ENV, CLIENT_FAILED, EGRESS_DIR, FrameReader, NET_ENV, NET_VAR, forwarder, MAX_FRAME, MAX_REQUEST, NOT_STARTED, admit, broker, clientArgs, commandUnit,
+  ARGV_VAR, BASE_ENV, CLIENT_FAILED, EGRESS_CONNECTIONS, EGRESS_DIR, FrameReader, NET_ENV, NET_VAR, forwarder, MAX_FRAME, MAX_REQUEST, MAX_UNANSWERED, NOT_STARTED, admit, broker, clientArgs, commandUnit,
   brokerSocket, clientSocket, clientTargets, cpuShape, cwdProblem, exitCode, frame, inUnit, innerArgv, innerExit, instancePeer, parseRequest, request, runClient, showUnit, showValues,
   systemdRunArgs, unitFree, isolatedAccount, parseIsolated, parseManifest, rowFromLists, runnerUnitOf,
 } from './pitlane-runas.mjs';
+import { MAX_HEAD } from './pitlane-egress.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 /** `s` as a regular expression that matches it and nothing else. */
@@ -551,6 +553,183 @@ test('the first process reads argv from its variable and nothing else, and exits
   assert.equal(run(null).status, CLIENT_FAILED);
 });
 
+/** What `c` receives next, or null once it is closed or after 3 s. */
+const nextFrom = (c) => new Promise((r) => { c.once('data', (d) => r(d.toString())); c.once('close', () => r(null)); setTimeout(() => r(null), 3000).unref(); });
+/** Resolves once `ok()` holds; throws after 3 s. */
+async function holds(what, ok) {
+  for (const end = Date.now() + 3000; !ok();) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+/** A forwarder (`ask.fwd`) in front of `onConnection`, closed after test `t`; `ask(text)` is a client that sends it and resolves its first answer (nextFrom). */
+async function forwarded(t, onConnection, opts) {
+  const dir = mkdtempSync(join(tmpdir(), 'runas-forward-'));
+  const proxy = createServer((c) => { c.on('error', () => {}); onConnection(c); });
+  await new Promise((r) => proxy.listen(join(dir, 'proxy.sock'), r));
+  const fwd = await forwarder({ port: 0, socket: join(dir, 'proxy.sock'), ...opts });
+  const clients = [];
+  const ask = (text) => {
+    const c = createConnection(fwd.address().port, '127.0.0.1'); clients.push(c);
+    c.on('error', () => {});
+    const answer = nextFrom(c);
+    c.write(text);
+    return { c, answer };
+  };
+  t.after(() => { for (const c of clients) c.destroy(); fwd.close(); proxy.close(); rmSync(dir, { recursive: true, force: true }); });
+  ask.fwd = fwd;
+  return ask;
+}
+
+test('the forwarder opens no more connections than the proxy\'s socket takes, and the others wait their turn', posixOnly, async (t) => {
+  const unit = readFileSync(join(HERE, 'pitlane-egress@.socket'), 'utf8');
+  assert.ok(unit.split('\n').includes(`MaxConnections=${EGRESS_CONNECTIONS}`));
+  for (const max of [2, 1]) {
+    let open = 0; let peak = 0; const heard = [];
+    const ask = await forwarded(t, (c) => {
+      open++; peak = Math.max(peak, open); c.on('close', () => { open--; });
+      c.once('data', (d) => { heard.push(d.toString()); setTimeout(() => c.write(`to ${d}`), 20); });
+    }, { max });
+    const answers = await Promise.all(['a', 'b', 'c', 'd', 'e'].map(async (n) => { const { c, answer } = ask(n); const a = await answer; c.destroy(); return a; }));
+    assert.deepEqual(answers, ['to a', 'to b', 'to c', 'to d', 'to e']);
+    assert.equal(peak, max);
+    // One at a time, what the proxy hears is the order the forwarder let them in.
+    if (max === 1) assert.deepEqual(heard, ['a', 'b', 'c', 'd', 'e'], 'in the order they came');
+  }
+});
+
+test('the forwarder closes a client past the most it has at once, and takes one again when another is gone', posixOnly, async (t) => {
+  const ask = await forwarded(t, (c) => c.on('data', (d) => c.write(`to ${d}`)), { max: 1, clients: 2 });
+  const first = ask('a');
+  assert.equal(await first.answer, 'to a');
+  const waits = ask('b');
+  const past = ask('c');
+  assert.equal(await past.answer, null);
+  assert.equal(past.c.destroyed, true, 'closed as it came');
+  first.c.destroy();
+  assert.equal(await waits.answer, 'to b');
+  // The first is gone, as the answer to the one that waited shows: with this one there are two at most.
+  waits.c.destroy();
+  assert.equal(await ask('d').answer, 'to d');
+});
+
+test('the forwarder keeps no more of an unanswered client than the proxy takes as a request, and closes one that sends more', posixOnly, async (t) => {
+  assert.equal(MAX_UNANSWERED, MAX_HEAD);
+  let got = 0; let whole; const arrived = new Promise((r) => { whole = r; setTimeout(r, 3000).unref(); });
+  const ask = await forwarded(t, (c) => c.on('data', (d) => { got += d.length; if (got >= MAX_UNANSWERED) whole(); }), { max: 1 });
+  const open = ask('x'.repeat(MAX_UNANSWERED));
+  const waits = ask('y'.repeat(MAX_UNANSWERED + 1));
+  assert.equal(await waits.answer, null);
+  assert.equal(waits.c.destroyed, true, 'closed while it waited');
+  await arrived;
+  assert.equal(open.c.destroyed, false, 'at the limit, and still open');
+  open.c.write('x');
+  assert.equal(await open.answer, null);
+  assert.equal(open.c.destroyed, true, 'closed once past it');
+  assert.equal(got, MAX_UNANSWERED);
+});
+
+test('the forwarder closes a client at once when there is no socket to reach', posixOnly, async (t) => {
+  const ask = await forwarded(t, () => {}, { socket: join(tmpdir(), 'no-such-dir', 'proxy.sock') });
+  const { c, answer } = ask('CONNECT x');
+  assert.equal(await answer, null);
+  assert.equal(c.destroyed, true, 'not made again for ten seconds');
+});
+
+test('the forwarder makes a connection again that closed unanswered, with what the client sent, and gives up after its tries', posixOnly, async (t) => {
+  const heard = [];
+  const ask = await forwarded(t, (c) => c.once('data', (d) => { heard.push(d.toString()); if (heard.length < 3) c.destroy(); else c.write('yes'); }), { retryMs: 5 });
+  assert.equal(await ask('CONNECT x').answer, 'yes');
+  assert.deepEqual(heard, ['CONNECT x', 'CONNECT x', 'CONNECT x']);
+  // Sent in pieces, two of them after the first connection closed and before it is made again: the one
+  // that is answered gets it whole.
+  let made = 0; let again; let asked;
+  const pieces = await forwarded(t, (c) => {
+    if (++made === 1) { c.destroy(); return; }
+    let all = ''; c.on('data', (d) => { all += d; if (all.endsWith('!')) c.write(all); });
+  }, { later: (dial, ms) => { again = dial; asked = ms; } });
+  let taken; pieces.fwd.once('connection', (s) => { taken = s; });
+  const { c, answer } = pieces('CON');
+  // The first has closed, and the test holds the next back until the forwarder has read both pieces.
+  await holds('the first connection\'s close', () => again);
+  for (const [piece, size] of [['NE', 5], ['CT', 7]]) { c.write(piece); await holds(`'${piece}' at the forwarder`, () => taken.bytesRead === size); }
+  assert.deepEqual([made, asked], [1, 100], 'not made again before its time');
+  again();
+  c.write(' x!');
+  assert.equal(await answer, 'CONNECT x!');
+  let tried = 0;
+  const never = await forwarded(t, (c) => { tried++; c.destroy(); }, { retryMs: 5, tries: 2 });
+  assert.equal(await never('CONNECT x').answer, null);
+  assert.equal(tried, 3);
+});
+
+test('the forwarder closes a connection nothing is sent on for one that waits, and leaves it open while none does', posixOnly, async (t) => {
+  const ask = await forwarded(t, (c) => c.on('data', (d) => c.write(`to ${d}`)), { max: 1, idleMs: 60 });
+  const first = ask('a');
+  assert.equal(await first.answer, 'to a');
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(first.c.destroyed, false, 'idle for longer than idleMs, and nothing waits');
+  const closed = new Promise((r) => { first.c.on('close', () => r(true)); setTimeout(() => r(false), 3000).unref(); });
+  assert.equal(await ask('b').answer, 'to b');
+  assert.equal(await closed, true);
+});
+
+test('the forwarder closes a connection that was idle, was used again and is idle again', posixOnly, async (t) => {
+  const ask = await forwarded(t, (c) => c.on('data', (d) => c.write(`to ${d}`)), { max: 1, idleMs: 60 });
+  const first = ask('a');
+  assert.equal(await first.answer, 'to a');
+  await new Promise((r) => setTimeout(r, 150));
+  const again = nextFrom(first.c);
+  first.c.write('b');
+  assert.equal(await again, 'to b');
+  assert.equal(await ask('c').answer, 'to c');
+});
+
+test('the forwarder leaves a connection whose client waits for an answer, though another waits for its place, and closes it when none comes for long', posixOnly, async (t) => {
+  // The proxy answers at once, but a slow request when the test says so and a dead one never.
+  let reply; const slow = new Promise((r) => { reply = r; });
+  const proxy = (c) => c.on('data', async (d) => { if (`${d}` === 'dead') return; if (`${d}` === 'slow') await slow; c.write(`to ${d}`); });
+  const ask = await forwarded(t, proxy, { max: 1, idleMs: 60 });
+  const first = ask('a');
+  assert.equal(await first.answer, 'to a');
+  const got = nextFrom(first.c);
+  first.c.write('slow');
+  const second = ask('b');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(first.c.destroyed, false, 'quiet for five times idleMs, with its request unanswered');
+  reply();
+  assert.equal(await got, 'to slow');
+  // Answered, it is idle after idleMs again and gives its place up.
+  assert.equal(await second.answer, 'to b');
+  await holds('the first connection\'s close', () => first.c.destroyed);
+  // A request that is never answered holds its place for askedMs, not for good.
+  const brief = await forwarded(t, proxy, { max: 1, idleMs: 60, askedMs: 400 });
+  const dead = brief('a');
+  assert.equal(await dead.answer, 'to a');
+  const from = Date.now();
+  dead.c.write('dead');
+  assert.equal(await brief('c').answer, 'to c');
+  assert.ok(Date.now() - from >= 390, `closed after ${Date.now() - from} ms`);
+});
+
+test('the forwarder closes one idle connection for one that waits, though several are idle at once', posixOnly, async (t) => {
+  // The first three are answered together, so that nothing is sent on them from the same moment on. The
+  // fourth comes when all three are idle already, or waits while they become it.
+  for (const idleFirst of [true, false]) {
+    const held = [];
+    const ask = await forwarded(t, (c) => c.once('data', (d) => {
+      held.push(() => c.write(`to ${d}`));
+      if (held.length === 3) for (const reply of held) reply(); else if (held.length > 3) held.at(-1)();
+    }), { max: 3, idleMs: 60 });
+    const three = ['a', 'b', 'c'].map((n) => ask(n));
+    for (const one of three) assert.match(await one.answer, /^to /);
+    if (idleFirst) await new Promise((r) => setTimeout(r, 200));
+    assert.equal(await ask('d').answer, 'to d');
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(three.filter((one) => one.c.destroyed).length, 1);
+  }
+});
+
 test('with the proxy, the first process forwards its loopback port to the proxy\'s socket and gives the command the proxy variables', posixOnly, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'runas-egress-'));
   const sockPath = join(dir, 'proxy.sock');
@@ -580,12 +759,32 @@ test('with the proxy, the first process forwards its loopback port to the proxy\
     assert.equal(refused.status, CLIENT_FAILED);
     assert.ok(!refused.out.includes('ran'));
     assert.match(refused.err, /egress forwarder did not start/);
+    // Node's own fetch, which corepack fetches pnpm and yarn with, given the variables a command gets. A
+    // request to a server on the loopback goes to that server, not to the proxy's port. A request to a name
+    // outside goes to the proxy's port and the name is not looked up, on a Node that reads
+    // NODE_USE_ENV_PROXY (22.21.0 on the 22 line, 24.0.0); an older one is not asked for it here. The
+    // port answers as the egress proxy answers a refusal, with a status: a connection closed with no
+    // answer Node asks again at once. Both listeners are closed before anything is asserted.
+    const asked = [];
+    squat.on('connection', (c) => { c.once('data', (d) => { asked.push(d.toString().split('\r\n')[0]); c.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'); }); });
+    const served = [];
+    const local = createHttpServer((q, a) => { served.push(q.url); a.end('ok'); });
+    await new Promise((r) => local.listen(0, '127.0.0.1', r));
+    const fetchOf = (url) => new Promise((r) => { spawn(process.execPath, ['-e', `fetch(${JSON.stringify(url)}).catch(() => {})`], { env: { ...BASE_ENV, ...NET_ENV }, stdio: 'ignore' }).on('close', r); });
+    const [major, minor] = process.versions.node.split('.').map(Number);
+    const readsEnvProxy = major >= 24 || (major === 22 && minor >= 21);
+    await fetchOf(`http://127.0.0.1:${local.address().port}/local`);
+    if (readsEnvProxy) await fetchOf('https://registry.invalid/');
+    await new Promise((r) => local.close(r));
     await new Promise((r) => squat.close(r));
+    assert.deepEqual(served, ['/local']);
+    assert.deepEqual(asked, readsEnvProxy ? ['CONNECT registry.invalid:443 HTTP/1.1'] : []);
     const withNet = await run(['sh', '-c', 'env | sort'], { [NET_VAR]: '1' });
     assert.equal(withNet.status, 0, withNet.err);
     const names = withNet.out.split('\n').filter((l) => /^[A-Za-z_]+=/.test(l)).map((l) => l.split('=')[0]).filter((k) => !['PWD', 'SHLVL', '_', 'OLDPWD'].includes(k));
     assert.deepEqual(names.sort(), [...Object.keys(BASE_ENV), ...Object.keys(NET_ENV)].sort(), 'the fixed environment and the proxy, not the broker\'s variables');
     assert.match(withNet.out, /^HTTPS_PROXY=http:\/\/127\.0\.0\.1:3128$/m);
+    assert.match(withNet.out, /^YARN_HTTPS_PROXY=http:\/\/127\.0\.0\.1:3128$/m);
   }
   rmSync(dir, { recursive: true, force: true });
 });

@@ -37,6 +37,31 @@
 - A row started for a slot that a park frees at the exec cap is started after the park, and waits for
   the next tick when the park left its listener running. Before, the start came first, and a listener
   that a job reached during its park put the host one over the cap.
+- The row a webhook gives a job is kept for that job across ticks, until the job is seen with a
+  runner, 15 s at most. A warm row with a job on its way reads idle, and a tick whose listing missed
+  the job gave the row, or its exec slot, to another start; now the tick plans with the row taken.
+  A webhook for a job the tick already listed, or one delivered again in those 15 s, decides nothing:
+  before, it could count a warm row a second time and hold another start for a tick. When the job
+  goes to another runner or the 15 s are over, the row can be given to another job at once. If it is a
+  warm row its slot is free too, and a start that waited for a slot is made then, not at the next poll.
+- A tick or a repeated webhook that comes just after a webhook said a job started gives it no second
+  row. A listing read just before the start still showed the job queued, with its row busy, and
+  another row could be started for it. The row that has the job holds its slot from that webhook on,
+  also before its worker is seen. A webhook repeated for a job whose start is on
+  record starts nothing for a day. After a restart that holds for the starts of that day still on file.
+- A job a webhook announced that has no row, because the exec cap was full or another job took its
+  row, is looked for again after 5 s when the listing missed it, and when any job ends. Before, it
+  could wait for the next poll with a slot free.
+- A job whose webhook comes just after its row was parked is started by the next tick that lists it, if
+  the exec cap has room. The row was kept for the job as if it still listened, and the job waited 15 s
+  for it.
+- A webhook that spells the repository in another case than the manifest starts its row at once. The
+  job used to wait for the listing.
+- A pool entry that a pool row has claimed is not written again by a webhook, for that job or another.
+  A second pool row could register for the same job.
+- While jobs wait on the exec cap, an idle listener none of them can use is parked after 10 s, where
+  it kept its slot for 30 s. The dispatcher looks again every 5 s until then: with no job ending it
+  used to look at the next poll only.
 - The supervisor reports `jobs-stopped`, critical, when a job in the dispatcher's queue that an enabled
   row could take has waited 15 minutes and no job ran on the host in that time, whatever the cause.
 - A runner whose token has spent GitHub's hourly requests waits for the hour to start over instead of

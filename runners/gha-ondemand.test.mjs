@@ -1,10 +1,10 @@
 // node --test deploy/gha-runners/gha-ondemand.test.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DEFAULT_REDLINE_CAP, KICK_KEEP_MS, REDLINE_ROW_MB, POOL_IDLE_MS, RateFloorError, afterParks, claimLabels, execLoad, kickLoad, offeredRows, recentKicks, wakesOnEnd, appToken, cgroupsOf, claimOf, fileToken, tokensByOwner, clearedMarks, collectJobs, deployRecord, idleClock, jobsOf, kickPlan, limitPool, managedRows, plan, askable, findUnseen, oneAtATime, oneAtATimeEach, rowsThatTook, promised, readDeploy, tookJobs, unseenJobs, unseenList, recent, recordEnded, registeredIn, releaseRegistration, repoJobs, stateDoc, syncQueue, unitFor, watchedRows, writeState } from './gha-ondemand.mjs';
+import { DEFAULT_REDLINE_CAP, KICK_KEEP_MS, PRESSURE_IDLE_MS, REDLINE_ROW_MB, POOL_IDLE_MS, RateFloorError, afterParks, claimLabels, endEntries, endPromises, entryIno, execLoad, kickStep, kickView, promisedView, rowStarted, runningView, offeredRows, recentKicks, wakesOnEnd, appToken, cgroupsOf, claimOf, fileToken, tokensByOwner, clearedMarks, collectJobs, deployRecord, idleClock, jobsOf, kickPlan, limitPool, managedRows, plan, askable, findUnseen, oneAtATime, oneAtATimeEach, rowsThatTook, promised, readDeploy, tookJobs, unseenJobs, unseenList, recent, recordEnded, registeredIn, releaseRegistration, repoJobs, stateDoc, syncQueue, unitFor, watchedRows, writeState } from './gha-ondemand.mjs';
 
 test('the state document: every row with its unit reading and what the tick did to it, each queued job and where it went, the knobs, the budget, the events; and it serialises', () => {
   const state = {
@@ -280,12 +280,68 @@ test('a listener idle under pressureIdleMs, warm, or held is not parked for room
   const state = {
     'dario-exec-e1': { active: true, busy: false, idleSince: 0 },
     'dario-exec-e2': { active: true, busy: false, idleSince: 0 },
-    'dario-exec-e3': { active: true, busy: false, idleSince: 4.75 * MIN },
+    'dario-exec-e3': { active: true, busy: false, idleSince: 5 * MIN - PRESSURE_IDLE_MS + 1 },
   };
-  const r = plan(CAPPED, state, [job('askalf/cordon', 'cordon-exec')], { now: 5 * MIN, idleMs: 10 * MIN, warm: ['dario-exec-e1'], hold: ['dario-exec-e2'], execCap: 2 });
+  const opts = { now: 5 * MIN, idleMs: 10 * MIN, warm: ['dario-exec-e1'], hold: ['dario-exec-e2'], execCap: 2 };
+  const r = plan(CAPPED, state, [job('askalf/cordon', 'cordon-exec')], opts);
   assert.deepEqual(r.room, []);
   assert.deepEqual(r.start, []);
   assert.equal(r.held, 1);
+  assert.equal(r.soon, true, 'its slot is about to be free: look again soon');
+  // A millisecond later it is parked, the start is planned, and there is nothing to look again for.
+  const then = plan(CAPPED, state, [job('askalf/cordon', 'cordon-exec')], { ...opts, now: opts.now + 1 });
+  assert.deepEqual([then.room, then.start, then.held, then.soon], [['dario-exec-e3'], ['cordon-exec-e1'], 0, undefined]);
+});
+
+test('soon: only for a cold listener that a waiting job cannot use and that will be parked for it', () => {
+  const idle = (since) => ({ active: true, busy: false, idleSince: since });
+  const soon = (state, extra = {}, jobs = [job('askalf/cordon', 'cordon-exec')]) => plan(CAPPED, state, jobs, { now: 5 * MIN, idleMs: 10 * MIN, execCap: 1, ...extra }).soon;
+  assert.equal(soon({ 'dario-exec-e1': idle(5 * MIN) }), true);
+  assert.equal(soon({ 'dario-exec-e1': idle(null) }), true, 'one that is starting holds its slot too');
+  assert.equal(soon({ 'dario-exec-e1': busy }), undefined, 'a job that ends wakes the dispatcher itself');
+  assert.equal(soon({ 'dario-exec-e1': busy, 'dario-exec-e2': idle(5 * MIN) }, { warm: ['dario-exec-e2'] }), undefined);
+  assert.equal(soon({ 'dario-exec-e1': idle(5 * MIN) }, { hold: ['dario-exec-e1'] }), undefined);
+  assert.equal(soon({ 'dario-exec-e1': idle(5 * MIN) }, { expected: [job('askalf/dario', 'dario-exec')] }), undefined, 'a job on its way may be handed to it');
+  assert.equal(soon({ 'dario-exec-e1': idle(Number.POSITIVE_INFINITY) }), undefined, 'parked in a dry run');
+  assert.equal(soon({ 'dario-exec-e1': idle(5 * MIN) }, { execCap: 2 }), undefined, 'nothing waits');
+  // One over the cap of two, by a warm row that took a job. The listener that is ready to park brings the load back to
+  // the cap and frees nothing for the job, so the one that is short of its time is waited for.
+  const over = { 'dario-exec-e1': busy, 'dario-exec-e2': idle(0), 'dario-exec-e3': idle(5 * MIN) };
+  const r = plan(CAPPED, over, [job('askalf/cordon', 'cordon-exec')], { now: 5 * MIN, idleMs: 10 * MIN, warm: ['dario-exec-e1'], execCap: 2 });
+  assert.deepEqual([r.room, r.start, r.held, r.soon], [['dario-exec-e2'], [], 1, true]);
+  // With both ready, both are parked at once: one for the cap and one for the job.
+  const both = plan(CAPPED, { ...over, 'dario-exec-e3': idle(1 * MIN) }, [job('askalf/cordon', 'cordon-exec')], { now: 5 * MIN, idleMs: 10 * MIN, warm: ['dario-exec-e1'], execCap: 2 });
+  assert.deepEqual([both.room, both.start, both.afterPark, both.excess, both.held, both.soon], [['dario-exec-e2', 'dario-exec-e3'], ['cordon-exec-e1'], ['cordon-exec-e1'], 1, 0, undefined]);
+  assert.deepEqual(afterParks(CAPPED, both, new Set(), { load: 3, cap: 2 }).begin, ['cordon-exec-e1']);
+  assert.deepEqual(afterParks(CAPPED, both, new Set(['dario-exec-e3']), { load: 3, cap: 2 }).begin, [], 'one that stayed up is the slot the start needed');
+});
+
+test('a listener is parked for a start, not for a job: two jobs that wait for one stopped row make room for one', () => {
+  const idle = { active: true, busy: false, idleSince: 0 };
+  const two = [job('askalf/d', 'd-exec'), job('askalf/d', 'd-exec')];
+  const opts = { now: 5 * MIN, idleMs: 10 * MIN, warm: BUDGET_WARM };
+  // Cap 3: a's warm row has a job, and three cold listeners are idle. The load is one over.
+  const over = plan(BUDGET, { 'a-exec-e1': busy, 'b-exec-e1': idle, 'b-exec-e2': idle, 'c-exec-e1': idle }, two, { ...opts, execCap: 3 });
+  assert.deepEqual([over.room.length, over.start, over.held], [2, ['d-exec-e1'], 1], 'one for the cap and one for d\'s row');
+  // At the cap, one; and none for jobs whose rows are all up.
+  assert.equal(plan(BUDGET, { 'b-exec-e1': idle, 'b-exec-e2': idle }, two, { ...opts, execCap: 2 }).room.length, 1);
+  assert.deepEqual(plan(BUDGET, { 'd-exec-e1': busy, 'b-exec-e1': idle }, two, { ...opts, execCap: 2 }).room, []);
+});
+
+test('kickPlan: a repository is found whatever its case, with the labels of each row that has it', () => {
+  const rows = managedRows(`
+x-exec-e1 repo:Example/App exec gha-exec /srv/gha/x-exec-e1 self-hosted,Linux,X64,x-exec ephemeral
+y-exec-e1 repo:example/app exec gha-exec /srv/gha/y-exec-e1 self-hosted,Linux,X64,y-exec ephemeral
+pool-e1 pool:example exec gha-exec /srv/gha/pool-e1 self-hosted,Linux,X64 ephemeral
+`);
+  for (const repo of ['example/app', 'Example/App', 'EXAMPLE/APP']) {
+    assert.equal(kickPlan(rows, {}, job(repo, 'x-exec')).start, 'x-exec-e1', repo);
+    assert.equal(kickPlan(rows, {}, job(repo, 'y-exec')).start, 'y-exec-e1', repo);
+    // With its own row busy it goes to the pool, to a row that serves it already if one is idle.
+    assert.deepEqual(kickPlan(rows, { 'y-exec-e1': busy }, job(repo, 'y-exec')), { queue: true, start: 'pool-e1', take: 'pool-e1' }, repo);
+    const serves = { 'y-exec-e1': busy, 'pool-e1': { active: true, busy: false, idleSince: 0, claimed: 'example/app' } };
+    assert.deepEqual(kickPlan(rows, serves, job(repo, 'y-exec')), { queue: true, start: null, take: 'pool-e1' }, repo);
+  }
 });
 
 test('nothing is parked for room when the cap has room', () => {
@@ -720,9 +776,9 @@ test('afterParks: a row a kick started while the parks were out is neither start
   assert.deepEqual([first.begin, first.waits], [[], ['cordon-exec-e2']]);
 });
 
-// The tick's exec budget, as the dispatcher carries it: the load the kick path counts (execLoad), a kick's
-// decision under it (kickPlan) and what that adds (kickLoad), then the starts that waited for the parks
-// (afterParks). Four repositories: a's row is warm, b's listeners are idle and cold, c's and d's are stopped.
+// The tick's exec budget, as the dispatcher carries it: what the tick leaves for the kick path, a kick's
+// decision against it (kickStep) and the load with that decision in it (kickView), then the starts that
+// waited for the parks (afterParks). Four repositories: a's row is warm, b's listeners are idle and cold, c's and d's are stopped.
 const BUDGET = managedRows(`
 a-exec-e1 repo:askalf/a exec gha-exec /srv/gha/a-exec-e1 self-hosted,Linux,X64,a-exec ephemeral
 b-exec-e1 repo:askalf/b exec gha-exec /srv/gha/b-exec-e1 self-hosted,Linux,X64,b-exec ephemeral
@@ -734,16 +790,11 @@ d-exec-e1 repo:askalf/d exec gha-exec /srv/gha/d-exec-e1 self-hosted,Linux,X64,d
 const BUDGET_WARM = ['a-exec-e1'];
 /** One tick, then one kick while its parks are out, then the starts that waited: the rows holding an exec slot at the end. */
 function tickThenKick(state, queued, kick, cap) {
-  const decided = plan(BUDGET, state, queued, { now: 5 * MIN, idleMs: 10 * MIN, warm: BUDGET_WARM, execCap: cap });
-  const late = new Set(decided.afterPark ?? []);
-  const view = { ...state };
-  for (const name of decided.start.filter((n) => !late.has(n))) view[name] = { active: true, busy: false, idleSince: null };
-  let load = execLoad(BUDGET, view, BUDGET_WARM, decided.warmTook ?? 0);
-  const fast = kickPlan(BUDGET, view, kick, { execCap: cap, load });
-  load += kickLoad(BUDGET.find((r) => r.name === fast.take) ?? null, fast, BUDGET_WARM);
-  const after = afterParks(BUDGET, decided, new Set(), { load, cap });
-  // Every park went through: the load, less the parked listeners, plus the starts made now.
-  return { decided, fast, after, holders: load - decided.room.length + after.begin.length };
+  const promises = new Map();
+  const t = tick(state, queued, promises, cap, 1000);
+  const { step } = deliver(t.last, promises, { id: 900, ...kick }, cap, 1500);
+  const { load, after, holders } = t.parked();
+  return { decided: t.decided, fast: step.fast, load, after, holders };
 }
 
 test('a warm row given a listed job holds its slot in the kick path\'s count: a kick for another repository does not start a row in it', () => {
@@ -752,7 +803,7 @@ test('a warm row given a listed job holds its slot in the kick path\'s count: a 
   const idle = { active: true, busy: false, idleSince: 0 };
   const state = { 'a-exec-e1': idle, 'b-exec-e1': idle };
   const r = tickThenKick(state, [job('askalf/a', 'a-exec'), job('askalf/c', 'c-exec')], job('askalf/d', 'd-exec'), 2);
-  assert.deepEqual([r.decided.room, r.decided.afterPark, r.decided.warmTook], [['b-exec-e1'], ['c-exec-e1'], 1]);
+  assert.deepEqual([r.decided.room, r.decided.afterPark, r.decided.warmTook], [['b-exec-e1'], ['c-exec-e1'], ['a-exec-e1']]);
   assert.equal(execLoad(BUDGET, state, BUDGET_WARM, r.decided.warmTook), 2, 'b\'s listener and the warm row with a listed job');
   assert.equal(execLoad(BUDGET, state, BUDGET_WARM), 1, 'the unit readings alone show one: the count a kick was given before');
   // d's job is announced while the park is out: the cap is full, so its row is not started; the tick that follows takes it.
@@ -782,12 +833,272 @@ test('a warm row that takes a kicked job while the parks are out takes its slot 
   assert.deepEqual(afterParks(BUDGET, decided, new Set(), { load: 9, cap: 0 }).begin, ['c-exec-e1', 'c-exec-e2']);
 });
 
-test('kickLoad: a start and a warm idle row taking the job add a slot holder; an idle cold row was counted already', () => {
-  const row = (name) => BUDGET.find((r) => r.name === name);
-  assert.equal(kickLoad(row('d-exec-e1'), { queue: false, start: 'd-exec-e1', take: 'd-exec-e1' }, BUDGET_WARM), 1);
-  assert.equal(kickLoad(row('a-exec-e1'), { queue: false, start: null, take: 'a-exec-e1' }, BUDGET_WARM), 1);
-  assert.equal(kickLoad(row('b-exec-e1'), { queue: false, start: null, take: 'b-exec-e1' }, BUDGET_WARM), 0);
-  assert.equal(kickLoad(null, { queue: false, start: null, take: null }, BUDGET_WARM), 0);
+// A tick replaces the readings the kicks' view is made from, and neither its listing nor its unit readings show
+// a job on its way to a row, so each kick's decision is kept by job id (a promise). These tests run the
+// dispatcher's own sequence: a kick (kickStep) leaves its promise, a tick ends the promises that are over
+// (endPromises) and plans on its readings with the rest on them (promisedView), and the kicks and the starts
+// that waited for a park read what it left with the promises live at that moment (kickView).
+const KEEP = 15000;
+/** A kick as the handler takes it: the step, the promise it leaves when it took a row, and the row it started in `last`. */
+function deliver(last, promises, job, cap, now, started = new Map()) {
+  endPromises(promises, { now });
+  const step = kickStep(last, job, { execCap: cap, redlineCap: 0, warm: BUDGET_WARM, promises, started });
+  if (!step) return { step };
+  last.state = step.state;
+  if (step.fast.take) promises.set(job.id, { job, take: step.fast.take, start: Boolean(step.fast.start), queue: step.fast.queue, at: now });
+  return { step };
+}
+/** A tick as the dispatcher runs it, from its readings, its listing (`queued`, and `running`, the ids in progress) and the jobs deliveries said have started. */
+function tick(readings, queued, promises, cap, now, running = new Set(), rows = BUDGET, started = new Map()) {
+  // The dispatcher reads every managed row's unit.
+  const state = Object.fromEntries(rows.map((r) => [r.name, readings[r.name] ?? { active: false, busy: false, idleSince: null }]));
+  const seen = runningView(state, started);
+  endPromises(promises, { now, state: seen, running });
+  const toPlan = queued.filter((j) => !promises.has(j.id) && !started.has(j.id));
+  const decided = plan(rows, promisedView(seen, promises), toPlan, { now: 5 * MIN, idleMs: 10 * MIN, warm: BUDGET_WARM, execCap: cap });
+  const late = new Set(decided.afterPark ?? []);
+  const last = { rows, state: decided.start.filter((n) => !late.has(n)).reduce((v, n) => rowStarted(v, n), state), warmTook: decided.warmTook ?? [], listed: new Set([...toPlan.map((j) => j.id), ...running]) };
+  // Every park goes through: the load then, the starts that waited for them, and the slot holders once those are made.
+  const parked = () => {
+    const { load, state: view } = kickView(last, promises, BUDGET_WARM, started);
+    const after = afterParks(rows, decided, new Set(), { load, cap, active: (name) => Boolean(view[name]?.active) });
+    return { load, after, holders: load - decided.room.length + after.begin.length };
+  };
+  return { decided, last, parked };
+}
+const start0 = (state, rows = BUDGET) => ({ rows, state, warmTook: [], listed: new Set() });
+const loadOf = (last, promises, started) => kickView(last, promises, BUDGET_WARM, started).load;
+/** What a job's in_progress delivery leaves: its promise over, and the runner that has it. */
+const startsOn = (promises, id, runner) => { promises.delete(id); return new Map([[id, { at: 1500, runner }]]); };
+const idleRow = { active: true, busy: false, idleSince: 0 };
+const jobOf = (id, repo) => ({ id, ...job(`askalf/${repo}`, `${repo}-exec`) });
+
+test('a webhook for a job the tick listed decides nothing: the warm row the listing gave it is not charged twice, and the start that waited for the park is made', () => {
+  // Cap 2. The listing shows a's job (its warm idle row takes it) and c's (its row is stopped); b's idle
+  // listener is parked to make room for c's start.
+  const promises = new Map();
+  const t = tick({ 'a-exec-e1': idleRow, 'b-exec-e1': idleRow }, [jobOf(11, 'a'), jobOf(12, 'c')], promises, 2, 1000);
+  assert.deepEqual([t.decided.room, t.decided.afterPark, loadOf(t.last, promises)], [['b-exec-e1'], ['c-exec-e1'], 2]);
+  // a's webhook arrives while the park is out, before a worker shows on its row.
+  assert.equal(deliver(t.last, promises, jobOf(11, 'a'), 2, 1500).step, null, 'listed: its row and its slot are decided');
+  assert.equal(promises.size, 0);
+  const { after } = t.parked();
+  assert.deepEqual([after.begin, after.waits], [['c-exec-e1'], []], 'the park went through and the start is made in that tick');
+  // A job the listing did not show is decided: d's row needs a slot and the cap is full.
+  assert.deepEqual(deliver(t.last, promises, jobOf(13, 'd'), 2, 1500).step.fast, { queue: false, start: null, take: null });
+});
+
+test('a warm row is one slot, whatever counts it: a listed job, a promise and the job a delivery says it has', () => {
+  // Cap 3. The listing gives B a's warm row. A was promised b's idle listener, and GitHub gives A to the warm row.
+  const promises = new Map([[14, { job: jobOf(14, 'a'), take: 'b-exec-e1', queue: false, at: 1000 }]]);
+  const { decided, last } = tick({ 'a-exec-e1': idleRow, 'b-exec-e1': idleRow }, [jobOf(15, 'a')], promises, 3, 2000);
+  assert.deepEqual([decided.warmTook, loadOf(last, promises)], [['a-exec-e1'], 2], 'the warm row and b\'s listener');
+  const started = startsOn(promises, 14, 'a-exec-e1');
+  assert.equal(loadOf(last, promises, started), 2, 'the warm row has A: still one slot');
+  assert.equal(deliver(last, promises, jobOf(16, 'd'), 3, 2500, started).step.fast.start, 'd-exec-e1', 'the third slot is free');
+  // Promised on top of a listed job, it is one slot as well.
+  const both = new Map();
+  const t = tick({ 'a-exec-e1': idleRow, 'b-exec-e1': idleRow }, [jobOf(17, 'a')], both, 3, 2000);
+  assert.equal(deliver(t.last, both, jobOf(18, 'a'), 3, 2500).step.fast.take, 'a-exec-e1');
+  assert.equal(loadOf(t.last, both), 2);
+});
+
+test('a queued webhook for a job a delivery said has started decides nothing, though its promise is over and its row is busy', () => {
+  // a's warm row is busy with A; its second row is stopped and there is room for it.
+  const last = start0({ 'a-exec-e1': busy }, PAIR);
+  const A = jobOf(20, 'a');
+  assert.equal(deliver(last, new Map(), A, 2, 2000, startsOn(new Map(), 20, 'a-exec-e1')).step, null);
+  assert.equal(deliver(last, new Map(), A, 2, 2000).step.fast.start, 'a-exec-e2', 'what deciding it does');
+});
+
+test('a webhook the listing missed keeps its warm row promised across the tick: the starts that waited for the parks leave room for its job', () => {
+  // Cap 2, both slots held by b's idle listeners. a's job is announced while the tick's listing is out:
+  // the kick gives it to a's warm idle row, against the view the tick is about to replace.
+  const readings = { 'a-exec-e1': idleRow, 'b-exec-e1': idleRow, 'b-exec-e2': idleRow };
+  const promises = new Map();
+  const before = start0(readings);
+  const kick = deliver(before, promises, jobOf(21, 'a'), 2, 1000);
+  assert.deepEqual([kick.step.fast, loadOf(before, promises)], [{ queue: false, start: null, take: 'a-exec-e1' }, 3]);
+  // The tick: its listing shows two jobs for c and not a's; a's row still reads idle (no worker yet).
+  const t = tick(readings, [jobOf(22, 'c'), jobOf(23, 'c')], promises, 2, 2000);
+  const { load, after, holders } = t.parked();
+  assert.equal(load, 3, 'b\'s two listeners and a\'s warm row, promised to the job on its way');
+  // The plan counts the promised row: it starts one row for c's two jobs and holds the other.
+  assert.deepEqual([t.decided.room, t.decided.start, t.decided.held], [['b-exec-e1', 'b-exec-e2'], ['c-exec-e1'], 1]);
+  assert.deepEqual([after.begin, after.waits], [['c-exec-e1'], []]);
+  assert.equal(holders, 2, 'a\'s warm row and one of c\'s starts: within the cap');
+  assert.equal(readings['a-exec-e1'].busy, false, 'the readings are not changed: the state file shows what the units read');
+  // With the promise forgotten, as it was, both starts were made: three slot holders.
+  assert.equal(tick(readings, [jobOf(22, 'c'), jobOf(23, 'c')], new Map(), 2, 2000).parked().holders + 1, 3);
+});
+
+test('two jobs and one warm row: the row promised to the job a webhook announced is not given to a listed job as well, and is counted once', () => {
+  // Cap 2. A's webhook promises a's warm row. The tick's listing misses A and shows B, which fits the same
+  // row, and C, whose row is stopped; b's idle listener is parked to make room.
+  const readings = { 'a-exec-e1': idleRow, 'b-exec-e1': idleRow };
+  const promises = new Map();
+  deliver(start0(readings), promises, jobOf(31, 'a'), 2, 1000);
+  const t = tick(readings, [jobOf(32, 'a'), jobOf(33, 'c')], promises, 2, 2000);
+  assert.equal(t.decided.warmTook, undefined, 'the row is A\'s: B is not given it');
+  const { load, after, holders } = t.parked();
+  assert.equal(load, 2, 'b\'s listener and a\'s warm row, once');
+  assert.deepEqual([t.decided.room, after.begin, after.waits], [['b-exec-e1'], ['c-exec-e1'], []], 'the park went through and C\'s start is made');
+  assert.equal(holders, 2);
+});
+
+test('a job a webhook promised a row that the listing shows running on another row: the promise is over, and its row holds no slot', () => {
+  // Cap 2. A's webhook promises a's warm row; GitHub gives A to another listener, where the listing shows it
+  // in progress. The warm row reads idle, as it is.
+  const promises = new Map();
+  deliver(start0({ 'a-exec-e1': idleRow, 'b-exec-e1': idleRow }), promises, jobOf(41, 'a'), 2, 1000);
+  assert.equal(promises.size, 1);
+  const readings = { 'a-exec-e1': idleRow, 'b-exec-e1': idleRow, 'b-exec-e2': { active: true, busy: true, idleSince: null } };
+  const t = tick(readings, [jobOf(43, 'c')], promises, 2, 2000, new Set([41]));
+  assert.equal(promises.size, 0);
+  const { load, after } = t.parked();
+  assert.equal(load, 2, 'the busy listener and the cold idle one: the warm row is free');
+  assert.deepEqual([t.decided.room, after.begin, after.waits], [['b-exec-e1'], ['c-exec-e1'], []]);
+});
+
+// a's warm row with a second, stopped one beside it.
+const PAIR = managedRows(`
+a-exec-e1 repo:askalf/a exec gha-exec /srv/gha/a-exec-e1 self-hosted,Linux,X64,a-exec ephemeral
+a-exec-e2 repo:askalf/a exec gha-exec /srv/gha/a-exec-e2 self-hosted,Linux,X64,a-exec ephemeral
+`);
+
+test('a webhook delivered again across a tick that misses its job decides nothing while the promise lasts, and gets the same idle row once it is over', () => {
+  // Cap 2. A's webhook promises a's warm row; a's second row is stopped. The tick's listing misses A.
+  const promises = new Map();
+  const A = jobOf(51, 'a');
+  const readings = { 'a-exec-e1': idleRow };
+  assert.equal(deliver(start0(readings, PAIR), promises, A, 2, 1000).step.fast.take, 'a-exec-e1');
+  const { last } = tick(readings, [], promises, 2, 2000, new Set(), PAIR);
+  assert.equal(loadOf(last, promises), 1);
+  // Decided again it would find its row taken and start the stopped sibling, for one job.
+  assert.equal(deliver(last, promises, A, 2, 3000).step, null);
+  assert.equal(deliver(last, promises, A, 2, 1000 + KEEP - 1).step, null);
+  assert.deepEqual(promises.get(A.id), { job: A, take: 'a-exec-e1', start: false, queue: false, at: 1000 }, 'the decision and when it was made are kept');
+  // A tick that lists it does not plan it either, and leaves it to its promise.
+  const seen = tick(readings, [A], promises, 2, 4000, new Set(), PAIR);
+  assert.deepEqual([seen.decided.start, seen.last.listed.has(A.id)], [[], false]);
+  assert.equal(deliver(seen.last, promises, A, 2, 5000).step, null);
+  // 15 s after the first delivery, with no tick in between, the row reads idle in the kicks' view and is given again.
+  assert.deepEqual(deliver(seen.last, promises, A, 2, 1000 + KEEP).step.fast, { queue: false, start: null, take: 'a-exec-e1' });
+  assert.equal(loadOf(seen.last, promises), 1);
+});
+
+test('kickView: a promise that ends leaves the view at once, and a row a kick started stays running in it', () => {
+  // Cap 2. The warm row is promised to a's job, and d's row is started for d's.
+  const promises = new Map();
+  const last = start0({ 'a-exec-e1': idleRow });
+  deliver(last, promises, jobOf(54, 'a'), 2, 1000);
+  assert.equal(deliver(last, promises, jobOf(55, 'd'), 2, 1000).step.fast.start, 'd-exec-e1');
+  assert.equal(loadOf(last, promises), 2);
+  // c's job waits on the cap while both last, and has a slot once they are over: no tick was needed.
+  assert.equal(deliver(last, promises, jobOf(56, 'c'), 2, 1000 + KEEP - 1).step.fast.start, null);
+  endPromises(promises, { now: 1000 + KEEP });
+  assert.equal(loadOf(last, promises), 1, 'd\'s row was started: an idle listener now, still a slot');
+  assert.deepEqual(kickView(last, promises, BUDGET_WARM).state['d-exec-e1'], { active: true, busy: false, idleSince: null });
+  assert.equal(deliver(last, promises, jobOf(56, 'c'), 2, 1000 + KEEP).step.fast.start, 'c-exec-e1');
+  // The review slots are counted in the same view: a started review row holds one, promised or not.
+  const REVIEW = managedRows('dario-redline-e1 repo:askalf/dario read gha-redline /srv/gha/dario-redline-e1 self-hosted,Linux,X64,redline ephemeral');
+  assert.equal(kickView(start0(rowStarted({}, 'dario-redline-e1'), REVIEW), new Map(), []).redlineLoad, 1);
+});
+
+test('runningView: the row a delivery says has a job is busy and holds its slot, whichever row the job was promised, until the job has ended', () => {
+  // Cap 2. A's webhook promises a's warm row, b's idle listener holds the other slot, and d's job waits.
+  const at = () => {
+    const promises = new Map();
+    const last = start0({ 'a-exec-e1': idleRow, 'b-exec-e1': idleRow });
+    deliver(last, promises, jobOf(57, 'a'), 2, 1000);
+    assert.equal(deliver(last, promises, jobOf(58, 'd'), 2, 1500).step.fast.start, null);
+    return { last, promises };
+  };
+  // On another row: the warm one is free, and d's job has the slot at its next delivery.
+  const other = at();
+  const moved = startsOn(other.promises, 57, 'b-exec-e1');
+  const view = kickView(other.last, other.promises, BUDGET_WARM, moved);
+  assert.deepEqual([view.state['a-exec-e1'].busy, view.state['b-exec-e1'].busy, view.load], [false, true, 1]);
+  assert.equal(deliver(other.last, other.promises, jobOf(58, 'd'), 2, 2000, moved).step.fast.start, 'd-exec-e1');
+  // On the promised row: it holds its slot without the promise, and gives it back when the job has ended.
+  const own = at();
+  const kept = startsOn(own.promises, 57, 'a-exec-e1');
+  assert.equal(loadOf(own.last, own.promises, kept), 2);
+  kept.set(57, { at: 1800, runner: null });
+  assert.equal(loadOf(own.last, own.promises, kept), 1);
+  // A runner that is no row here changes nothing, and neither does the view it is laid on.
+  assert.equal(runningView(own.last.state, startsOn(new Map(), 57, 'elsewhere')), own.last.state);
+  assert.equal(own.last.state['a-exec-e1'].busy, false);
+});
+
+test('a tick that reads the row of a started job before its worker is seen keeps the row\'s slot, and gives the row to no other job', () => {
+  // Cap 1. A started on a's warm row while the tick's listing was out: the listing shows A queued, and B, which fits
+  // the same row; the row still reads idle.
+  const promises = new Map();
+  const started = startsOn(promises, 41, 'a-exec-e1');
+  const t = tick({ 'a-exec-e1': idleRow }, [jobOf(41, 'a'), jobOf(42, 'a')], promises, 1, 2000, new Set(), PAIR, started);
+  assert.deepEqual([t.decided.start, t.decided.held, t.decided.warmTook], [[], 1, undefined], 'A is not planned, and B waits for the slot');
+  assert.equal(loadOf(t.last, promises, started), 1);
+  assert.equal(deliver(t.last, promises, jobOf(43, 'a'), 1, 2500, started).step.fast.start, null);
+});
+
+test('a job promised a listener that was parked after the tick its kick read: the tick that reads the row down starts it', () => {
+  // d's row is cold: nothing but a job starts it.
+  const promises = new Map();
+  const D = jobOf(60, 'd');
+  assert.deepEqual(deliver(start0({ 'd-exec-e1': idleRow }), promises, D, 2, 1000).step.fast, { queue: false, start: null, take: 'd-exec-e1' });
+  assert.deepEqual(tick({ 'a-exec-e1': idleRow }, [D], promises, 2, 2000).decided.start, ['d-exec-e1']);
+  // One the kick started is not started again by a tick that reads it before it is up, and holds its slot.
+  const other = new Map();
+  assert.equal(deliver(start0({ 'a-exec-e1': idleRow }), other, D, 2, 1000).step.fast.start, 'd-exec-e1');
+  const early = tick({ 'a-exec-e1': idleRow }, [D], other, 2, 1100);
+  assert.deepEqual([early.decided.start, loadOf(early.last, other)], [[], 1]);
+});
+
+test('a promised row the manifest drops: the promise is over and the tick plans its job on the row that is left', () => {
+  const promises = new Map();
+  const A = jobOf(59, 'a');
+  const both = start0({ 'a-exec-e1': idleRow }, PAIR);
+  assert.equal(deliver(both, promises, A, 2, 1000).step.fast.take, 'a-exec-e1');
+  const left = PAIR.filter((r) => r.name === 'a-exec-e2');
+  const t = tick({ 'a-exec-e1': idleRow }, [A], promises, 2, 2000, new Set(), left);
+  assert.equal(promises.size, 0);
+  assert.deepEqual(t.decided.start, ['a-exec-e2']);
+});
+
+test('endPromises and promisedView: a promise ends when its job is in progress, when its row reads busy or is gone, or 15 s after the delivery', () => {
+  const A = jobOf(61, 'a');
+  const made = () => new Map([[61, { job: A, take: 'a-exec-e1', queue: false, at: 1000 }]]);
+  const idle = { 'a-exec-e1': idleRow };
+  let p = made();
+  endPromises(p, { now: 2000, state: idle });
+  assert.equal(p.size, 1);
+  assert.deepEqual(promisedView(idle, p)['a-exec-e1'], { active: true, busy: true, idleSince: null });
+  assert.equal(execLoad(BUDGET, promisedView(idle, p), BUDGET_WARM), 1, 'the warm row holds a slot while the job is on its way');
+  assert.equal(promisedView(idle, new Map()), idle, 'no promise: the readings as they are');
+  p = made(); endPromises(p, { now: 2000, state: idle, running: new Set([61]) });
+  assert.equal(p.size, 0, 'in progress, on this row or another');
+  p = made(); endPromises(p, { now: 2000, state: { 'a-exec-e1': { active: true, busy: true, idleSince: null } } });
+  assert.equal(p.size, 0, 'the row has a job: counted as it reads');
+  p = made(); endPromises(p, { now: 2000, state: { 'b-exec-e1': idleRow } });
+  assert.equal(p.size, 0, 'the row is not managed any more');
+  // Down: an idle listener the kick took was parked after the tick it read, and nothing starts it. One the kick
+  // started itself is on its way.
+  const down = { 'a-exec-e1': { active: false, busy: false, idleSince: null } };
+  p = made(); endPromises(p, { now: 2000, state: down });
+  assert.equal(p.size, 0, 'taken as idle, and down');
+  p = made(); p.get(61).start = true; endPromises(p, { now: 2000, state: down });
+  assert.equal(p.size, 1, 'started by the kick, and not up yet');
+  p = made(); endPromises(p, { now: 1000 + KEEP - 1 });
+  assert.equal(p.size, 1, 'a kick has no readings of its own: only the time counts');
+  endPromises(p, { now: 1000 + KEEP });
+  assert.equal(p.size, 0);
+  // A row a kick started after the readings reads stopped: promised, it is running and holds its slot.
+  const started = promisedView({}, new Map([[62, { job: jobOf(62, 'd'), take: 'd-exec-e1', queue: false, at: 1000 }]]));
+  assert.deepEqual([started['d-exec-e1'].active, execLoad(BUDGET, started, BUDGET_WARM)], [true, 1]);
+  // A pool row carries the repository it was promised for.
+  const pooled = promisedView({}, new Map([[63, { job: jobOf(63, 'a'), take: 'pool-e1', queue: true, at: 1000 }]]));
+  assert.equal(pooled['pool-e1'].claimed, 'askalf/a');
 });
 
 test('afterParks: with a review cap, the plan\'s count of held exec jobs grows with the total', () => {
@@ -873,6 +1184,34 @@ test('POOL_MAX: limitPool keeps the first pool rows in manifest order; 0 turns t
   assert.deepEqual(kickPlan(off, { 'ci-exec-e1': busy }, ciJob), { queue: false, start: null, take: null });
 });
 
+test('endEntries: an entry a row claimed is not written again while the row comes up, and is once it has another job, is down or claimed another', () => {
+  const rows = managedRows(`
+pool-e1 pool:askalf exec gha-exec /srv/gha/pool-e1 self-hosted,Linux,X64 ephemeral
+pool-e2 pool:askalf exec gha-exec /srv/gha/pool-e2 self-hosted,Linux,X64 ephemeral
+`);
+  const up = { active: true, busy: false, idleSince: null };
+  const dir = mkdtempSync(join(tmpdir(), 'pool-entries-'));
+  const file = (name) => join(dir, name);
+  syncQueue(dir, [ciJob], 1000);
+  const wrote = { at: 1000, ino: entryIno(dir, String(ciJob.id)) };
+  assert.equal(Number.isInteger(wrote.ino), true);
+  const kept = (state, now = 2000, entry = wrote, over = rows) => { const e = new Map([[ciJob.id, entry]]); endEntries(dir, e, over, (r) => state[r.name], { now }); return e.size === 1; };
+  assert.equal(kept({}), true, 'nobody claimed it');
+  assert.equal(kept({}, 1000 + KICK_KEEP_MS), false);
+  // The second row claims it, as the mint step does, while the claims are read: its own was read a moment ago.
+  const claiming = [rows[1], { ...rows[0], get name() { if (entryIno(dir, String(ciJob.id)) !== null) renameSync(file(String(ciJob.id)), file('.pool-e2')); return 'pool-e1'; } }];
+  assert.equal(kept({ 'pool-e2': up }, 2000, wrote, claiming), true, 'claimed between the two looks: it was in the queue');
+  assert.deepEqual(readdirSync(dir), ['.pool-e2']);
+  assert.equal(kept({ 'pool-e2': up }), true);
+  assert.equal(kept({ 'pool-e1': up, 'pool-e2': { ...up, busy: true } }), false, 'GitHub gave it a job, this one or another');
+  assert.equal(kept({ 'pool-e1': up, 'pool-e2': { ...up, active: false } }), false);
+  assert.equal(kept({ 'pool-e2': { ...up, busy: true } }, 2000, { at: 1000, ino: null }), true, 'claimed before its inode was read: who has it is not known');
+  // It claims another job's entry later: the first is nobody's.
+  syncQueue(dir, [{ ...ciJob, id: 555 }], 2000);
+  renameSync(file('555'), file('.pool-e2'));
+  assert.equal(kept({ 'pool-e2': up }), false);
+});
+
 test('syncQueue writes one entry per routed job by id, keeps them while routed, leaves claim files alone, and ages the rest out after 15 s', () => {
   const dir = mkdtempSync(join(tmpdir(), 'pool-queue-'));
   syncQueue(dir, [ciJob, { ...ciJob, id: 102 }, { id: 0, repo: 'askalf/ci', labels: [] }], Date.now());
@@ -883,6 +1222,11 @@ test('syncQueue writes one entry per routed job by id, keeps them while routed, 
   assert.deepEqual(readdirSync(dir).sort(), ['.pool-e1', '101', '102']);
   syncQueue(dir, [ciJob], Date.now() + 16000);
   assert.deepEqual(readdirSync(dir).sort(), ['.pool-e1', '101']);
+  // A kept id's entry stays past 15 s though the job is not routed, and one a row has claimed is not written again.
+  syncQueue(dir, [{ ...ciJob, id: 103 }], Date.now() + 16000, [101, 104]);
+  assert.deepEqual(readdirSync(dir).sort(), ['.pool-e1', '101', '103']);
+  syncQueue(dir, [], Date.now() + 16000, []);
+  assert.deepEqual(readdirSync(dir).sort(), ['.pool-e1']);
   assert.equal(claimOf(dir, 'pool-e1'), 'askalf/ci');
   assert.equal(claimOf(dir, 'pool-e2'), null);
   // The labels the row registered with, in lower case; none for no claim or a claim that names none.

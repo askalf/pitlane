@@ -39,7 +39,9 @@ every repository it manages:
 - a start that would pass the cap does not happen; the job stays queued and the next tick
   tries again. While jobs wait, a finished job ticks the dispatcher at once (webhook);
 - while jobs wait, an idle exec listener that no queued job can use, not warm and idle for
-  half a minute, is parked at once to make room instead of after `IDLE_MIN`;
+  10 s, is parked at once to make room instead of after `IDLE_MIN`. While there is one short of
+  that, or still starting, the dispatcher looks again every 5 s and does not wait for the poll. A
+  listener parked so starts again for its repository's next job, which takes 15 to 20 s;
 - an idle warm listener holds no slot until it takes a job. GitHub hands a job straight to
   a warm listener, so the warm exec rows can carry the count past the cap by at most their
   number;
@@ -153,6 +155,41 @@ start:
    promised, so the next kick does not count it again. A kick that looked only at the pool would see
    the same warm idle row on every kick of a burst and do nothing, and the burst's other jobs would wait
    for the listing, two starts per tick.
+
+   A tick replaces the readings the kicks decide on, and neither its listing nor its unit readings
+   show a job on its way to a row: the listing can miss a job announced while it was out, and the
+   row reads idle until its worker starts. So the row a kick gave a job is kept by job id (a
+   promise), and the tick and the kicks both read those readings with the promised rows counted as
+   holding their jobs: such a row is given to no other job and keeps its exec slot. A promise ends,
+   for the tick and the kicks alike,
+   - 15 s after the delivery. A later delivery of the same job does not renew it, decides nothing
+     while it lasts, and is decided afresh once it is over;
+   - when the job is seen with a runner, on that row or another: its `in_progress` or `completed`
+     delivery, or a tick's listing that shows it in progress;
+   - at a tick that reads the row busy, or down when the kick took it for an idle listener (it was
+     parked since the tick before, or parked itself), or whose manifest does not have it any more.
+   A warm row whose promise ends without the job holds no slot any more, and a start that waits on a cap
+   is looked at again then, not at the next poll. So it is when any job ends: a job a webhook
+   announced counts as waiting while it has no row, though no tick has planned it yet. The cap can have
+   been full, or another job can have taken the row promised to it. When a listing misses such a job
+   the dispatcher looks again after 5 s, until one shows it or 15 s have passed since the webhook. If
+   the repository's listing failed it waits for the poll, or for a job that ends. A cold row a kick started is a running listener and
+   keeps its slot until it is parked, promise or not. A webhook for a job a tick planned decides
+   nothing either: the tick gave the job its row and counted its slot. Nor does one for a job an
+   `in_progress` or `completed` delivery has named, until a tick whose listing begins 15 s after that
+   delivery or later. Until then no tick plans that job, which a listing read before it started still
+   shows queued, and the row that has it counts as busy until its `completed` delivery, though its
+   worker is not seen yet. A start that was planned before the delivery and waits for a park is made
+   all the same. A webhook sent again later still decides nothing either when the job's wait is on
+   record: for 24 h after its start, of which a restart keeps what the waits on file still show. If the promised job went to
+   another listener and nothing has said so yet, the row stays counted for the rest of the 15 s, which
+   can hold one start at a full exec cap. The cap limits starts: a job can still go to a warm row that
+   is listening at a full cap, and the count is over by each warm row that takes one so. The pool entry a webhook wrote stays
+   for 15 s, whatever becomes of the promise. In that time it is not written again while the row that
+   claimed it, which can be any row of the pool, comes up for the job. Once that row has a job, or is
+   down, a tick that routes the job to the pool writes the entry again, for the row that starts in its
+   place. The state file shows the unit readings, not
+   the promises; its `load` counts them.
 2. The mint step of a pool row claims the oldest entry (the lowest job id) by renaming it to `.<row>` (its claim
    file, which the dispatcher reads to know which repository the row serves; one rename, so two
    rows never take one entry), mints a JIT config for that repository with the job's labels, and

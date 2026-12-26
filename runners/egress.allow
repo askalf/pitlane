@@ -15,11 +15,13 @@ repo.yarnpkg.com
 # pip and uv.
 pypi.org
 files.pythonhosted.org
-# go modules and their checksums. A download the module proxy redirects (to a shared storage host,
-# not listed) fails: go's toolchain downloads always, and a module zip whenever the proxy redirects
-# it. So the runner's own Go must be the one a module asks for, and a module fetch can fail.
+# go modules and their checksums. The module proxy redirects a toolchain download, and a module zip
+# when it chooses to, to its bucket on storage.googleapis.com. That name serves every bucket of
+# Google Cloud Storage, not the module proxy's alone; it is listed all the same, the owner's
+# decision, because without it `go mod download` failed on such a module.
 proxy.golang.org
 sum.golang.org
+storage.googleapis.com
 # cargo.
 index.crates.io
 static.crates.io

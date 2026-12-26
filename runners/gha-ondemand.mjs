@@ -140,6 +140,8 @@ export function watchedRows(manifestText) {
 }
 
 /** Whether a row's labels cover every label a job asks for. */
+/** Whether two repository names are one: GitHub's spelling and the manifest's can differ in case. */
+const sameRepo = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 const covers = (row, job) => job.labels.every((l) => row.labels.includes(String(l).toLowerCase()));
 
 const isExec = (row) => row?.tier === 'exec';
@@ -181,8 +183,8 @@ const SOLO_LABEL = /-solo$/;
 const NO_POOL_LABEL = 'no-pool';
 const poolFor = (rows, job) => {
   if (job.labels.some((l) => SOLO_LABEL.test(String(l).toLowerCase()))) return [];
-  const plain = rows.some((r) => r.repo === job.repo && isExec(r) && covers(r, job) && !r.labels.some((l) => LANE_LABEL.test(l) || l === NO_POOL_LABEL));
-  return plain ? rows.filter((r) => isPool(r) && job.repo.startsWith(`${r.pool}/`)) : [];
+  const plain = rows.some((r) => sameRepo(r.repo, job.repo) && isExec(r) && covers(r, job) && !r.labels.some((l) => LANE_LABEL.test(l) || l === NO_POOL_LABEL));
+  return plain ? rows.filter((r) => isPool(r) && sameRepo(r.pool, job.repo.split('/')[0])) : [];
 };
 /**
  * The running idle listeners GitHub may hand one of `jobs` to at any moment: a row of the job's
@@ -198,14 +200,13 @@ const poolFor = (rows, job) => {
  */
 export function offeredRows(rows, state, jobs) {
   const out = new Set();
-  const same = (a, b) => typeof a === 'string' && a.toLowerCase() === b;
   for (const job of jobs) {
     const repo = String(job.repo).toLowerCase();
     const asked = job.labels.map((l) => String(l).toLowerCase());
     for (const r of rows) {
       const s = state[r.name];
       if (!s?.active || s.busy) continue;
-      const has = isPool(r) ? (same(s.claimed, repo) ? s.claimedLabels ?? [] : []) : (same(r.repo, repo) ? r.labels : []);
+      const has = isPool(r) ? (sameRepo(s.claimed, repo) ? s.claimedLabels ?? [] : []) : (sameRepo(r.repo, repo) ? r.labels : []);
       if (has.length && asked.every((l) => has.includes(l))) out.add(r.name);
     }
   }
@@ -235,8 +236,8 @@ export function recentKicks(kicks, now, keepMs = KICK_KEEP_MS) {
  * running (a job reached them, or one was announced for them); each still holds its slot. The slots
  * the other exec room parks freed first pay off the load that was above the cap before them
  * (`excess`), and what is left over is the plan's budget for `afterPark`, taken in the order planned.
- * There can be more parks than starts (two waiting jobs with one stopped row between them), so a
- * kept park costs a start only when the parks that went through do not cover it. A job whose start
+ * A kept park costs a start only when the parks that went through do not cover it: a kick can have
+ * started one of these rows itself meanwhile, in a slot one of them freed. A job whose start
  * is left is still queued, and the next tick plans it against what is running then.
  *
  * The parks take time (each asks GitHub twice), and a webhook kick can start a row of its own
@@ -279,22 +280,104 @@ export function afterParks(rows, decided, kept, { active = () => false, load = 0
 
 /**
  * The exec load the kick path counts from a tick's view (`state`, after the tick's starts): every
- * running exec row but an idle warm one, and the warm idle rows the plan gave a listed job
- * (`warmTook`). Those last hold a slot the unit readings do not show yet; without them a kick, or a
- * start that waited for a park, was given the slot a second time. Pure, exported for tests.
+ * running exec row but an idle warm one, unless the plan gave that one a listed job (`warmTook`, the
+ * names of those rows). They hold a slot the unit readings do not show yet; without them a kick, or a
+ * start that waited for a park, was given the slot a second time. A row is one slot, whether it is
+ * busy, promised, given a listed job or all of them. Pure, exported for tests.
  */
-export function execLoad(rows, state, warm, warmTook = 0) {
-  return rows.filter((r) => isExec(r) && state[r.name]?.active && (state[r.name]?.busy || !warm.includes(r.name))).length + warmTook;
+export function execLoad(rows, state, warm, warmTook = []) {
+  return rows.filter((r) => isExec(r) && state[r.name]?.active && (state[r.name]?.busy || !warm.includes(r.name) || warmTook.includes(r.name))).length;
+}
+
+/** The view with the row `name` started: running, with no job yet; a pool row started for a job carries its repository. */
+export function rowStarted(state, name, claimed = null) {
+  return { ...state, [name]: { ...state[name], active: true, busy: false, idleSince: null, ...(claimed ? { claimed } : {}) } };
 }
 
 /**
- * What a kick's decision (`fast`, kickPlan's answer, with the row it took) adds to that load: an
- * exec row holds a slot once it has a job, so a start counts, and so does a warm idle row taking the
- * job (idle, it was not counted). An idle row that is not warm was counted already.
+ * A kick's promise: the row its decision gave the job, kept by job id from the delivery until the
+ * job is seen to have a runner. The view a kick reads comes from a tick's listing and unit
+ * readings, and neither shows a job on its way: the listing can miss a job announced while it was
+ * out, and the row reads idle until its worker starts.
+ *
+ * `promises` maps a job id to { job, take, start, queue, at }: the row taken, whether the kick started
+ * it, whether it was routed to the pool, and when. A promise ends:
+ *  - `keepMs` after the delivery (`at`), the time a kick is kept (the dispatcher sets a timer for it, and
+ *    a kick and a tick look for themselves). A later delivery of the same job does not renew it;
+ *  - when the job is seen in progress, on that row or any other: at a tick (`running`: the ids a
+ *    listing shows in progress), or at the job's in_progress delivery or completed one;
+ *  - at a tick whose view (`state`, one entry for each managed row) shows its row busy, since it
+ *    has a job, this one or another, and is counted as it reads; or do not have the row at all, since
+ *    the manifest dropped it and the job is planned again; or show a row down that the kick took for an
+ *    idle listener. That one was parked after the tick the kick read, or parked itself, and nothing
+ *    starts it while it is promised. A row the kick started can read stopped a moment longer.
+ * Ends the ones that are over, in place. Exported for tests.
  */
-export const kickLoad = (row, fast, warm) => (row && isExec(row) && (fast.start || warm.includes(row.name)) ? 1 : 0);
+export function endPromises(promises, { now, state = null, running = new Set(), keepMs = KICK_KEEP_MS }) {
+  for (const [id, p] of promises) {
+    const row = state?.[p.take];
+    if (now - p.at >= keepMs || running.has(id) || (state && (!row || row.busy || (!row.active && !p.start)))) promises.delete(id);
+  }
+}
 
-/** A job that ended wakes the dispatcher when jobs wait on a cap: the slot it held is theirs. */
+/**
+ * A view with the row of each job a delivery says a runner has (`started`, job id to { at, runner })
+ * running and busy. The delivery can come before the row's worker is seen, and a view made from the
+ * unit readings alone would have the row idle and its slot free. The runner is the one GitHub picked,
+ * whichever row a kick or a tick had in mind. An ended job has no `runner` here, and one that is no
+ * row of the view changes nothing. Pure, exported for tests.
+ */
+export function runningView(state, started) {
+  let view = state;
+  for (const { runner } of started.values()) {
+    if (view[runner]) view = { ...view, [runner]: { ...view[runner], active: true, busy: true, idleSince: null } };
+  }
+  return view;
+}
+
+/**
+ * A view with each promised row running and busy (`promised`). A tick plans on its unit readings
+ * seen this way: such a row is given to no other job and holds its slot. The readings themselves
+ * are not changed: the state file shows what the units read. Pure, exported for tests.
+ */
+export function promisedView(state, promises) {
+  let view = state;
+  for (const p of promises.values()) view = promised(view, { take: p.take, queue: p.queue }, p.job.repo);
+  return view;
+}
+
+/**
+ * The kick path's view as it is now: what the last tick left (`last`: its rows, its readings after
+ * its starts and the kicks' (`state`), and `warmTook`, as execLoad takes it) with the jobs that have
+ * started (runningView) and the promises on it, and the exec and review slots in use in it. It is
+ * worked out each time it is read, so a promise that ends leaves the view at once, and what a delivery
+ * said outlasts a tick that read the units too early to see it. Pure, exported for tests.
+ */
+export function kickView(last, promises, warm, started = new Map()) {
+  const state = promisedView(runningView(last.state, started), promises);
+  return { state, load: execLoad(last.rows, state, warm, last.warmTook), redlineLoad: last.rows.filter((r) => isRedline(r) && state[r.name]?.active).length };
+}
+
+/**
+ * One kick against the kick path's view (`last` as kickView takes it, with `listed`, the ids of the
+ * jobs the tick planned or its listing showed in progress). Null when the job is decided already: the
+ * tick gave it its row and counted its slot, an earlier delivery of it holds a promise, or a delivery
+ * said a runner has it (`started`): one job takes one row and one slot. Otherwise kickPlan's answer (`fast`), the row it took
+ * (`row`), and the state to keep (`state`): a row it starts is running from here on, whatever
+ * becomes of the promise. Pure, exported for tests.
+ */
+export function kickStep(last, job, { execCap = 0, redlineCap = 0, warm = [], promises = new Map(), started = new Map() } = {}) {
+  if (last.listed?.has(job.id) || promises.has(job.id) || started.has(job.id)) return null;
+  const view = kickView(last, promises, warm, started);
+  const fast = kickPlan(last.rows, view.state, job, { execCap, load: view.load, redlineCap, redlineLoad: view.redlineLoad });
+  return {
+    fast,
+    row: last.rows.find((r) => r.name === fast.take) ?? null,
+    state: fast.start ? rowStarted(last.state, fast.start, fast.queue ? job.repo : null) : last.state,
+  };
+}
+
+/** A job that ended, or a promise that did, wakes the dispatcher when jobs wait on a cap: the slot it held is theirs. */
 export const wakesOnEnd = (held) => held > 0;
 
 /** The rows with only the first `max` pool rows (manifest order) kept: the roll-in knob (POOL_MAX); null keeps all, 0 turns the pool off. */
@@ -323,13 +406,15 @@ export function limitPool(rows, max) {
  * the parks, one for each slot the parks did free (`afterParks`): a start made before its park, as
  * all were, put the host one over the exec cap whenever the park left its listener running.
  * `excess` is the exec load above the cap before those parks, which they pay off before any start.
- * `warmTook` counts the warm idle exec rows given a listed job: each holds a slot from now, which
+ * `warmTook` names the warm idle exec rows given a listed job: each holds a slot from now, which
  * the unit readings do not show until the job has reached it (`execLoad`).
  *
  * With `execCap` above 0, no start takes the exec-tier rows holding a slot (running with a job, or
  * running idle and not warm) past execCap. A job that would need one more waits (counted in `held`).
  * While jobs wait, an idle exec listener no queued job can use, not warm and idle for pressureIdleMs,
- * is parked at once to make room (also listed in `room`). An idle warm listener holds no slot until
+ * is parked at once to make room (also listed in `room`). When a job still waits and such a listener is
+ * short of that time, or starting, `soon` asks the host for another tick in a few seconds: with no job
+ * ending meanwhile the next would be the poll, long after the slot could be free. An idle warm listener holds no slot until
  * it takes a job, so the warm exec rows can carry the count past the cap by at most their number.
  * `redlineCap` is a target kept each tick, not a hard ceiling: GitHub gives an idle listener a job on its own, between
  * ticks. Review rows are started only below it, so they stay at or under it in steady state; idle review listeners
@@ -350,7 +435,9 @@ export function limitPool(rows, max) {
  * are never warm. Pure, exported for tests.
  */
 export const POOL_IDLE_MS = 45000;
-export function plan(rows, state, queued, { now, idleMs, warm: warmAsked = [], hold = [], execCap = 0, redlineCap = 0, pressureIdleMs = 30000, poolIdleMs = POOL_IDLE_MS, expected = [] }) {
+/** How long an idle exec listener no waiting job can use keeps its slot while jobs wait on the exec cap. */
+export const PRESSURE_IDLE_MS = 10000;
+export function plan(rows, state, queued, { now, idleMs, warm: warmAsked = [], hold = [], execCap = 0, redlineCap = 0, pressureIdleMs = PRESSURE_IDLE_MS, poolIdleMs = POOL_IDLE_MS, expected = [] }) {
   const offered = offeredRows(rows, state, [...queued, ...expected]);
   const start = [];
   const park = [];
@@ -360,8 +447,9 @@ export function plan(rows, state, queued, { now, idleMs, warm: warmAsked = [], h
   const afterPark = [];
   const freed = { exec: 0, redline: 0 };
   let excess = 0;
-  // The warm idle exec rows counted as taking a listed job: slot holders the units do not show yet (`warmTook`).
-  let warmTook = 0;
+  let soon = false;
+  // The warm idle exec rows given a listed job, by name: slot holders the units do not show yet (`warmTook`).
+  const warmTook = [];
   const byName = new Map(rows.map((r) => [r.name, r]));
   // A Redline row is never warm: a warm idle listener is not counted as holding a slot, which would let
   // the cap be passed by the warm rows, so the name is ignored and the row parks like any other when idle.
@@ -409,7 +497,7 @@ export function plan(rows, state, queued, { now, idleMs, warm: warmAsked = [], h
       if (isRedline(idle)) busyRedline += 1;
       if (capClass(idle) && warm.includes(idle.name)) {
         loads[capClass(idle)] += 1;
-        if (capClass(idle) === 'exec') warmTook += 1;
+        if (capClass(idle) === 'exec') warmTook.push(idle.name);
       }
       continue;
     }
@@ -419,7 +507,7 @@ export function plan(rows, state, queued, { now, idleMs, warm: warmAsked = [], h
       const pool = poolFor(rows, job);
       if (!pool.length) continue;
       queue.push(job);
-      const ready = pool.find((r) => free.has(r.name) && (!state[r.name]?.claimed || state[r.name].claimed === job.repo));
+      const ready = pool.find((r) => free.has(r.name) && (!state[r.name]?.claimed || sameRepo(state[r.name].claimed, job.repo)));
       if (ready) {
         free.delete(ready.name);
         continue;
@@ -443,19 +531,32 @@ export function plan(rows, state, queued, { now, idleMs, warm: warmAsked = [], h
     // then the excess is parked whether or not a review waits (waiting is zero, left is negative), and a waiting review
     // needs it parked as well as its own slot; the exec count has always been clamped at zero.
     const left = cls === 'redline' ? caps[cls] - loads[cls] : Math.max(0, caps[cls] - loads[cls]);
-    const short = waiting.filter((w) => w.cls === cls).length - left;
+    // An exec slot is made for a start, not for a job: two jobs can wait for one stopped row, taken here as the starts
+    // below take them, and a listener parked for the second would free a slot nothing uses.
+    let asked = waiting.filter((w) => w.cls === cls).length;
+    if (cls === 'exec') {
+      const taken = new Set();
+      for (const w of waiting) if (w.cls === cls) taken.add(firstStopped(w.candidates.filter((r) => !taken.has(r.name)))?.name);
+      taken.delete(undefined);
+      asked = taken.size;
+    }
+    const short = asked - left;
     if (short <= 0) continue;
     // Exec listeners above the cap already (a warm row took a job, the cap was lowered): the first parks
-    // only bring the load back to the cap and pay for no start (`excess`).
+    // only bring the load back to the cap and pay for no start (`excess`), so there is one more to park for each.
     if (cls === 'exec') excess = Math.max(0, loads[cls] - caps[cls]);
+    const wanted = cls === 'exec' ? short + excess : short;
     // An idle review listener is parked as soon as a review waits on the cap: it is registered with GitHub, which
     // would give it the job; an idle exec listener gets pressureIdleMs first, as it always has, and is left
     // alone while a waiting job may be handed to it (offered). The review cap keeps its park: it is there to
     // stop GitHub giving a review to a listener above the cap.
-    const spare = [...free]
-      .filter((name) => capClass(byName.get(name)) === cls && !warm.includes(name) && !hold.includes(name) && (cls === 'redline' || !offered.has(name)) && idleFor(name) >= (cls === 'redline' ? 0 : pressureIdleMs))
+    const unused = [...free].filter((name) => capClass(byName.get(name)) === cls && !warm.includes(name) && !hold.includes(name) && (cls === 'redline' || !offered.has(name)));
+    const spare = unused
+      .filter((name) => idleFor(name) >= (cls === 'redline' ? 0 : pressureIdleMs))
       .sort((a, b) => idleFor(b) - idleFor(a))
-      .slice(0, short);
+      .slice(0, wanted);
+    // -1 is a listener not up yet; one parked in a dry run has been idle since Infinity, and is not waited for.
+    if (cls === 'exec' && spare.length < wanted) soon = unused.some((name) => !spare.includes(name) && idleFor(name) >= -1);
     for (const name of spare) {
       free.delete(name);
       park.push(name);
@@ -498,8 +599,8 @@ export function plan(rows, state, queued, { now, idleMs, warm: warmAsked = [], h
   }
   // heldBy only says anything with a redline cap; without one the answer has the shape it always had.
   // afterPark is there only when a start waits on a park, excess only when those parks have a load above the cap to pay off
-  // first, warmTook only when a warm exec row was given a listed job.
-  return { start, park, room, held, ...(redlineCap > 0 ? { heldBy } : {}), queue, ...(afterPark.length ? { afterPark } : {}), ...(afterPark.length && excess ? { excess } : {}), ...(warmTook ? { warmTook } : {}) };
+  // first, warmTook only when a warm exec row was given a listed job, soon only when a slot is about to be free.
+  return { start, park, room, held, ...(redlineCap > 0 ? { heldBy } : {}), queue, ...(afterPark.length ? { afterPark } : {}), ...(afterPark.length && excess ? { excess } : {}), ...(warmTook.length ? { warmTook } : {}), ...(soon ? { soon } : {}) };
 }
 
 /**
@@ -527,7 +628,7 @@ export function kickPlan(rows, state, job, { execCap = 0, load = 0, redlineCap =
     const c = capClass(r);
     return c === 'exec' ? execCap > 0 && load >= execCap : c === 'redline' ? redlineCap > 0 && redlineLoad >= redlineCap : false;
   };
-  const fits = rows.filter((r) => r.repo === job.repo && covers(r, job));
+  const fits = rows.filter((r) => sameRepo(r.repo, job.repo) && covers(r, job));
   // As in plan: an idle review listener takes a review only while fewer than redlineCap review rows have a job.
   const busyRedline = rows.filter((r) => isRedline(r) && state[r.name]?.active && state[r.name]?.busy).length;
   const mine = fits.find((r) => idle(r) && !(isRedline(r) && redlineCap > 0 && busyRedline >= redlineCap));
@@ -536,7 +637,7 @@ export function kickPlan(rows, state, job, { execCap = 0, load = 0, redlineCap =
   if (own) return capped(own) ? { queue: false, start: null, take: null } : { queue: false, start: own.name, take: own.name };
   const pool = poolFor(rows, job);
   if (!pool.length) return { queue: false, start: null, take: null };
-  const ready = pool.find((r) => idle(r) && (!state[r.name]?.claimed || state[r.name].claimed === job.repo));
+  const ready = pool.find((r) => idle(r) && (!state[r.name]?.claimed || sameRepo(state[r.name].claimed, job.repo)));
   if (ready) return { queue: true, start: null, take: ready.name };
   const off = stopped(pool);
   if (!off || capped(off)) return { queue: true, start: null, take: null };
@@ -558,11 +659,12 @@ export function promised(state, fast, repo) {
  * "repo:<owner>/<name> <labels>" for the mint step to claim (it renames the entry to .<row>, its
  * claim file, which `claimOf` reads). An entry for a job this tick did not route (taken, done,
  * cancelled, or given to a row of its own) is removed once it is 15 s old: a kick writes an entry
- * before the listing confirms the job, and a listing can lag a delivery by a few seconds.
+ * before the listing confirms the job, and a listing can lag a delivery by a few seconds. An entry
+ * whose id is in `kept` stays as it is, and is not written when it is not there: a row claimed it.
  * Exported for tests.
  */
-export function syncQueue(dir, routed, now = Date.now()) {
-  const keep = new Set();
+export function syncQueue(dir, routed, now = Date.now(), kept = []) {
+  const keep = new Set([...kept].map(String));
   for (const job of routed) {
     if (!Number.isInteger(job.id) || job.id <= 0) continue;
     keep.add(String(job.id));
@@ -575,6 +677,37 @@ export function syncQueue(dir, routed, now = Date.now()) {
     try {
       if (now - statSync(join(dir, f)).mtimeMs > 15000) rmSync(join(dir, f), { force: true });
     } catch { /* claimed meanwhile */ }
+  }
+}
+
+/** The inode of a file in the pool queue, or null when it is not there. A claim renames an entry, which keeps it. */
+export function entryIno(dir, name) {
+  try { return statSync(join(dir, name)).ino; } catch { return null; }
+}
+
+/**
+ * Drops from `entered` (job id to { at, ino }: the entries the kicks wrote, when, and the inode) those
+ * the pool queue may write again, should the plan route their jobs there. One that is still in the
+ * queue has no need of it, and one a row claimed is not to be written while that row comes up for the
+ * job, or a second row would register for it. Once the row has a job (GitHub can have given it another)
+ * or is down, or has claimed another entry, the job needs an entry for the row that starts in its place.
+ *
+ * Rows claim while this looks. The queue is read before the claims, so an entry claimed in between
+ * was seen in the queue. `status(row)` reads the row's unit, { active, busy }, and is asked after the
+ * claims: a row claims only once its last job's worker is gone, so a worker seen then is of a job it
+ * took after the claim. A listing, or a reading from before, can still show the last job.
+ *
+ * An entry whose inode was not read, claimed as it was written, is left alone; and none is kept past
+ * `keepMs`. Exported for tests.
+ */
+export function endEntries(dir, entered, rows, status, { now, keepMs = KICK_KEEP_MS }) {
+  const queued = new Set([...entered].filter(([id, { ino }]) => entryIno(dir, String(id)) === ino).map(([id]) => id));
+  const claims = new Map(rows.filter(isPool).map((r) => [entryIno(dir, `.${r.name}`), r]));
+  for (const [id, { at, ino }] of entered) {
+    const holder = ino !== null && !queued.has(id) && claims.get(ino);
+    const unit = holder && status(holder);
+    const stays = ino === null || queued.has(id) || (unit && unit.active && !unit.busy);
+    if (now - at >= keepMs || !stays) entered.delete(id);
   }
 }
 
@@ -1340,10 +1473,26 @@ async function main() {
   const waker = makeWaker();
   // While jobs wait on the exec cap, a finished job is when a slot frees: tick then, not at the poll.
   let held = 0;
-  // The last tick's view, for the kick path: rows, their state, and the exec slots in use after its starts.
-  let last = { rows: [], state: {}, load: 0, redlineLoad: 0 };
+  // The tick asked for in a few seconds, when a slot is about to be free.
+  let lookAgain;
+  // What the last tick left for the kick path (kickView): its rows, their readings after its starts and the
+  // kicks' since, the jobs its listing showed, and the ids of the jobs with an entry in the pool queue (`pooled`).
+  let last = { rows: [], state: {}, warmTook: [], listed: new Set(), pooled: new Set() };
   // The jobs webhooks announced lately (recentKicks): a tick's listing may not show one yet.
   const kicks = new Map();
+  // The rows the kicks promised to jobs that have no runner yet, by job id (endPromises).
+  const promises = new Map();
+  // The pool entries the kicks wrote, by job id: when, and the file's inode (endEntries).
+  const entered = new Map();
+  // The jobs an in_progress or completed delivery named, by id: when it came, and the runner that has the job, null
+  // once it has ended. They have had their runner, whatever a listing that lags or a queued delivery that comes late
+  // says. Kept until the first tick whose listing begins KICK_KEEP_MS after or later: that one shows them as they are.
+  const jobsStarted = new Map();
+  // The jobs a kick decided on that no tick has planned and no runner has, by id: its repository and when it came. One
+  // with no promise waits for a row, because a cap was full or another job took the row promised to it, and until a
+  // tick plans it nothing else counts it. Kept until then, or until a listing of its repository that begins
+  // KICK_KEEP_MS after the delivery does not show it.
+  const announced = new Map();
   // The last hour's starts, parks, kicks and failures, for dispatcher.json; and the last document
   // written, so a tick that fails still leaves the rows of the one before it, marked with the error.
   let events = [];
@@ -1476,39 +1625,81 @@ async function main() {
     heldBefore = held;
   }, JOB_WATCH_MS);
   if (HOOK_SECRET) {
+    // A job or a promise that ends can leave its slot to a job that waits: one a tick counted (`held`), or one
+    // announced since that has no row. Look again now, not at the next poll.
+    const slotFreed = () => { if (wakesOnEnd(held) || [...announced.keys()].some((id) => !promises.has(id))) waker.kick(); };
     // A kick names its job: the row that takes it is decided now, from the last tick's view and the
     // kicks since (kickPlan), and a stopped one starts now, so no job of a burst waits the listing.
-    // A delivery GitHub sends again counts once until the next tick.
     const onKick = (job) => {
-      if (job) kicks.set(job.id, { job, at: Date.now() });
-      if (job && !(last.kicked ??= new Set()).has(job.id)) {
-        last.kicked.add(job.id);
-        note({ kind: 'kick', repo: job.repo, job: job.id });
-        const fast = kickPlan(last.rows, last.state, job, { execCap: EXEC_CAP, load: last.load, redlineCap: REDLINE_CAP, redlineLoad: last.redlineLoad });
-        if (fast.queue) {
-          (last.pending ??= {})[job.id] = job;
-          syncQueue(POOL_QUEUE, Object.values(last.pending));
+      const at = Date.now();
+      if (job) note({ kind: 'kick', repo: job.repo, job: job.id });
+      // A job whose wait is on record has had its runner, however late this delivery comes.
+      if (job && !recorder.ran(job.id)) {
+        kicks.set(job.id, { job, at });
+        endPromises(promises, { now: at });
+        // Null for a job that is decided already: a tick planned it, an earlier delivery of it holds a promise, or
+        // a runner has it (kickStep).
+        const step = kickStep(last, job, { execCap: EXEC_CAP, redlineCap: REDLINE_CAP, warm: WARM, promises, started: jobsStarted });
+        if (step) {
+          const { fast, row } = step;
+          // Not one no row here can take, whatever slot is free: a pool takes only what an exec row of its repository could.
+          const own = last.rows.find((r) => sameRepo(r.repo, job.repo) && covers(r, job));
+          if (own) announced.set(job.id, { repo: own.repo, at });
+          if (fast.queue) {
+            // A job that had its entry already is not given another: a row may have claimed it.
+            // The entry names the repository as the manifest does: the mint step holds it to its pool's owner by that name.
+            syncQueue(POOL_QUEUE, last.pooled.has(job.id) ? [] : [{ ...job, repo: own.repo }], at, last.pooled);
+            if (!last.pooled.has(job.id)) entered.set(job.id, { at, ino: entryIno(POOL_QUEUE, String(job.id)) });
+            last.pooled.add(job.id);
+          }
+          if (fast.start) {
+            const whose = fast.queue ? 'pool' : 'its own row';
+            log(`start ${row.unit}: a queued job in ${job.repo} kicked (${whose}, before the listing)`);
+            note({ kind: 'start', row: fast.start, unit: row.unit, repo: job.repo, why: `kicked: a queued job, ${whose}, before the listing` });
+            if (MODE === 'on') startUnit(row.unit);
+          }
+          last.state = step.state;
+          // The row is promised to the job until it is seen to have a runner, KICK_KEEP_MS after the delivery at most
+          // (endPromises). The start above can take a while, and that time is the promise's too.
+          if (fast.take) {
+            const promise = { job, take: fast.take, start: Boolean(fast.start), queue: fast.queue, at };
+            promises.set(job.id, promise);
+            setTimeout(() => {
+              if (promises.get(job.id) !== promise) return;
+              promises.delete(job.id);
+              slotFreed();
+            }, at + KICK_KEEP_MS - Date.now()).unref();
+          }
         }
-        const row = fast.take ? last.rows.find((r) => r.name === fast.take) : null;
-        if (fast.start) {
-          const whose = fast.queue ? 'pool' : 'its own row';
-          log(`start ${row.unit}: a queued job in ${job.repo} kicked (${whose}, before the listing)`);
-          note({ kind: 'start', row: fast.start, unit: row.unit, repo: job.repo, why: `kicked: a queued job, ${whose}, before the listing` });
-          if (MODE === 'on') startUnit(row.unit);
-        }
-        // An exec row holds a slot once it has a job: a start, or a warm idle row taking one.
-        last.load += kickLoad(row, fast, WARM);
-        // An idle Redline listener already holds its slot (every running review row does); a start adds one.
-        if (row && isRedline(row) && fast.start) last.redlineLoad += 1;
-        last.state = promised(last.state, fast, job.repo);
       }
       waker.kick();
     };
-    await kickServer({ secret: HOOK_SECRET, port: HOOK_PORT, onKick: delivered(onKick), onJob: delivered((t) => recorder.record(t)), onOutcome: delivered(onOutcome), log });
+    // A job a runner has started, or that has ended, has its runner: the promise a kick made for it is over.
+    const onJob = (t) => {
+      // Not when its end came first.
+      if (!jobsStarted.has(t.id)) jobsStarted.set(t.id, { at: Date.now(), runner: t.runner });
+      announced.delete(t.id);
+      const promise = promises.get(t.id);
+      promises.delete(t.id);
+      // GitHub picks the listener: the promised row went without the job when another has it.
+      if (promise && promise.take !== t.runner) slotFreed();
+      recorder.record(t);
+    };
+    // The end of a job can be the first that is heard of its start.
+    const onEnded = (e) => {
+      jobsStarted.set(e.id, { at: Date.now(), runner: null });
+      announced.delete(e.id);
+      promises.delete(e.id);
+      slotFreed();
+      onOutcome(e);
+    };
+    await kickServer({ secret: HOOK_SECRET, port: HOOK_PORT, onKick: delivered(onKick), onJob: delivered(onJob), onOutcome: delivered(onEnded), log });
     log(`webhook on 127.0.0.1:${HOOK_PORT}/pitlane`);
   }
   for (;;) {
     waker.markStart();
+    // This is the look the last tick asked for, if it asked for one: whether there is another is for this one to say.
+    clearTimeout(lookAgain);
     beat();
     try {
       const manifest = readFileSync(MANIFEST, 'utf8');
@@ -1523,7 +1714,14 @@ async function main() {
       if (missing.length) throw new Error(`no App token and no GITHUB_TOKEN in ${TOKEN_ENV} for ${missing.join(', ')}`);
       // Four at once: one repository's answer no longer waits on all the others', and the token's
       // rate floor is still checked before every request.
-      const { queued, taken, failed, floor } = await collectJobs(repos, (repo) => repoJobs(repo, toks.get(repo.split('/')[0]).tok, recordListed), { concurrency: 4 });
+      // The ids of the jobs the listing shows in progress: each has its runner, whatever a kick promised it (endPromises).
+      const running = new Set();
+      const onListed = (started) => {
+        for (const t of started) if (t.id !== null) running.add(t.id);
+        recordListed(started);
+      };
+      const listedFrom = Date.now();
+      const { queued, taken, failed, floor } = await collectJobs(repos, (repo) => repoJobs(repo, toks.get(repo.split('/')[0]).tok, onListed), { concurrency: 4 });
       for (const j of unseen.settle(isCovered)) log(`gave up on the job ${j.row} took under registration ${j.reg} in ${j.repo}: it was not recorded in ${RECORD_KEEP_MS / 3600000} h`);
       if (floor) {
         log(`${floor.message} (${failed.size} of ${repos.length} repositories not listed)`);
@@ -1550,8 +1748,23 @@ async function main() {
         state[r.name] = { ...s, idleSince: since, claimed: r.pool ? claimOf(POOL_QUEUE, r.name) : null, claimedLabels: r.pool ? claimLabels(POOL_QUEUE, r.name) : null, held: heldNow.has(r.unit) };
       }
       for (const f of clearedMarks(readdirSync(PARK_DIR), rows, state)) rmSync(join(PARK_DIR, f), { force: true });
-      const decided = plan(rows, state, queued, { now, idleMs: IDLE_MIN * 60000, warm: WARM, hold, execCap: EXEC_CAP, redlineCap: REDLINE_CAP, expected: recentKicks(kicks, now) });
-      const { start, park, room, queue } = decided;
+      // The plan reads the readings with what the deliveries said on them. A row that has a job by its in_progress
+      // delivery is busy, though its worker is not seen yet (runningView). A row promised to a job that has no runner
+      // yet is given to no other job and holds its slot (promisedView). Neither job is planned, should the listing
+      // show it queued. `state` stays the readings, for the parks and the state file.
+      for (const [id, s] of jobsStarted) if (listedFrom - s.at >= KICK_KEEP_MS) jobsStarted.delete(id);
+      const seen = runningView(state, jobsStarted);
+      endPromises(promises, { now, state: seen, running });
+      const toPlan = queued.filter((j) => !promises.has(j.id) && !jobsStarted.has(j.id));
+      for (const j of toPlan) announced.delete(j.id);
+      const listedIds = new Set(queued.map((j) => j.id));
+      for (const [id, a] of announced) {
+        if (running.has(id) || !repos.includes(a.repo) || (listedFrom - a.at >= KICK_KEEP_MS && !listedIds.has(id) && !failed.has(a.repo))) announced.delete(id);
+      }
+      const decided = plan(rows, promisedView(seen, promises), toPlan, { now, idleMs: IDLE_MIN * 60000, warm: WARM, hold, execCap: EXEC_CAP, redlineCap: REDLINE_CAP, expected: recentKicks(kicks, now) });
+      const { start, park, room } = decided;
+      // The listed jobs that wait for the pool: the plan's, and those a kick routed there, which the plan was not given.
+      const queue = [...decided.queue, ...queued.filter((j) => promises.get(j.id)?.queue)];
       held = decided.held;
       const rowsByName = Object.fromEntries(rows.map((r) => [r.name, r]));
       const heldExec = decided.heldBy ? decided.heldBy.exec : held;
@@ -1569,8 +1782,11 @@ async function main() {
         note({ kind: 'held', n: heldRedline, why: `redline cap ${REDLINE_CAP}` });
       }
       const byName = Object.fromEntries(rows.map((r) => [r.name, r]));
-      // The pool's entries: the jobs routed to it this tick stay or are written; the rest age out.
-      if (rows.some(isPool)) syncQueue(POOL_QUEUE, queue, now);
+      // The pool's entries: the jobs the plan routed to it stay or are written, and the rest age out. One a kick wrote
+      // stays for KICK_KEEP_MS, listed or not, and is not written again in that time while a row that claimed it, any
+      // row of the pool, comes up for the job (endEntries). Whatever became of the promise says nothing of that.
+      endEntries(POOL_QUEUE, entered, rows, (r) => unitState(r.unit), { now });
+      if (rows.some(isPool)) syncQueue(POOL_QUEUE, decided.queue.filter((j) => !entered.has(j.id)), now, entered.keys());
       const begin = (name) => {
         const r = byName[name];
         const why = r.pool ? `${queue.length} queued job(s) of ${r.pool}'s repositories wait for the pool` : `a queued job in ${r.repo} needs it`;
@@ -1582,9 +1798,10 @@ async function main() {
       const late = new Set(decided.afterPark ?? []);
       const early = start.filter((n) => !late.has(n));
       for (const name of early) begin(name);
-      // What the kick path reads until the next tick: the view after this tick's starts.
-      for (const name of early) state[name] = { ...state[name], active: true, busy: false, idleSince: null };
-      last = { rows, state, load: execLoad(rows, state, WARM, decided.warmTook ?? 0), redlineLoad: rows.filter((r) => isRedline(r) && state[r.name]?.active).length, pending: Object.fromEntries(queue.map((j) => [j.id, j])) };
+      // What the kick path reads until the next tick (kickView): the readings after this tick's starts, with the ids of
+      // the jobs its listing showed in progress or that it planned, which a later delivery of the same job does not decide
+      // again (kickStep). A listed job with a promise was not planned: a delivery after the promise is over decides it.
+      last = { rows, state: early.reduce((view, name) => rowStarted(view, name), state), warmTook: decided.warmTook ?? [], listed: new Set([...toPlan.map((j) => j.id), ...running]), pooled: new Set([...decided.queue.map((j) => j.id), ...entered.keys()]) };
       // The rows a park left running: a job reached them first.
       const kept = new Set();
       // A job announced lately that this listener could be handed. A review listener parked for the cap is
@@ -1646,12 +1863,12 @@ async function main() {
       }
       // The starts that waited for a room park (afterParks): one for each exec slot the parks freed past the cap,
       // while the cap still has room beside what the kicks started meanwhile.
-      // `last.load` is the kick path's count: this tick's rows and early starts, and each start a kick has made since.
-      const after = afterParks(rows, decided, kept, { active: (name) => Boolean(last.state[name]?.active), load: last.load, cap: EXEC_CAP });
+      // The load is the kick path's count: this tick's rows and early starts, and what the kicks have started or promised since.
+      const beside = kickView(last, promises, WARM, jobsStarted);
+      const after = afterParks(rows, decided, kept, { active: (name) => Boolean(beside.state[name]?.active), load: beside.load, cap: EXEC_CAP });
       for (const name of after.begin) {
         begin(name);
-        last.state = { ...last.state, [name]: { ...last.state[name], active: true, busy: false, idleSince: null } };
-        if (!WARM.includes(name)) last.load += 1;
+        last.state = rowStarted(last.state, name);
       }
       for (const name of after.waits) {
         log(`start of ${byName[name].unit} left for the next tick: the exec cap has no room for it after the parks`);
@@ -1661,13 +1878,19 @@ async function main() {
       // slot): counted, so a job that ends wakes the dispatcher for them (wakesOnEnd), and looked at again soon.
       const done = after.done;
       held = done.held;
-      if (after.waits.length) setTimeout(() => waker.kick(), 5000).unref?.();
+      // So is a job an idle listener keeps a slot from for a few seconds more (plan: soon).
+      // And a job announced that has no row and that this listing missed: it was turned away, or lost its row to
+      // another job. A listing in the next seconds shows it, or it is dropped (announced). One of a repository that
+      // did not answer waits for the poll: an outage is no reason to ask more often.
+      const missed = [...announced].some(([id, a]) => !promises.has(id) && !failed.has(a.repo));
+      if (after.waits.length || decided.soon || missed) lookAgain = setTimeout(() => waker.kick(), 5000).unref();
       asking = { working, toks: askable(repos, failed, toks) };
       askEnded();
       seek();
       const github = { left: Number.isFinite(rateLeft) ? rateLeft : null, resetAt: rateReset || null, floor: rateFloor, tokens: sources, failed: [...failed.keys()] };
       const watched = watchedRows(manifest).map((r) => ({ ...r, ...unitState(r.unit), held: heldNow.has(r.unit) }));
-      lastDoc = stateDoc({ now, mode: MODE, rows, state, marks: readdirSync(PARK_DIR), hold, queued, decided: done, knobs, load: last.load, redlineLoad: last.redlineLoad, github, events, deploy: readDeploy(startedAt), watched });
+      const { load, redlineLoad } = kickView(last, promises, WARM, jobsStarted);
+      lastDoc = stateDoc({ now, mode: MODE, rows, state, marks: readdirSync(PARK_DIR), hold, queued, decided: { ...done, queue }, knobs, load, redlineLoad, github, events, deploy: readDeploy(startedAt), watched });
       writeState(STATE, lastDoc, READ_GID);
     } catch (err) {
       const why = String(err?.message ?? err);
