@@ -70,6 +70,9 @@ log() { printf 'gha-ephemeral-mint[%s]: %s\n' "$NAME" "$*"; }
 fail() { log "$*"; sleep 30; exit 255; }   # the unit fails and restarts; the sleep keeps a bad token from spinning
 # How long to wait for GitHub to release a busy registration of this name (see step 2).
 BUSY_WAIT_SECS="${BUSY_WAIT_SECS:-360}"
+# When a start that waits for a spent token's hour to start over gives up (limit_wait), in seconds from its
+# own start, so what it waited for before counts too; under the unit's TimeoutStartSec.
+LIMIT_WAIT_SECS="${LIMIT_WAIT_SECS:-420}"
 
 row=$(awk -v n="$NAME" '!/^[[:space:]]*(#|$)/ && $1==n && $7=="ephemeral" { print; exit }' "$MANIFEST")
 [ -n "$row" ] || fail "no ephemeral row named $NAME in $MANIFEST"
@@ -183,8 +186,7 @@ case "$dir" in "$POOL_ROOT"/*) ;; *) fail "instance dir $dir is not under $POOL_
 # The run step finds .row by name, at $POOL_ROOT/<name>, which is the unit's WorkingDirectory.
 [ "$dir" = "$POOL_ROOT/$NAME" ] || fail "instance dir $dir is not $POOL_ROOT/$NAME"
 id "$user" >/dev/null 2>&1 || fail "user $user does not exist (run gha-runners-apply.sh bootstrap)"
-ver=$(awk '!/^[[:space:]]*(#|$)/ { print $1; exit }' "$VERSION_FILE")
-[ -x "$INSTALL_ROOT/$ver/bin/Runner.Listener" ] || fail "pinned runner $ver not installed (run gha-runners-apply.sh bootstrap)"
+pin=$(awk '!/^[[:space:]]*(#|$)/ { print $1; exit }' "$VERSION_FILE")
 
 # The previous job's runner timing, kept before the reset below removes _diag with everything else.
 # The runner's worker log is the only record of where a job's time went between its last step and
@@ -311,7 +313,20 @@ rm -f -- "$dir/run-helper.sh"
 # .pinned is "<version> <layout>": "copy" written here, "link" by gha-runners-apply.sh layout.
 # Only the version decides whether to lay out again: this step cannot make the links (see the
 # header), so replacing a link layout with a copy would undo the host-side one every cycle.
+# A host deploy writes a new pin before gha-runners-apply.sh upgrade installs that version. Until then the row
+# goes on with the version it has, if that is still installed: failing here stopped every row at once. The
+# marker is read once, for this and for the test below: on that path the two are the same version, so the
+# layout stays as it is, the new one too if an upgrade has just put it there.
+row_version() {  # row_version <pinned> <the row's own>: the version this cycle runs; 1 when neither is installed
+  local v
+  for v in "$1" "$2"; do
+    [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ -x "$INSTALL_ROOT/$v/bin/Runner.Listener" ] && { printf '%s\n' "$v"; return 0; }
+  done
+  return 1
+}
 pinned_ver=$(awk '{ print $1; exit }' "$dir/.pinned" 2>/dev/null || true)   # no file: empty, not an exit under set -e
+ver=$(row_version "$pin" "$pinned_ver") || fail "pinned runner $pin not installed (run gha-runners-apply.sh bootstrap)"
+[ "$ver" = "$pin" ] || log "runner $pin is pinned and not installed yet (gha-runners-apply.sh upgrade installs it); this cycle runs what the row has, $ver"
 if [ "$pinned_ver" != "$ver" ] || [ ! -d "$dir/bin" ] || [ -L "$dir/bin" ] || [ -L "$dir/externals" ]; then
   rm -rf -- "$dir/bin" "$dir/externals" "$dir/.pinned"
   rm -f -- "$dir"/*.sh "$dir"/*.template
@@ -430,6 +445,22 @@ mint() {
     -f "name=$NAME" -F "runner_group_id=$GH_RUNNER_GROUP_ID" -f "work_folder=_work" "${label_args[@]}" \
     -q '"\(.runner.id) \(.encoded_jit_config)"' 2>&1
 }
+# A token whose hour is spent is refused on every call until the hour starts over. A start that fails is
+# made again after 30 s, so a row asked on through the whole hour, and its failures got it held for longer
+# than the limit lasted. So the start waits the hour out here, until LIMIT_WAIT_SECS after its own start, and then fails;
+# the next start asks once and waits on.
+limit_wait() {  # limit_wait <GitHub's answer>: does not return when the answer is a spent hour that ends in more than 30 s
+  case "$1" in *"API rate limit exceeded"*) ;; *) return 0 ;; esac
+  local reset left room
+  reset=$(gh api rate_limit -q .resources.core.reset 2>/dev/null || true)   # GitHub does not count this call
+  [[ "$reset" =~ ^[0-9]+$ ]] || return 0
+  left=$((reset - $(date +%s) + 1)); room=$((LIMIT_WAIT_SECS - SECONDS))
+  [ "$left" -le "$room" ] || left=$room
+  [ "$left" -gt 30 ] || return 0   # fail() sleeps that long
+  log "GitHub's hourly requests for this token ($token_source) are spent until $(date -u -d "@$reset" +%H:%M:%SZ); waiting ${left}s"
+  sleep "$left"
+  exit 255
+}
 # Mint first, look for a stale registration only when GitHub refuses the name. An ephemeral runner
 # that took a job deregisters itself, so most cycles have nothing to remove, and listing the
 # registrations first spent a call on every cycle from the same token budget as every other caller
@@ -441,9 +472,9 @@ if ! jit=$(mint); then
     *"Already exists"*|*"HTTP 409"*)
       log "the name $NAME is still registered; removing the stale registration and minting again"
       remove_stale
-      jit=$(mint) || fail "JIT config request failed after removing the stale registration: ${jit:0:200}"
+      jit=$(mint) || { limit_wait "$jit"; fail "JIT config request failed after removing the stale registration: ${jit:0:200}"; }
       ;;
-    *) fail "JIT config request failed: ${jit:0:200}" ;;
+    *) limit_wait "$jit"; fail "JIT config request failed: ${jit:0:200}" ;;
   esac
 fi
 # The answer is "<registration id> <config>". Step 6 leaves the id for the job's record; with no id

@@ -17,8 +17,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { appToken, fileToken, unitFor } from './gha-ondemand.mjs';
 import { DISPATCHER_UNIT, HEAL, planHeals } from './pitlane-supervisor-heal.mjs';
-import { THRESHOLDS, detect, joinQueue, joinRegistrations, queuedFrom } from './pitlane-supervisor-detect.mjs';
-import { readOutcomes, summarizeOutcomes } from './pitlane-outcomes.mjs';
+import { THRESHOLDS, detect, joinQueue, joinRegistrations, joinWaiting, lastServed, queuedFrom } from './pitlane-supervisor-detect.mjs';
+import { dailyRecord, readOutcomes, summarizeOutcomes } from './pitlane-outcomes.mjs';
 import { SLICES, pushSample, sampleSlice, windowRates } from './pitlane-slices.mjs';
 import { hourly, makePrivate, ofHost, privateDir, publicStats, readReportRowNames, readWaits, readerGid, summarize, writePrivate, writePublic } from './pitlane-waits.mjs';
 
@@ -27,6 +27,7 @@ const TICK_SEC = Math.max(30, Number(env.TICK_SEC) || 60);
 const MODE = env.PITLANE_MODE === 'heal' ? 'heal' : 'observe';
 const MANIFEST = env.GHA_MANIFEST || '/etc/askalf/gha-runners.manifest';
 const VERSION_FILE = env.GHA_VERSION_FILE || '/etc/askalf/gha-runner-version';
+const INSTALL_ROOT = env.GHA_INSTALL_ROOT || '/opt/actions-runner';
 const TOKEN_ENV = env.GHA_TOKEN_ENV || '/root/.askalf/.env';
 const PARK_DIR = env.PARK_DIR || '/run/askalf/gha-ondemand';
 const OUTCOMES_DIR = env.PITLANE_STATE_DIR || '/var/lib/askalf/pitlane';
@@ -133,15 +134,16 @@ export function parseIsolated(text) {
  * Every number the tick reports and publishes, from the recorded waits and outcomes of the jobs this
  * host's rows took (ofHost against reportRowNames: the manifest's rows and the retired ones): a job another self-hosted pool ran for
  * the same repositories carries the self-hosted label too, and is left out here, so the published
- * start, run, queued-to-done and suspect counts are this host's alone. Pure, exported for tests.
+ * start, run, queued-to-done and suspect counts are this host's alone. `days` is the record the tick
+ * read for the same row names (dailyRecord), published as it is. Pure, exported for tests.
  */
-export function hostNumbers(waitEntries, outcomeEntries, rowNames, now) {
+export function hostNumbers(waitEntries, outcomeEntries, rowNames, now, days = null) {
   const entries = ofHost(waitEntries, rowNames);
   const own = ofHost(outcomeEntries, rowNames);
   const waits = summarize(entries, now, 3600000);
   const waits24 = summarize(entries, now, 24 * 3600000);
   const outcomes = { lastHour: summarizeOutcomes(own, now, 3600000), last24h: summarizeOutcomes(own, now, 24 * 3600000) };
-  const published = publicStats(waits24.all, outcomes.last24h, now, { lastHour: waits.all, hours: hourly(entries, now, 24) });
+  const published = publicStats(waits24.all, outcomes.last24h, now, { lastHour: waits.all, hours: hourly(entries, now, 24), days });
   return { entries, waits, waits24, outcomes, published };
 }
 
@@ -161,14 +163,15 @@ export function supervisedRows(manifestText) {
 }
 
 /**
- * A held mark's text -> { at, why }: the heal writes "<ISO time>\n<why>\n". A mark written by hand
- * (`touch`, or any one line) has no time of its own: `at` is null and the hold never lapses by itself.
+ * A held mark's text -> { at, why, version }: the heal writes "<ISO time>\n<why>\nrunner <the version the row ran>\n".
+ * A mark written by hand (`touch`, or any one line) has no time of its own: `at` is null and the hold never
+ * lapses by itself. `version` is null in a mark that names none.
  */
 export function parseHeldMark(text) {
   const lines = String(text ?? '').split('\n').map((l) => l.trim());
   const at = /^\d{4}-\d\d-\d\dT/.test(lines[0] ?? '') ? Date.parse(lines[0]) : Number.NaN;
-  if (Number.isNaN(at)) return { at: null, why: lines.find(Boolean) ?? '' };
-  return { at, why: lines[1] ?? '' };
+  if (Number.isNaN(at)) return { at: null, why: lines.find(Boolean) ?? '', version: null };
+  return { at, why: lines[1] ?? '', version: /^runner (\S+)$/.exec(lines[2] ?? '')?.[1] ?? null };
 }
 
 /**
@@ -212,14 +215,82 @@ export function failuresByUnit(text) {
   return out;
 }
 
-function recentFailures() {
+/**
+ * The five minutes before `now` as journalctl's own bounds, in whole seconds. One tick reads the failed exits
+ * and the empty runs with the same pair: the heal adds the two up, so both must be of the same minutes.
+ */
+export function journalWindow(now) {
+  const end = Math.floor(now / 1000);
+  return ['--since', `@${end - 300}`, '--until', `@${end}`];
+}
+
+/** Every read of a tick's window goes through here, so none can have another. `run` is execFileSync but for the tests. */
+export function readWindow(window, args, run = execFileSync) {
+  return run('journalctl', [...args, ...window, '--no-pager'], { encoding: 'utf8', maxBuffer: 16 << 20 });
+}
+
+/** systemd's own lines of the window, or null when the journal cannot be read. */
+function systemdLines(window) {
   try {
-    return failuresByUnit(execFileSync('journalctl', ['_PID=1', '--since', '-5min', '-o', 'cat', '--no-pager'], { encoding: 'utf8', maxBuffer: 16 << 20 }));
+    return readWindow(window, ['_PID=1', '-o', 'cat']);
   } catch (e) {
     log(`journal read failed: ${e.message}`);
     return null;
   }
 }
+
+/**
+ * Runs per unit that came to nothing, from `journalctl -u <unit>... -o json` text: a run (one systemd
+ * invocation) whose runner came up at `version`, the one its row runs now, took no job, and ended cleanly with nobody
+ * stopping it. GitHub turning a version away looks like that: the runner says so and exits 0. Each run is
+ * judged by its own lines, so a park, a job that ended in another run, and the runs of an earlier version
+ * (a row that waits for an upgrade ends many) are none of them. The unit and the run are the
+ * journal's own fields, which a job cannot write.
+ */
+export function emptyRunsByUnit(text, version) {
+  const runs = new Map();
+  for (const line of text.split('\n').filter(Boolean)) {
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    const systemd = e._PID === '1';
+    const [unit, id] = systemd ? [e.UNIT, e.INVOCATION_ID] : [e._SYSTEMD_UNIT, e._SYSTEMD_INVOCATION_ID];
+    if (!unit || !id || typeof e.MESSAGE !== 'string') continue;
+    if (!runs.has(id)) runs.set(id, { unit, current: false, job: false, stopped: false, ended: false });
+    const run = runs.get(id);
+    if (systemd && e.MESSAGE.startsWith('Stopping ')) run.stopped = true;
+    if (systemd && e.MESSAGE.endsWith(': Deactivated successfully.')) run.ended = true;
+    if (!systemd && e.MESSAGE === `Current runner version: '${version}'`) run.current = true;
+    if (!systemd && e.MESSAGE.includes(': Running job: ')) run.job = true;
+  }
+  const out = {};
+  for (const r of runs.values()) if (r.ended && r.current && !r.job && !r.stopped) out[r.unit] = (out[r.unit] ?? 0) + 1;
+  return out;
+}
+
+/**
+ * The empty runs of the few units worth a look: those that ended cleanly `least` times in systemd's lines,
+ * and those whose clean ends would bring their failed exits (`failed`, by unit) to `hold`, where the heal
+ * holds the two together. Each is read by itself, its newest lines only, so what a job writes in one row's journal
+ * cannot hide another's; a unit whose lines cannot be read is not judged. `versions` is unit -> the version
+ * its row runs now (null: not judged), and `read(unit)` gives its lines.
+ */
+export function emptyRuns(systemdText, versions, { least, hold, failed }, read) {
+  const ended = {};
+  for (const line of (systemdText ?? '').split('\n')) {
+    const m = /^(\S+\.service): Deactivated successfully\.$/.exec(line);
+    if (m) ended[m[1]] = (ended[m[1]] ?? 0) + 1;
+  }
+  const out = {};
+  for (const [unit, version] of Object.entries(versions)) {
+    if (!version) continue;
+    const n = ended[unit] ?? 0;
+    if (!n || (n < least && n + (failed[unit] ?? 0) < hold)) continue;
+    try { out[unit] = emptyRunsByUnit(read(unit), version)[unit] ?? 0; } catch (e) { log(`${unit}: its journal could not be read, so its runs with no job are not counted this tick: ${e.message}`); }
+  }
+  return out;
+}
+
+const unitLines = (unit, window) => readWindow(window, ['-u', unit, '-n', '5000', '-o', 'json', '--output-fields=_PID,UNIT,INVOCATION_ID,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID,MESSAGE']);
 
 // TZ=UTC for this one command: systemctl prints a timestamp with its own zone's abbreviation, and
 // Date.parse reads few of those ("UTC" and the United States ones, not "CET" or "CEST"). On a host in a
@@ -275,17 +346,81 @@ const etags = new Map();
 const cache = new Map();
 let ghCalls = 0;
 /** A conditional GET: an unchanged answer (304) comes from the cache and costs no rate limit. */
+/**
+ * GitHub's refusal as an error. `spent` marks the one that says its hour's requests are all used, which ends
+ * with the hour. Any other 403 may be the token's scope, which stays, or GitHub holding back a caller for a
+ * while (its secondary limits), and nothing in the answer tells the two apart for sure (deniedNow).
+ */
+export function refusal(res, path) {
+  const spent = (res.status === 403 || res.status === 429) && res.headers.get('x-ratelimit-remaining') === '0';
+  return Object.assign(new Error(spent ? `GitHub's hourly requests are spent, asked for ${path}` : `GitHub ${res.status} on ${path}`), { spent });
+}
+
 async function gh(path, tok) {
   const headers = { Authorization: `Bearer ${tok}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'askalf-pitlane-supervisor' };
   if (etags.has(path)) headers['If-None-Match'] = etags.get(path);
   ghCalls += 1;
   const res = await fetch(`https://api.github.com/${path}`, { headers, redirect: 'error', signal: AbortSignal.timeout(20000) });
   if (res.status === 304) return cache.get(path);
-  if (!res.ok) throw new Error(`GitHub ${res.status} on ${path.split('?')[0]}`);
+  if (!res.ok) throw refusal(res, path.split('?')[0]);
   const json = await res.json();
   const tag = res.headers.get('etag');
   if (tag) { etags.set(path, tag); cache.set(path, json); }
   return json;
+}
+
+const VERSION_ASK_MS = 3600000;
+/**
+ * When GitHub stops giving the pinned version jobs (`runtime_deprecates_at`), in ms, or null while it
+ * names no day. Asked once an hour, and at once for a new pin. The tick does not wait for the answer: it
+ * reads the last one, and `seen.asking` settles when the next is in. An hour with no answer keeps the
+ * day given before, and is logged once. `ask(version)` resolves to GitHub's document.
+ */
+export function versionEnd(pinned, seen, now, ask, say = log) {
+  if (!pinned) { Object.assign(seen, { version: null, asks: (seen.asks ?? 0) + 1 }); return null; }
+  if (seen.version !== pinned) Object.assign(seen, { version: pinned, askedAt: null, endsAt: null, failing: false });
+  if (seen.askedAt === null || now - seen.askedAt >= VERSION_ASK_MS) {
+    seen.askedAt = now;
+    // Only the last question asked may answer: one still out when the pin changes, or goes, says nothing any more.
+    const mine = seen.asks = (seen.asks ?? 0) + 1;
+    seen.asking = ask(pinned).then((doc) => {
+      if (seen.asks !== mine) return;
+      const at = Date.parse(doc?.runtime_deprecates_at ?? '');
+      seen.endsAt = Number.isNaN(at) ? null : at;
+      seen.failing = false;
+    }).catch((e) => {
+      if (seen.asks !== mine) return;
+      if (!seen.failing) say(`the end of runner ${pinned} could not be asked: ${e.message}`);
+      seen.failing = true;
+    });
+  }
+  return seen.endsAt;
+}
+
+/**
+ * GitHub's document for a runner version, from the first scope and token that gets one. `tokens` are the ways to a
+ * scope's token, in order: the listing's own (scopeToken), then the mint step's token file. A token GitHub refuses
+ * or a token that cannot be read is followed by the scope's next one, then by the next scope: at most one round of the manifest an hour.
+ */
+export async function askVersion(version, scopes, { get = gh, tokens = [scopeToken, mintFileToken] } = {}) {
+  let last = new Error('no scope in the manifest has a token to ask with');
+  for (const scope of scopes.filter((x) => !x.startsWith('pool:'))) {
+    const tried = new Set(['']);
+    for (const from of tokens) {
+      try {
+        const tok = await from(scope);
+        if (tried.has(tok)) continue;
+        tried.add(tok);
+        return await get(`${scopeBase(scope)}/actions/runners/deprecations/${encodeURIComponent(version)}`, tok);
+      } catch (e) { last = e; }
+    }
+  }
+  throw last;
+}
+
+/** The token the mint step falls back to for a scope: its file and its key there (gha-ephemeral-mint.sh). */
+function mintFileToken(scope) {
+  return scope.startsWith('org:') ? fileToken(env.GHA_ORG_ENV || '/etc/askalf/gha-org.env', 'GH_ORG_RUNNER_TOKEN') : fileToken(env.GHA_REPO_ENV || '/etc/askalf/gha-repo.env', 'GH_REPO_RUNNER_TOKEN');
 }
 
 const scopeBase = (repo) => (repo.startsWith('org:') ? `orgs/${repo.slice(4)}` : `repos/${repo}`);
@@ -342,6 +477,43 @@ export function metricsText(status) {
   return `${lines.join('\n')}\n`;
 }
 
+/**
+ * A row's start or restart, not waited for: it runs the mint step first, which can wait minutes for GitHub
+ * (its limit_wait), and a tick that waited with it would leave every other row unwatched and status.json
+ * old. A row that does not come up is the next tick's finding.
+ */
+export const startArgs = (verb, unit) => [verb, '--no-block', unit];
+
+/** How long a scope that answered 403 is left alone before it is asked again. */
+export const DENIED_MS = 10 * 60000;
+/**
+ * Whether `scope` is to be left alone now. `denied` is scope -> the ms of its last 403. A token without the
+ * scope's permission (an org list needs admin:org) costs a request every DENIED_MS; a passing refusal costs
+ * the checks no longer than that.
+ */
+export const deniedNow = (denied, scope, now) => denied.has(scope) && now - denied.get(scope) < DENIED_MS;
+
+/**
+ * The waiting jobs of the last status.json (its parsed document, or null), as joinWaiting keeps them. A
+ * restart of this service, which every host deploy that changes it makes, would otherwise start each job's
+ * clock again and end a finding that still stands. The first fresh listing drops what waits no more.
+ */
+export function waitingFrom(doc) {
+  const list = Array.isArray(doc?.waiting) ? doc.waiting : [];
+  return new Map(list.filter((w) => Number.isSafeInteger(w?.id) && typeof w.repo === 'string' && Number.isFinite(w.since)).map((w) => [w.id, { repo: w.repo, since: w.since }]));
+}
+
+/**
+ * The lines to log as owners' hours run out and start over. `was` is the set of owners said to be spent and
+ * is updated; `spent` the owners refused for it this tick, `read` those one of whose listings was answered.
+ */
+export function spentChanges(was, spent, read) {
+  const lines = [];
+  for (const o of spent) if (!was.has(o)) { was.add(o); lines.push(`GitHub's hourly requests are spent for ${o}; registrations there are not checked until the hour starts over`); }
+  for (const o of [...was]) if (!spent.has(o) && read.has(o)) { was.delete(o); lines.push(`GitHub answers for ${o} again; its registrations are checked`); }
+  return lines;
+}
+
 async function tick(state) {
   const now = Date.now();
   const manifestText = readFileSync(MANIFEST, 'utf8');
@@ -354,7 +526,14 @@ async function tick(state) {
   for (const u of held) {
     try { heldMarks[u] = parseHeldMark(readFileSync(join(heldDir, u), 'utf8')); } catch { /* removed since the listing */ }
   }
-  const failures = recentFailures();
+  const window = journalWindow(now);
+  const systemd = systemdLines(window);
+  const failures = systemd === null ? null : failuresByUnit(systemd);
+  const laidOut = (name) => { try { return parseRowPinned(readFileSync(join(RUNNERS_ROOT, name, '.pinned'), 'utf8')); } catch { return null; /* not laid out yet */ } };
+  // A pin that is not installed yet runs on no row: each goes on with the version it has (gha-ephemeral-mint.sh row_version).
+  const pinInstalled = Boolean(pinned) && existsSync(join(INSTALL_ROOT, pinned, 'bin', 'Runner.Listener'));
+  const versions = Object.fromEntries(rows.map((r) => [r.unit, pinInstalled ? pinned : laidOut(r.name)]));
+  const empty = emptyRuns(systemd, versions, { least: THRESHOLDS.emptyRuns, hold: HEAL.holdFailures, failed: failures ?? {} }, (unit) => unitLines(unit, window));
   let isolated = new Map();
   try { isolated = parseIsolated(readFileSync(ISOLATED_FILE, 'utf8')); } catch { /* no list: no row is isolated */ }
   // No list at all: the windows are not checked (cpuWant stays null), rather than every row read as unpinned.
@@ -366,13 +545,12 @@ async function tick(state) {
     if (isolated.has(r.name)) {
       try { dirStat = parseStat(execFileSync('stat', ['-c', '%G %a', join(RUNNERS_ROOT, r.name)], { encoding: 'utf8' })); } catch { /* not laid out yet */ }
     }
-    let diskVersion = null;
-    try { diskVersion = parseRowPinned(readFileSync(join(RUNNERS_ROOT, r.name, '.pinned'), 'utf8')); } catch { /* not laid out yet */ }
+    const diskVersion = laidOut(r.name);
     return {
       name: r.name, repo: r.repo, pool: r.pool ?? null, labels: r.labels, unit: r.unit, parked: parked.has(r.unit), held: held.has(r.unit),
-      heldAt: heldMarks[r.unit]?.at ?? null, heldWhy: heldMarks[r.unit]?.why ?? null,
+      heldAt: heldMarks[r.unit]?.at ?? null, heldWhy: heldMarks[r.unit]?.why ?? null, heldVersion: heldMarks[r.unit]?.version ?? null, version: versions[r.unit] ?? null,
       enabled: sh.enabled, active: sh.active, sub: sh.sub, result: sh.result, execStatus: sh.execStatus,
-      failures5m: failures ? (failures[r.unit] ?? 0) : 0, inactiveMs: sh.inactiveMs,
+      failures5m: failures ? (failures[r.unit] ?? 0) : 0, empty5m: empty[r.unit] ?? 0, inactiveMs: sh.inactiveMs,
       workerMs: workerAge(sh.cgroup), diskVersion, absentMs: null, offlineMs: null, regId: null, regBusy: false,
       isolated: isolated.has(r.name), account: isolated.get(r.name) ?? null, unitUser: sh.user, dirGroup: dirStat?.group ?? null, dirMode: dirStat?.mode ?? null,
       cpuWant: windows ? (windows.get(r.name) ?? []) : null, cpuHave: sh.cpuAffinity,
@@ -380,21 +558,30 @@ async function tick(state) {
   });
   const gh_ = {};
   ghCalls = 0;
+  // The owners whose hour is spent: each installation has one, so the first refusal answers for all its repositories.
+  const spent = new Set();
+  const read = new Set();
+  const owner = (repo) => repo.replace(/^org:/, '').split('/')[0];
   for (const repo of new Set(rows.map((r) => r.repo))) {
     // A pool scope lists nothing of its own: its rows are joined over the owner's repositories below.
-    if (repo.startsWith('pool:') || state.denied.has(repo)) continue;
+    if (repo.startsWith('pool:') || deniedNow(state.denied, repo, now)) continue;
+    if (spent.has(owner(repo))) { gh_[repo] = { ok: false, runners: [] }; continue; }
     const tok = await scopeToken(repo);
     // Said once, and again once a token is back: a scope with no token is not checked, not failing.
     if (!tok) { if (!state.untokened.has(repo)) { state.untokened.add(repo); log(`${repo}: no App token and no GITHUB_TOKEN in ${TOKEN_ENV}; its registrations are not checked`); } continue; }
     if (state.untokened.delete(repo)) log(`${repo}: a token again; its registrations are checked`);
-    try { gh_[repo] = { ok: true, runners: await repoRunners(repo, tok) }; } catch (e) {
+    try { gh_[repo] = { ok: true, runners: await repoRunners(repo, tok) }; read.add(owner(repo)); if (state.denied.delete(repo)) log(`${repo}: GitHub lists its registrations again`); } catch (e) {
       gh_[repo] = { ok: false, runners: [] };
-      // A 403 is the token's scope, not a passing fault (an org list needs admin:org): asked once, not every tick.
-      if (/GitHub 403 /.test(e.message)) { state.denied.add(repo); log(`${repo}: ${e.message}; its registrations are not checked until the next restart`); }
+      if (e.spent) spent.add(owner(repo));
+      else if (/GitHub 403 /.test(e.message)) { if (!state.denied.has(repo)) log(`${repo}: ${e.message}; its registrations are not checked, and it is asked again every ${DENIED_MS / 60000} min`); state.denied.set(repo, now); }
       else log(`${repo}: ${e.message}`);
     }
   }
+  for (const line of spentChanges(state.spent, spent, read)) log(line);
   joinRegistrations(snapRows, gh_, state.seen, now);
+  // Any scope can answer: the day is the version's. The mint step's own token file is asked with last, so a
+  // host whose only credential is that file is told too.
+  const versionEnds = versionEnd(pinned, state.version, now, (v) => askVersion(v, [...new Set(rows.map((r) => r.repo))]));
   // The dispatcher's own view of the queue (its tick's listing), so the unclaimed-queue check costs no call.
   let dispatcherDoc = null;
   try { dispatcherDoc = JSON.parse(readFileSync(join(OUT_DIR, 'dispatcher.json'), 'utf8')); } catch { /* not written yet */ }
@@ -405,7 +592,16 @@ async function tick(state) {
   try { const d = parseShow(systemctlShow(DISPATCHER_UNIT), now); dispatcherState = { active: d.active, result: d.result }; } catch { /* no unit */ }
   const dispatcherActive = dispatcherState.active === 'active';
   // The windows also count rows that left the manifest; dispatch and heals read the manifest alone.
-  const { waits, waits24, outcomes, published } = hostNumbers(readWaits(join(OUT_DIR, 'waits.jsonl')), readOutcomes(OUTCOMES_DIR, now - 24 * 3600000, now), readReportRowNames(manifestText, MANIFEST, RETIRED_FILE), now);
+  const reportRows = readReportRowNames(manifestText, MANIFEST, RETIRED_FILE);
+  // The record's days: a day's file is read again only when it changed (state.days), and a record that
+  // cannot be read leaves the days out of this tick's numbers, never the tick undone.
+  let days = null;
+  try { days = dailyRecord(OUTCOMES_DIR, reportRows, now, { cache: state.days }); } catch (err) { log(`the record's days not read: ${err?.message ?? err}`); }
+  const ended = readOutcomes(OUTCOMES_DIR, now - 24 * 3600000, now);
+  const { entries, waits, waits24, outcomes, published } = hostNumbers(readWaits(join(OUT_DIR, 'waits.jsonl')), ended, reportRows, now, days);
+  const done = new Set([...entries.map((e) => e.job), ...ended.map((e) => e.id)]);
+  const waiting = joinWaiting(snapRows, dispatcherDoc, state.waiting, done, now, THRESHOLDS);
+  const servedAt = lastServed(entries, ofHost(ended, reportRows), snapRows, now);
   const slices = {};
   for (const name of SLICES) {
     const smp = sampleSlice(CGROUP_ROOT, name, now);
@@ -414,12 +610,12 @@ async function tick(state) {
     pushSample(ring, smp);
     slices[name.split('/').pop()] = windowRates(ring);
   }
-  const snapshot = { now, waits, outcomes, slices, beatAgeMs, dispatcherActive, dispatcherState, pinned, disk: Object.fromEntries(['/srv', '/'].map((p) => [p, diskPercent(p)]).filter(([, v]) => v !== null)), rows: snapRows };
+  const snapshot = { now, waits, outcomes, waiting, servedAt, slices, beatAgeMs, dispatcherActive, dispatcherState, pinned, versionEnds, disk: Object.fromEntries(['/srv', '/'].map((p) => [p, diskPercent(p)]).filter(([, v]) => v !== null)), rows: snapRows };
   const plan = planHeals({ findings: detect(snapshot, THRESHOLDS), rows: snapRows, started: state.started, deregistered: state.deregistered, recycled: state.recycled, restarted: state.restarted, now, mode: MODE }, HEAL);
   for (const u of plan.cleared) log(`serving again: ${u}`);
   for (const u of plan.release) {
     rmSync(join(heldDir, u), { force: true });
-    log(`hold lifted: ${u}, held past ${HEAL.holdMs / 60000} min; it may start again, and one still broken is held again`);
+    log(`hold lifted: ${u}, past its ${HEAL.holdMs / 60000} min or held under another runner version; it may start again, and one still broken is held again`);
   }
   // The heals: a systemctl start or one DELETE, one log line each. A heal that fails is a finding
   // at once. A refused delete is recorded like a done one, so it is asked again in an hour, not
@@ -440,7 +636,7 @@ async function tick(state) {
       // No mark, no stop: a stopped unit with no mark is down, and the down heal would start it.
       const why = `${h.why}; last journal line: ${lastJournalLine(h.unit) || '(none)'}`;
       const mark = join(heldDir, h.unit);
-      try { writePrivate(mark, `${new Date(now).toISOString()}\n${why}\n`, null); } catch (e) { ok = false; log(`heal ${h.class} ${h.row}: the held mark could not be written (${e.message}); ${h.unit} left as it is`); }
+      try { writePrivate(mark, `${new Date(now).toISOString()}\n${why}\n${versions[h.unit] ? `runner ${versions[h.unit]}\n` : ''}`, null); } catch (e) { ok = false; log(`heal ${h.class} ${h.row}: the held mark could not be written (${e.message}); ${h.unit} left as it is`); }
       if (ok) {
         try { execFileSync('systemctl', ['stop', h.unit], { stdio: 'ignore' }); } catch { ok = false; rmSync(mark, { force: true }); log(`heal ${h.class} ${h.row}: systemctl stop ${h.unit} failed; the mark is removed so the next tick tries again`); }
       }
@@ -462,7 +658,7 @@ async function tick(state) {
       continue;
     }
     if (h.class === 'unclaimed-queue') {
-      try { execFileSync('systemctl', ['restart', h.unit], { stdio: 'ignore' }); } catch { ok = false; }
+      try { execFileSync('systemctl', startArgs('restart', h.unit), { stdio: 'ignore' }); } catch { ok = false; }
       state.recycled[h.unit] = now;
       if (ok) { state.healsTotal += 1; log(`heal ${h.class} ${h.row}: restarted ${h.unit} for a fresh registration (${h.why})`); }
       else { log(`heal ${h.class} ${h.row}: systemctl restart ${h.unit} failed`); plan.findings.push({ class: 'unclaimed-queue', severity: 'warn', row: h.row, msg: `${h.why}; systemctl restart failed` }); }
@@ -470,7 +666,7 @@ async function tick(state) {
       continue;
     }
     try { execFileSync('systemctl', ['reset-failed', h.unit], { stdio: 'ignore' }); } catch { /* nothing to reset */ }
-    try { execFileSync('systemctl', ['start', h.unit], { stdio: 'ignore' }); } catch { ok = false; }
+    try { execFileSync('systemctl', startArgs('start', h.unit), { stdio: 'ignore' }); } catch { ok = false; }
     if (ok) { state.started[h.unit] = now; state.healsTotal += 1; log(`heal ${h.class} ${h.row}: started ${h.unit} (${h.why})`); }
     else { log(`heal ${h.class} ${h.row}: systemctl start ${h.unit} failed`); plan.findings.push({ class: 'down', severity: 'warn', row: h.row, msg: `${h.why}; systemctl start failed` }); }
     heals.push({ class: h.class, row: h.row, unit: h.unit, at: now, ok });
@@ -478,7 +674,7 @@ async function tick(state) {
   const findings = plan.findings;
   // tookMs: the tick's own running time up to this write. A dashboard shows it beside the row count, so a
   // tick that grows toward the cadence is seen before it stretches the writes apart.
-  const status = { at: now, tookMs: Date.now() - now, mode: MODE, rows: snapRows.length, ghCalls, heals, healsTotal: state.healsTotal, started: { ...state.started }, deregistered: { ...state.deregistered }, recycled: { ...state.recycled }, restarted: { ...state.restarted }, held: Object.fromEntries(snapRows.filter((r) => r.held).map((r) => [r.unit, { at: r.heldAt, why: r.heldWhy }])), waits: { lastHour: waits, last24h: waits24 }, outcomes, slices, findings };
+  const status = { at: now, tookMs: Date.now() - now, mode: MODE, waiting: [...state.waiting].map(([id, w]) => ({ id, ...w })), rows: snapRows.length, ghCalls, heals, healsTotal: state.healsTotal, started: { ...state.started }, deregistered: { ...state.deregistered }, recycled: { ...state.recycled }, restarted: { ...state.restarted }, held: Object.fromEntries(snapRows.filter((r) => r.held).map((r) => [r.unit, { at: r.heldAt, why: r.heldWhy }])), waits: { lastHour: waits, last24h: waits24 }, outcomes, slices, findings };
   writePrivate(join(OUT_DIR, 'status.json'), `${JSON.stringify(status, null, 1)}\n`, READ_GID);
   writePrivate(join(OUT_DIR, 'metrics.prom'), metricsText(status), READ_GID);
   // The numbers shown outside the box (docs/showcase.md): 24 h, every repository together, none named.
@@ -521,7 +717,9 @@ async function main() {
   privateDir(OUT_DIR, 0o711);
   privateDir(join(OUT_DIR, 'held'), 0o700);
   makePrivate([join(OUT_DIR, 'status.json'), join(OUT_DIR, 'metrics.prom')], READ_GID);
-  const state = { seen: {}, logged: new Map(), slices: {}, started: {}, deregistered: {}, recycled: {}, restarted: {}, healsTotal: 0, denied: new Set(), untokened: new Set() };
+  let before = null;
+  try { before = JSON.parse(readFileSync(join(OUT_DIR, 'status.json'), 'utf8')); } catch { /* the first start since boot */ }
+  const state = { spent: new Set(), seen: {}, waiting: waitingFrom(before), logged: new Map(), slices: {}, started: {}, deregistered: {}, recycled: {}, restarted: {}, healsTotal: 0, denied: new Map(), untokened: new Set(), days: new Map(), version: {} };
   log(`${MODE === 'heal' ? `heal mode: a down row is started again, a stale registration deleted and a row that will not claim a queued job restarted, once an hour each; a crash-looping row stopped and held for ${HEAL.holdMs / 60000} min; a failed or hung dispatcher restarted once per ${HEAL.dispatcherRenagMs / 60000} min` : 'observe only'}; tick ${TICK_SEC}s, status at ${OUT_DIR}/status.json`);
   for (;;) {
     const started = Date.now();

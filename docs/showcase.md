@@ -89,14 +89,15 @@ host's tunnel (cloudflared) publishes that as `https://pitlane.askalf.org`.
 | Path | Answer |
 | --- | --- |
 | `/` | a page for people: the same numbers rendered, the verdict against the targets, the time they were written; its own HTML loads no script and makes no outside request; a notice once they are stale or before the first tick |
-| `/stats.json` | the 24 h numbers as JSON, with `stale: true` once they are older than 15 minutes; 503 before the first tick |
+| `/stats.json` | the 24 h numbers and the record's days as JSON, with `stale: true` once they are older than 15 minutes; 503 before the first tick |
 | `/badge.json` | a shields.io endpoint badge; always a 200, grey "stats stale" when the numbers are stale or missing |
 | anything else | 404; a method other than GET or HEAD is a 405 |
 
 ```json
 {"at":"<ISO 8601 time>","window":"24h","jobs":1240,"queueWaitMs":{"p50":2049,"p90":16000},"targets":{"p50Ms":5000,"p90Ms":30000},"finished":1300,"runnerSuspect":0,
  "ran":1290,"runMs":{"p50":18200,"p90":74000},"feltMs":{"p50":28000,"p90":102000},
- "lastHour":{"jobs":62,"p50":2000,"p90":37000},"hours":[{"from":"<ISO 8601 time>","jobs":62,"p50":2000,"p90":37000}],"stale":false}
+ "lastHour":{"jobs":62,"p50":2000,"p90":37000},"hours":[{"from":"<ISO 8601 time>","jobs":62,"p50":2000,"p90":37000}],
+ "days":[{"day":"<UTC date>","jobs":1712,"p50":2000,"p90":15000,"runP50":18000,"runnerSuspect":0}],"stale":false}
 ```
 
 `finished` counts the jobs that finished in the window and `runnerSuspect` the ones the outcome record
@@ -109,7 +110,10 @@ had before keeps its name and shape. `lastHour` is the same median and p90 over 
 record may be stamped up to a minute ahead of now, the same clock-skew allowance the totals take), and
 `hours` the window as 24 hour buckets, oldest first (`hourly`), the newest ending where the totals end: a
 day's p90 is often one hour's burst, and the page draws the buckets as bars so a reader sees which hour,
-and whether the tail is still here. In a README:
+and whether the tail is still here. `days` is the record: the last 30 complete UTC days, oldest
+first, each with the jobs that finished in it, their start median and p90, their median run and the
+runner-suspected failures among them (`docs/method.md`, The record). A stats file written before
+the record existed serves `days` empty. In a README:
 
 ```md
 [![CI measured](https://img.shields.io/endpoint?url=https%3A%2F%2Fpitlane.askalf.org%2Fbadge.json)](https://pitlane.askalf.org/)
@@ -134,8 +138,10 @@ server's answers say `max-age=60`.
 
 `/` is the proof page, the lab's receipts in sections: Start (queue wait median and p90 against their
 targets, the jobs started, the last hour, and the day by hour), Run (run time and queued-to-done
-median and p90), Stable (runner-suspected failures, and per 10,000 finished jobs), then how each is
-measured, the method, and the badge snippet. A verdict pill from the badge's thresholds (both targets
+median and p90), Stable (runner-suspected failures, and per 10,000 finished jobs), The record (how
+many of the last 30 days met both start targets, the jobs and the runner-suspected failures over
+them, and one bar a day), then how each is measured, the method, the badge snippet, and the numbers
+behind the bars as two tables. A verdict pill from the badge's thresholds (both targets
 met, median target met, behind target, well behind target, no jobs, stale) and the time the
 supervisor wrote the numbers sit at the top. The wrap-up time after a job's last step is measured on
 the host per job (`docs/run-time.md`) but lives in a root-only directory this service cannot read, so
@@ -146,8 +152,9 @@ one style block is allowed by hash, and its favicon is an inline SVG, under `Con
 default-src 'none'; style-src 'sha256-...'; img-src data:; base-uri 'none'; form-action 'none';
 frame-ancestors 'none'`. The service sends `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and
 no CORS header (the JSON keeps `access-control-allow-origin: *`). The head carries a canonical link and
-Open Graph tags for link previews, the hourly bars have a table screen readers read in their place,
-and the pill and notice colours meet a 4.5:1 contrast in both palettes (a test computes it).
+Open Graph tags for link previews, the bars are hidden from screen readers and their numbers are in the
+tables, which are always open (the page reloads itself each minute, which would close a disclosure, and
+Chrome does not reload an address that ends in a fragment), and the pill and notice colours meet a 4.5:1 contrast in both palettes (a test computes it).
 
 **What the edge in front of it changes.** The public host sits behind Cloudflare, and two of its zone
 settings change what a browser receives: its response rules currently send

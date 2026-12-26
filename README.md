@@ -14,8 +14,9 @@ holds are public.
 It is the runner stack behind the askalf projects' CI. The second badge above is live: the median
 start and the median run of the jobs it ran over the last 24 hours.
 [pitlane.askalf.org](https://pitlane.askalf.org/) shows them in full, with their p90s and the
-runner-suspected failures beside them, and [docs/method.md](docs/method.md) says how each number is
-measured and how to check it.
+runner-suspected failures beside them, and under them the record: each of the last 30 days against
+the same targets. [docs/method.md](docs/method.md) says how each number is measured and how to
+check it.
 
 ## What it aims at
 
@@ -33,7 +34,7 @@ users feel. The run time is measured too, down to the runner's wrap-up after the
 These are targets, not results. The median start is usually 2 s because warm rows hold an idle
 listener; a cold row registers first, which takes about 15 s ([docs/pools.md](docs/pools.md)). The
 p90 runs over target during bursts, when more jobs queue than rows are free, and the live page shows
-which hours did. Failures the runner is *suspected* of causing are counted from how each job ended
+which hours did, and which of the last 30 days. Failures the runner is *suspected* of causing are counted from how each job ended
 ([docs/outcomes.md](docs/outcomes.md)); a suspicion, not proof.
 
 ## How it works

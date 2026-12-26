@@ -8,7 +8,9 @@
 // control characters removed and tokens masked (it goes to status.json and the alert channel); and
 // the published numbers are JSON.
 import { queuedFrom, joinQueue, joinRegistrations } from '../runners/pitlane-supervisor-detect.mjs';
+import { daySummary } from '../runners/pitlane-outcomes.mjs';
 import { failuresByUnit, hostNumbers, journalLine, parseShow, parseStat } from '../runners/pitlane-supervisor.mjs';
+import { ofHost } from '../runners/pitlane-waits.mjs';
 import { parseFlat, parsePsiSome } from '../runners/pitlane-slices.mjs';
 import { Cursor, perturb } from './gen.mjs';
 
@@ -68,7 +70,11 @@ export function fuzz(data) {
   const waits = [perturb(WAIT, c), perturb(WAIT, c), WAIT].filter(waitAdmitted);
   const outcomes = [perturb(OUTCOME, c), perturb(OUTCOME, c), OUTCOME].filter(outcomeAdmitted);
   const names = new Set(['row-1', 'pool-1', text.slice(0, 12)]);
-  const numbers = hostNumbers(waits, outcomes, names, NOW);
+  // A day of the record, from the same damaged outcomes: counts, and numbers that are finite or absent.
+  const dayOf = daySummary(new Date(NOW).toISOString().slice(0, 10), ofHost(outcomes, names));
+  for (const k of ['jobs', 'runnerSuspect']) if (!Number.isInteger(dayOf[k]) || dayOf[k] < 0) fail(`daySummary.${k} is ${dayOf[k]}`);
+  for (const k of ['p50', 'p90', 'runP50']) finiteOrNull(dayOf[k], `daySummary.${k}`);
+  const numbers = hostNumbers(waits, outcomes, names, NOW, [dayOf]);
   if (JSON.stringify(numbers.published) === undefined) fail('the published numbers are not JSON');
 
   const doc = perturb(DISPATCH, c);

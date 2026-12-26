@@ -1,7 +1,7 @@
 // node --test runners/pitlane-supervisor-detect.test.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { THRESHOLDS as T, crashLoop, detect, diskPressure, dispatcherStopped, down, failedAtRest, isolationDrift, joinRegistrations, queueWait, registrationLost, runnerSuspect, staleRegistration, stuckJob, versionDrift } from './pitlane-supervisor-detect.mjs';
+import { THRESHOLDS as T, crashLoop, detect, diskPressure, dispatcherStopped, down, failedAtRest, isolationDrift, jobsStopped, joinRegistrations, joinWaiting, lastServed, queueWait, registrationLost, runnerSuspect, staleRegistration, stuckJob, versionDrift, versionEnding } from './pitlane-supervisor-detect.mjs';
 
 const row = (o = {}) => ({ name: 'dario-exec-e3', repo: 'askalf/dario', unit: 'gha-ephemeral-first-party@dario-exec-e3.service', parked: false, held: false, enabled: true, active: 'active', sub: 'running', result: 'success', execStatus: 0, failures5m: 0, inactiveMs: 0, workerMs: null, diskVersion: '2.330.0', absentMs: null, offlineMs: null, ...o });
 const snap = (rows, o = {}) => ({ now: 1e9, dispatcherActive: true, beatAgeMs: 10000, pinned: '2.330.0', disk: { '/srv': 40, '/': 30 }, rows, ...o });
@@ -27,6 +27,76 @@ test('crash loop: the finding carries the failure count, and the status when tha
   assert.deepEqual([byCount.failures, byCount.status], [12, null]);
   const [byStatus] = crashLoop(snap([row({ result: 'exit-code', execStatus: 226, failures5m: 1 })]));
   assert.deepEqual([byStatus.failures, byStatus.status], [1, 226]);
+});
+
+test('crash loop: a row whose runs keep ending without a job is one, and both counts reach the heal', () => {
+  assert.equal(crashLoop(snap([row({ empty5m: T.emptyRuns - 1 })])).length, 0, 'a park or two is no loop');
+  const [x] = crashLoop(snap([row({ empty5m: 11 })]));
+  assert.match(x.msg, /: 11 runs that took no job in 5 min$/);
+  assert.deepEqual([x.severity, x.failures, x.status, x.what], ['crit', 11, null, 'empty runs']);
+  const [both] = crashLoop(snap([row({ failures5m: 4, empty5m: 6 })]));
+  assert.deepEqual([both.failures, both.what], [10, 'failed exits']);
+  assert.match(both.msg, /4 failed exits and 6 runs that took no job in 5 min$/, 'a hold for both names both');
+});
+
+test('jobs stopped: a job waits fifteen minutes and none ran here in them; a busy or a quiet host says nothing', () => {
+  const now = 1e9, min = (n) => now - n * 60000;
+  const at = (waiting, servedAt) => jobsStopped(snap([row()], { now, waiting, servedAt }));
+  const old = { repo: 'acme/a', since: min(20) };
+  const [x, ...more] = at([{ repo: 'acme/b', since: min(2) }, old], min(25));
+  assert.deepEqual([x.class, x.severity, x.row, x.what, more.length], ['jobs-stopped', 'crit', undefined, 'stopped', 0]);
+  assert.equal(x.msg, '2 job(s) wait for a runner and none is served: the oldest, in acme/a, for 20 min; the last job ran 25 min ago');
+  assert.deepEqual(at([], min(600)), [], 'a quiet night is not an outage');
+  assert.deepEqual(at([old], min(3)), [], 'other jobs are served: the job waits for a slot');
+  assert.deepEqual(at([{ repo: 'acme/a', since: min(14) }], min(600)), []);
+  assert.match(at([old], null)[0].msg, /no job ran here in the last day$/);
+  // A job of twenty minutes still running, and a second one waiting for its only row: a slot, not an outage.
+  assert.deepEqual(at([old], lastServed([{ at: min(20) }], [], [row({ workerMs: 20 * 60000 })], now)), []);
+  assert.equal(detect(snap([row()], { now, waiting: [old], servedAt: min(25) })).filter((f) => f.class === 'jobs-stopped').length, 1);
+});
+
+test('the waiting jobs keep their clock through a listing GitHub refused, and leave when a listing no longer names them', () => {
+  const rows = [row({ name: 'a', repo: 'acme/a', labels: ['self-hosted', 'a-exec'] }), row({ name: 'off', repo: 'acme/off', labels: ['self-hosted'], enabled: false }), row({ name: 'pool', repo: 'pool:acme', pool: 'acme', labels: [] }), row({ name: 'new-pool', repo: 'pool:newco', pool: 'newco', labels: [], enabled: false })];
+  const waiting = new Map();
+  const job = (id, repo, labels = ['self-hosted'], pool = false) => ({ id, repo, labels, pool });
+  const none = new Set();
+  const tick = (at, queued, failed = [], docAt = at) => joinWaiting(rows, { at: docAt, queued, github: { failed } }, waiting, none, at);
+  tick(1000, [job(1, 'acme/a', ['Self-Hosted', 'a-exec']), job(2, 'acme/b', ['self-hosted'], true), job(3, 'acme/a', ['self-hosted', 'gpu']), job(4, 'acme/off'), job(6, 'newco/a', ['self-hosted'], true)]);
+  assert.deepEqual([...waiting], [[1, { repo: 'acme/a', since: 1000 }], [2, { repo: 'acme/b', since: 1000 }]], 'no row takes the gpu job, and no enabled row the last two');
+  tick(61000, [], ['acme/a', 'acme/b']);
+  assert.equal(waiting.size, 2, 'nothing was listed, so nothing left');
+  tick(9e6, [], [], 0);
+  assert.equal(waiting.size, 2, 'an old document is not read');
+  joinWaiting(rows, null, waiting, none, 9e6);
+  joinWaiting(rows, { at: 9e6, queued: [], error: 'fetch failed' }, waiting, none, 9e6);
+  assert.equal(waiting.size, 2, 'neither is a document of a failed tick');
+  assert.deepEqual(tick(9.1e6, [job(5, 'acme/a')], ['acme/b']), [{ repo: 'acme/b', since: 1000 }, { repo: 'acme/a', since: 9.1e6 }]);
+  assert.deepEqual(joinWaiting(rows, null, waiting, new Set([2]), 9.2e6), [{ repo: 'acme/a', since: 9.1e6 }], 'the host\'s own record has job 2: it ran, or was cancelled');
+});
+
+test('last served: now while a worker is alive, else the latest start or end, and never a time ahead of now', () => {
+  const now = 1e9;
+  assert.equal(lastServed([], [], [row()], now), null);
+  assert.equal(lastServed([{ at: 5 }, { at: 90 }], [{ at: 70 }], [row()], now), 90);
+  assert.equal(lastServed([{ at: 5 }], [{ at: 70 }, { at: now + 1 }], [row()], now), 70);
+  assert.equal(lastServed([{ at: 5 }], [], [row(), row({ workerMs: 9e8 })], now), now);
+});
+
+test('version ending: silent while GitHub names no day, a warning once it does, critical in the last week and after it', () => {
+  const now = Date.parse('2026-12-25T12:00:00Z');
+  const at = (iso) => versionEnding(snap([row(), row({ name: 'b' })], { now, pinned: '2.338.0', versionEnds: iso === null ? null : Date.parse(iso) }));
+  assert.deepEqual(at(null), []);
+  assert.deepEqual(versionEnding(snap([row()], { now })), [], 'a tick that could not ask names nothing');
+  const [far, ...more] = at('2027-01-04T16:53:28Z');
+  assert.equal(more.length, 0, 'once for the host, not once a row');
+  assert.deepEqual([far.class, far.severity, far.row], ['version-ending', 'warn', undefined]);
+  assert.match(far.msg, /2\.338\.0 jobs at 2027-01-04T16:53:28Z, in 11 day\(s\)/);
+  assert.equal(at('2027-01-01T12:00:00Z')[0].severity, 'crit');
+  const [gone] = at('2026-12-25T11:59:59Z');
+  assert.deepEqual([gone.severity, gone.what], ['crit', 'ended']);
+  assert.match(gone.msg, /no jobs since 2026-12-25T11:59:59Z/);
+  assert.match(gone.msg, /\/etc\/askalf\/gha-runner-version .*then run gha-runners-apply\.sh upgrade/, 'the pin the upgrade reads');
+  assert.equal(detect(snap([row()], { now, versionEnds: Date.parse('2027-01-04T16:53:28Z') })).length, 1, 'detect runs it');
 });
 
 test('a held row is a crash loop while its mark is there, parked or not, in words that do not change tick to tick', () => {

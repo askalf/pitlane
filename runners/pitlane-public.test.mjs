@@ -6,11 +6,18 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { CSP, STALE_MS, pageHtml, per10k, publicServer, respond, statsBody, verdict } from './pitlane-public.mjs';
+import { CSP, STALE_MS, dayMet, daysBody, pageHtml, per10k, publicServer, recordTotals, respond, statsBody, verdict } from './pitlane-public.mjs';
 
 const AT = Date.parse('2026-10-30T23:00:00Z');
 const HOURS = Array.from({ length: 24 }, (_, i) => ({ from: new Date(AT - (24 - i) * 3600000).toISOString(), jobs: i === 3 ? 0 : 50, p50: i === 3 ? null : 2000, p90: i === 3 ? null : i === 23 ? 37000 : 8000 }));
 const STATS = { at: '2026-10-30T23:00:00.000Z', window: '24h', jobs: 1240, queueWaitMs: { p50: 2049, p90: 16000 }, targets: { p50Ms: 5000, p90Ms: 30000 }, finished: 1300, runnerSuspect: 0, ran: 1290, runMs: { p50: 18200, p90: 74000 }, feltMs: { p50: 28000, p90: 102000 }, lastHour: { jobs: 50, p50: 2000, p90: 37000 }, hours: HOURS };
+/** The record, 30 days ending 2026-10-29: day 4 with no jobs, day 9 over the p90 target, day 13 outside three times it, day 20 with jobs no runner started, day 29 with two suspected failures. */
+const DAYS = Array.from({ length: 30 }, (_, i) => {
+  const day = new Date(Date.UTC(2026, 8, 30 + i)).toISOString().slice(0, 10);
+  if (i === 4) return { day, jobs: 0, p50: null, p90: null, runP50: null, runnerSuspect: 0 };
+  if (i === 20) return { day, jobs: 3, p50: null, p90: null, runP50: null, runnerSuspect: 0 };
+  return { day, jobs: 1500, p50: 2000, p90: i === 9 ? 41000 : i === 13 ? 95000 : 15000, runP50: 18000, runnerSuspect: i === 29 ? 2 : 0 };
+});
 const BADGE = { schemaVersion: 1, label: 'CI measured', cacheSeconds: 300, message: 'start 2 s · run 18 s', color: 'brightgreen' };
 
 function publicDir({ stats = STATS, badge = BADGE } = {}) {
@@ -20,16 +27,27 @@ function publicDir({ stats = STATS, badge = BADGE } = {}) {
   return dir;
 }
 
+/** The table of `caption`, in the section that holds the tables and nothing else: in a box a phone scrolls sideways, and hidden from nobody. */
+function figures(html, caption) {
+  // Every row of bars is hidden from a screen reader; whole tags, so an attribute more on any of these is a difference.
+  for (const [tag] of html.matchAll(/<div class="hours"[^>]*>/g)) assert.equal(tag, '<div class="hours" aria-hidden="true">');
+  const at = html.indexOf('\n<section><h2>The numbers behind the bars</h2>\n<div class="wide"');
+  assert.ok(at > 0, 'the section of the tables');
+  const table = new RegExp(`\\n<div class="wide" role="region" aria-label="${caption}" tabindex="0"><table><caption>${caption}, oldest first</caption>([\\s\\S]*?)</table></div>\\n`).exec(html.slice(at));
+  assert.ok(table, `a table of ${caption}`);
+  return table;
+}
+
 test('fresh numbers: stats with stale false, the supervisor\'s badge', () => {
   const dir = publicDir();
-  assert.deepEqual(respond(dir, '/stats.json', AT + 60000), { status: 200, body: { ...STATS, stale: false } });
+  assert.deepEqual(respond(dir, '/stats.json', AT + 60000), { status: 200, body: { ...STATS, days: [], stale: false } });
   assert.deepEqual(respond(dir, '/badge.json', AT + 60000), { status: 200, body: BADGE });
 });
 
 test('a field the server does not list is never published, in the JSON or on the page', () => {
   const dir = publicDir({ stats: { ...STATS, repos: { 'leak/repo': { n: 1 } }, queueWaitMs: { p50: 2049, p90: 16000, worst: 'leak/repo' } }, badge: { ...BADGE, link: ['https://leak.example'] } });
   const { body } = respond(dir, '/stats.json', AT);
-  assert.deepEqual(body, { ...STATS, stale: false });
+  assert.deepEqual(body, { ...STATS, days: [], stale: false });
   assert.deepEqual(respond(dir, '/badge.json', AT).body, BADGE);
   const { status, html } = respond(dir, '/', AT);
   assert.equal(status, 200);
@@ -119,10 +137,7 @@ test('the last hour and the hour buckets are published as numbers only, at most 
   assert.ok(html.includes('class="bar warn h5"'), 'thirty-seven seconds: over the target, inside three times it, five tenths of the bar');
   assert.ok(html.includes('class="bar none h0" title="02:00Z: no jobs"'), 'an empty hour is a stub');
   assert.ok(!html.includes(' style='));
-  // The bars are hidden from screen readers, and the same numbers are a table only they read.
-  assert.ok(html.includes('<div class="hours" aria-hidden="true">'));
-  const table = /<table class="sr">([\s\S]*?)<\/table>/.exec(html);
-  assert.ok(table, 'a text alternative for the bars');
+  const table = figures(html, 'Start by hour');
   assert.equal((table[1].match(/<tr><th scope="row">/g) || []).length, 24);
   assert.ok(table[1].includes('<tr><th scope="row">22:00Z</th><td>50</td><td>2 s</td><td>37 s</td></tr>'));
   assert.ok(table[1].includes('<tr><th scope="row">02:00Z</th><td>0</td><td></td><td></td></tr>'), 'an empty hour has no wait');
@@ -251,4 +266,78 @@ test('per10k: runner-suspected failures per 10,000 finished jobs, to one decimal
   assert.equal(per10k(null, 100), '');
   const html = pageHtml({ ...statsBody(STATS, false), runnerSuspect: 2, finished: 1300 }, AT + 60000);
   assert.ok(html.includes('15.4 per 10,000 of 1,300 finished jobs'));
+});
+
+test('the record\'s days are published as a date and five numbers each, at most 30, and a stats file from before the record serves none', () => {
+  const days = [{ day: '2026-09-29', jobs: 1, p50: 1, p90: 1, runP50: 1, runnerSuspect: 0 }, ...DAYS.map((d, i) => (i === 7 ? { ...d, repo: 'leak/repo', runners: { 'leak-exec-e1': 1 } } : d))];
+  const body = respond(publicDir({ stats: { ...STATS, days } }), '/stats.json', AT).body;
+  assert.deepEqual(body.days, DAYS, 'the newest 30, each with its six fields and nothing else');
+  assert.ok(!JSON.stringify(body).includes('leak'));
+  assert.deepEqual(daysBody([{ day: '2026-10-29T00:00:00Z', jobs: '7', p50: null, p90: {}, runP50: [], runnerSuspect: 'x' }, null, 7]), Array.from({ length: 3 }, () => ({ day: null, jobs: null, p50: null, p90: null, runP50: null, runnerSuspect: null })));
+  assert.deepEqual(daysBody('no'), []);
+  assert.deepEqual(statsBody(STATS, false).days, []);
+  const html = pageHtml(statsBody(STATS, false), AT);
+  assert.ok(!html.includes('<h2>The record</h2>'), 'no record section without days');
+});
+
+test('dayMet and recordTotals: a day met its targets when its median and p90 start are both under them; a day without a start number has no verdict', () => {
+  const targets = STATS.targets;
+  assert.equal(dayMet({ jobs: 10, p50: 2000, p90: 15000 }, targets), true);
+  assert.equal(dayMet({ jobs: 10, p50: 2000, p90: 30000 }, targets), false, 'at the target is not under it');
+  assert.equal(dayMet({ jobs: 10, p50: 5000, p90: 15000 }, targets), false);
+  assert.equal(dayMet({ jobs: 0, p50: null, p90: null }, targets), null);
+  assert.equal(dayMet({ jobs: 3, p50: null, p90: null }, targets), null);
+  assert.equal(dayMet({ jobs: 10, p50: 2000, p90: 15000 }, { p50Ms: null, p90Ms: null }), null);
+  assert.equal(dayMet(null, targets), null);
+  assert.deepEqual(recordTotals(DAYS, targets), { days: 30, judged: 28, met: 26, jobs: 28 * 1500 + 3, runnerSuspect: 2 });
+  assert.deepEqual(recordTotals(DAYS, {}), { days: 30, judged: 0, met: 0, jobs: 28 * 1500 + 3, runnerSuspect: 2 });
+});
+
+test('the numbers behind the bars are there for every reader, with nothing to open and nothing that stops the reload', () => {
+  const page = (stats) => respond(publicDir({ stats: { ...STATS, ...stats } }), '/', AT).html;
+  const html = page({ hours: HOURS, days: DAYS });
+  assert.ok(html.includes('<meta http-equiv="refresh" content="60">'));
+  // The reload would close a <details>; and Chrome does not reload an address that ends in a #fragment, which a link to the tables would leave there.
+  assert.ok(!html.includes('<details') && !html.includes('href="#'));
+  const css = /<style>([\s\S]*?)<\/style>/.exec(html)[1];
+  assert.ok(!/display:none|clip:|visibility:|opacity:|\.sr\b/.test(css) && !/<[a-z]+[^>]*\shidden\b(?!=)/.test(html.replaceAll('aria-hidden', '')), 'nothing on the page is hidden from the eye');
+  assert.ok(css.includes('.wide{overflow-x:auto;'), 'a table wider than a phone scrolls in its own box');
+  assert.equal((html.match(/in the table at the end of the page/g) || []).length, 2);
+  assert.ok(!page({ hours: [], days: [] }).includes('The numbers behind the bars'));
+  assert.equal((page({ hours: HOURS, days: [] }).match(/<table>/g) || []).length, 1);
+});
+
+test('the page draws the record after Stable: the totals, one bar a day from classes, and a table in the bars\' place', () => {
+  const html = respond(publicDir({ stats: { ...STATS, days: DAYS } }), '/', AT + 60000).html;
+  const order = ['<h2>Stable</h2>', '<h2>The record</h2>', '<h2>How it is measured</h2>'].map((h) => html.indexOf(h));
+  assert.ok(order.every((i) => i > 0) && order[0] < order[1] && order[1] < order[2], 'the record sits between Stable and the method');
+  const section = /<section><h2>The record<\/h2>[\s\S]*?<\/section>/.exec(html)[0];
+  for (const text of ['The last 30 complete UTC days', 'Days both targets met</h2><div class="num">26 of 28</div>', 'days with a measured start among the last 30 complete UTC days; 1 had no jobs; 1 had jobs and no start time', 'Jobs finished</h2><div class="num">42,003</div>', 'Runner-suspected failures</h2><div class="num">2</div>', '0.5 per 10,000 finished jobs']) assert.ok(section.includes(text), text);
+  assert.equal((section.match(/<span class="bar /g) || []).length, 30);
+  assert.ok(section.includes('class="bar ok h2" title="2026-09-30: 1,500 jobs, start p50 2 s, p90 15 s, run p50 18 s, 0 runner-suspected"'), 'a day inside both targets');
+  assert.ok(section.includes('class="bar none h0" title="2026-10-04: no jobs"'), 'a day with no jobs is a stub');
+  assert.ok(section.includes('class="bar warn h5" title="2026-10-09: 1,500 jobs, start p50 2 s, p90 41 s'), 'over the p90 target, inside three times it');
+  assert.ok(section.includes('class="bar over h10" title="2026-10-13: 1,500 jobs, start p50 2 s, p90 95 s'), 'outside three times the target');
+  assert.ok(section.includes('class="bar none h0" title="2026-10-20: 3 jobs, 0 runner-suspected"'), 'jobs no runner started: no start number, no verdict');
+  assert.ok(section.includes('title="2026-10-29: 1,500 jobs, start p50 2 s, p90 15 s, run p50 18 s, 2 runner-suspected"'));
+  const table = figures(html, 'The record by day');
+  assert.equal((table[1].match(/<tr><th scope="row">/g) || []).length, 30);
+  assert.ok(table[1].includes('<tr><th scope="row">2026-09-30</th><td>1,500</td><td>2 s</td><td>15 s</td><td>18 s</td><td>0</td><td>yes</td></tr>'));
+  assert.ok(table[1].includes('<tr><th scope="row">2026-10-09</th><td>1,500</td><td>2 s</td><td>41 s</td><td>18 s</td><td>0</td><td>no</td></tr>'));
+  assert.ok(table[1].includes('<tr><th scope="row">2026-10-04</th><td>0</td><td></td><td></td><td></td><td></td><td></td></tr>'), 'an empty day has no numbers and no verdict');
+  assert.ok(table[1].includes('<tr><th scope="row">2026-10-20</th><td>3</td><td></td><td></td><td></td><td>0</td><td></td></tr>'));
+  assert.ok(!html.includes(' style=') && !html.includes('<script'));
+  // Every bar class of the record is one the style block defines, as the hour bars' are.
+  const css = /<style>([\s\S]*?)<\/style>/.exec(html)[1];
+  for (const cls of section.matchAll(/class="bar (\w+) (h\d+)"/g)) assert.ok(css.includes(`.bar.${cls[1]}{`) || cls[1] === 'ok', cls[1]), assert.ok(css.includes(`.${cls[2]}{`), cls[2]);
+  // With no targets to read against, the days are drawn without a verdict.
+  const bare = pageHtml({ ...statsBody({ ...STATS, days: DAYS }, false), targets: { p50Ms: null, p90Ms: null } }, AT);
+  assert.ok(bare.includes('Days both targets met</h2><div class="num">&ndash;</div>'));
+  assert.ok(!/<section><h2>The record<\/h2>[\s\S]*?<\/section>/.exec(bare)[0].includes('class="bar ok'));
+});
+
+test('text in a day of the record never reaches the page: a date that is not a date is dropped before it is drawn', () => {
+  const days = [{ ...DAYS[0], day: '<img src=x onerror=1>' }, ...DAYS.slice(1)];
+  const html = respond(publicDir({ stats: { ...STATS, days } }), '/', AT).html;
+  assert.ok(!html.includes('<img') && html.includes('title="unknown day: 1,500 jobs'));
 });

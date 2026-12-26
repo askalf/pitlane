@@ -1,10 +1,10 @@
 // node --test runners/pitlane-outcomes.test.mjs
 import assert from 'node:assert/strict';
-import { appendFileSync, chmodSync, existsSync, mkdtempSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { KEEP_DAYS, SUSPECT_CLASSES, classifyJob, jobOutcome, outcomeOf, oomRowsFromKernel, oomWindow, readOutcomes, recordOutcome, summarizeOutcomes, withOomKill } from './pitlane-outcomes.mjs';
+import { KEEP_DAYS, RECORD_DAYS, SUSPECT_CLASSES, classifyJob, dailyRecord, daySummary, jobOutcome, outcomeOf, oomRowsFromKernel, oomWindow, readOutcomes, recordOutcome, summarizeOutcomes, withOomKill } from './pitlane-outcomes.mjs';
 
 const step = (name, conclusion) => ({ name, conclusion });
 const job = (o = {}) => ({
@@ -195,4 +195,89 @@ test('oomRowsFromKernel with a window: a kill counts only by its own timestamp i
   assert.equal(oomRowsFromKernel('oom-kill:task_memcg=/gha.slice/gha-exec.slice/gha-ephemeral-first-party@pool-e2.service', w).size, 0, 'a line without a timestamp does not count');
   // The host's own line shape for the 17:08:03Z kill (short-unix).
   assert.deepEqual([...oomRowsFromKernel('1795194483.978635 host kernel: oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=gha.slice,mems_allowed=0,oom_memcg=/gha.slice/gha-exec.slice,task_memcg=/gha.slice/gha-exec.slice/gha-ephemeral-first-party@pool-e2.service,task=MainThread', [1795194480000, 1795194507000])], ['pool-e2']);
+});
+
+const ROWS = new Set(['app-exec-e1', 'pool-e1', 'old-exec-e1']);
+const done = (id, iso, o = {}) => ({ id, at: Date.parse(iso), repo: 'example/app', runner: 'app-exec-e1', conclusion: 'success', class: 'success', waitMs: 2000, runMs: 10000, ...o });
+
+test('daySummary: a day\'s jobs, the start median and p90 of the ones a runner started, the run median and the runner-suspected count', () => {
+  const entries = [
+    done(1, '2026-11-02T01:00:00Z', { waitMs: 1000, runMs: 10000 }), done(2, '2026-11-02T02:00:00Z', { waitMs: 2000, runMs: 20000 }),
+    done(3, '2026-11-02T03:00:00Z', { waitMs: 40000, runMs: 30000, class: 'runner-lost-suspect' }),
+    done(4, '2026-11-02T04:00:00Z', { waitMs: 3000, runMs: 5000, class: 'job-failed' }),
+    // Counted as a finished job, with no start or run to add.
+    done(5, '2026-11-02T05:00:00Z', { waitMs: null, runMs: null, class: 'setup-failed' }),
+  ];
+  assert.deepEqual(daySummary('2026-11-02', entries), { day: '2026-11-02', jobs: 5, p50: 2000, p90: 40000, runP50: 10000, runnerSuspect: 2 });
+  assert.deepEqual(daySummary('2026-11-03', []), { day: '2026-11-03', jobs: 0, p50: null, p90: null, runP50: null, runnerSuspect: 0 });
+});
+
+test('dailyRecord: the complete UTC days before today, oldest first; today, another host\'s jobs and a job delivered twice stay out', () => {
+  const dir = join(mkdtempSync(join(tmpdir(), 'pitlane-record-')), 'pitlane');
+  const now = Date.parse('2026-11-04T09:30:00Z');
+  for (const e of [
+    done(1, '2026-11-01T23:59:59Z', { waitMs: 1000 }),
+    done(2, '2026-11-02T00:00:00Z', { waitMs: 3000 }), done(2, '2026-11-02T00:00:00Z', { waitMs: 3000 }),
+    done(3, '2026-11-02T12:00:00Z', { waitMs: 5000, runner: 'old-exec-e1' }),
+    done(4, '2026-11-02T13:00:00Z', { waitMs: 600000, runner: 'elsewhere-runner-7', class: 'runner-lost-suspect' }),
+    done(5, '2026-11-02T14:00:00Z', { waitMs: null, runMs: null, runner: '', class: 'cancelled-queued' }),
+    done(6, '2026-11-04T09:00:00Z', { waitMs: 90000 }),
+  ]) recordOutcome(dir, e, now);
+  appendFileSync(join(dir, 'outcomes-2026-11-02.jsonl'), '{"id":7,"at":17\n');
+  const days = dailyRecord(dir, ROWS, now, { days: 3 });
+  assert.deepEqual(days.map((d) => d.day), ['2026-11-01', '2026-11-02', '2026-11-03']);
+  assert.deepEqual(days[0], { day: '2026-11-01', jobs: 1, p50: 1000, p90: 1000, runP50: 10000, runnerSuspect: 0 });
+  assert.deepEqual(days[1], { day: '2026-11-02', jobs: 2, p50: 3000, p90: 5000, runP50: 10000, runnerSuspect: 0 }, 'the two host rows, the doubled delivery once');
+  assert.deepEqual(days[2], { day: '2026-11-03', jobs: 0, p50: null, p90: null, runP50: null, runnerSuspect: 0 }, 'a day with no file is a day with no jobs');
+  assert.equal(dailyRecord(dir, ROWS, now).length, RECORD_DAYS);
+  assert.ok(RECORD_DAYS < KEEP_DAYS, 'every day of the record still has its file');
+  assert.deepEqual(dailyRecord(join(dir, 'missing'), ROWS, now, { days: 2 }).map((d) => d.jobs), [0, 0]);
+  // The day turns at 00:00 UTC: one millisecond before it, yesterday is still today.
+  assert.deepEqual(dailyRecord(dir, ROWS, Date.parse('2026-11-02T23:59:59.999Z'), { days: 1 }).map((d) => d.day), ['2026-11-01']);
+  assert.deepEqual(dailyRecord(dir, ROWS, Date.parse('2026-11-03T00:00:00Z'), { days: 1 }).map((d) => d.day), ['2026-11-02']);
+});
+
+test('dailyRecord with a cache: a day is read again only when its file or the host\'s rows changed, and a day that left the record leaves the cache', () => {
+  const dir = join(mkdtempSync(join(tmpdir(), 'pitlane-record-')), 'pitlane');
+  const now = Date.parse('2026-11-04T09:30:00Z');
+  recordOutcome(dir, done(1, '2026-11-03T10:00:00Z'), now);
+  const file = join(dir, 'outcomes-2026-11-03.jsonl');
+  const cache = new Map();
+  const written = new Date('2026-11-03T10:00:05Z');
+  utimesSync(file, written, written);
+  const first = dailyRecord(dir, ROWS, now, { days: 2, cache });
+  assert.deepEqual(first.map((d) => [d.jobs, d.p50]), [[0, null], [1, 2000]]);
+  assert.deepEqual([...cache.keys()], ['2026-11-02', '2026-11-03']);
+  // The same size and time: the file is not read, so a change it could only have by being read is not seen.
+  writeFileSync(file, readFileSync(file, 'utf8').replace('"waitMs":2000', '"waitMs":9000'));
+  utimesSync(file, written, written);
+  assert.equal(dailyRecord(dir, ROWS, now, { days: 2, cache })[1].p50, 2000);
+  // A late line: the file grew, so the day is read again.
+  recordOutcome(dir, done(2, '2026-11-03T11:00:00Z', { class: 'setup-failed' }), now);
+  assert.deepEqual(dailyRecord(dir, ROWS, now, { days: 2, cache })[1], { day: '2026-11-03', jobs: 2, p50: 2000, p90: 9000, runP50: 10000, runnerSuspect: 1 });
+  // The host's rows changed: the same file reads differently.
+  assert.equal(dailyRecord(dir, new Set(['pool-e1']), now, { days: 2, cache })[1].jobs, 0);
+  // A day later the oldest day is out of the record and out of the cache.
+  dailyRecord(dir, ROWS, now + 86400000, { days: 2, cache });
+  assert.deepEqual([...cache.keys()].sort(), ['2026-11-03', '2026-11-04']);
+});
+
+test('dailyRecord: a day file that is there and cannot be read throws and is not kept as a day with no jobs; the next call reads it', () => {
+  const dir = join(mkdtempSync(join(tmpdir(), 'pitlane-record-')), 'pitlane');
+  const now = Date.parse('2026-11-04T09:30:00Z');
+  recordOutcome(dir, done(1, '2026-11-02T10:00:00Z'), now);
+  // A directory under the day's name: it can be looked at and not read, as a file on a failing disk.
+  const file = join(dir, 'outcomes-2026-11-03.jsonl');
+  mkdirSync(file);
+  const cache = new Map();
+  assert.throws(() => dailyRecord(dir, ROWS, now, { days: 2, cache }), /EISDIR/);
+  assert.equal(cache.has('2026-11-03'), false, 'no summary is kept for the day that failed');
+  assert.equal(cache.get('2026-11-02').summary.jobs, 1, 'the day read before it is kept');
+  assert.throws(() => dailyRecord(dir, ROWS, now, { days: 2, cache }), /EISDIR/, 'it is tried again, not answered from the cache');
+  rmSync(file, { recursive: true });
+  recordOutcome(dir, done(2, '2026-11-03T10:00:00Z', { waitMs: 7000 }), now);
+  assert.deepEqual(dailyRecord(dir, ROWS, now, { days: 2, cache }).map((d) => [d.day, d.jobs, d.p50]), [['2026-11-02', 1, 2000], ['2026-11-03', 1, 7000]]);
+  // A directory that cannot be looked into is not thirty days with no jobs either.
+  const notDir = join(dir, 'outcomes-2026-11-02.jsonl');
+  assert.throws(() => dailyRecord(notDir, ROWS, now, { days: 1 }), /ENOTDIR/);
 });

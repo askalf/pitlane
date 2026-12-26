@@ -1,16 +1,22 @@
 // Pure detectors for pitlane-supervisor: a snapshot in, findings out. No I/O, so each class is table-tested.
 // Snapshot shape (built by pitlane-supervisor.mjs, hand-built in the tests):
 //   now (ms), dispatcherActive, dispatcherState ({ active, result } of gha-ondemand.service), beatAgeMs
-//   (dispatcher heartbeat age, null if it writes none), pinned (RUNNER_VERSION),
+//   (dispatcher heartbeat age, null if it writes none), pinned (RUNNER_VERSION), versionEnds (when GitHub stops
+//   giving that version jobs, ms, or null while it names no day),
 //   disk { path: percent used }, rows [{ name, repo, unit, parked, held, heldAt, heldWhy, enabled, active, sub, result,
-//   execStatus, failures5m, inactiveMs, workerMs (age of a live Runner.Worker or null), diskVersion,
+//   execStatus, failures5m, empty5m, inactiveMs, workerMs (age of a live Runner.Worker or null), diskVersion,
 //   absentMs, offlineMs, regOnline, unclaimedMs }], waits (last hour: { all: { n, p50, p90, max } }),
-//   outcomes ({ lastHour, last24h }, each from summarizeOutcomes in pitlane-outcomes.mjs)
+//   outcomes ({ lastHour, last24h }, each from summarizeOutcomes in pitlane-outcomes.mjs), waiting ([{ repo, since }],
+//   the jobs a row here could take, joinWaiting), servedAt (when a job last ran here, ms: now while one does, null when no record names one)
 // A finding is { class, severity: 'warn'|'crit', row?, msg }.
 
 export const THRESHOLDS = {
   downGraceMs: 2 * 60000,
   crashRestarts: 3,
+  // Runs in 5 min that came up at the pinned version, took no job and ended by themselves (emptyRunsByUnit).
+  emptyRuns: 5,
+  // GitHub's last day for the pinned runner version: a warning from the moment it names one, critical this long before.
+  versionCritMs: 7 * 24 * 3600 * 1000,
   crashStatuses: [226, 203, 217],
   beatMaxMs: 90 * 1000,
   // A heartbeat this old on a running dispatcher is a hung loop, not a slow tick: the heal restarts it.
@@ -35,6 +41,8 @@ export const THRESHOLDS = {
   notEnabledMs: 2 * 60000,
   // dispatcher.json older than this is not read: its queue is no longer the queue.
   queueFreshMs: 3 * 60000,
+  // A job waits this long and none ran here in the same time: jobs have stopped.
+  stoppedMs: 15 * 60000,
 };
 
 // what: the part of a finding that stays the same while it stands, for a finding whose text carries a
@@ -44,8 +52,9 @@ export const THRESHOLDS = {
 const f = (cls, severity, row, msg, what) => ({ class: cls, severity, ...(row ? { row } : {}), msg, ...(what ? { what } : {}) });
 
 /**
- * A unit that keeps failing. `status` (the exit status, when that alone names it) and `failures`
- * tell the heal whether to hold it. A held row (its mark in /run/askalf/pitlane/held, written by the
+ * A unit that keeps failing, or keeps ending without a job: the runner exits 0 when GitHub refuses its
+ * version, so systemd starts it again at once and no failed exit is ever logged. `status` (the exit
+ * status, when that alone names it) and `failures` (both counts) tell the heal whether to hold it. A held row (its mark in /run/askalf/pitlane/held, written by the
  * heal or by hand) is a crash loop until the mark goes, parked or not: the finding names when it was
  * held and why, in words that stay the same tick to tick, so the journal logs it once.
  */
@@ -61,8 +70,10 @@ export function crashLoop(s, t = THRESHOLDS) {
     const byStatus = r.result === 'exit-code' && t.crashStatuses.includes(Number(r.execStatus));
     // Failed exits, not restarts: an ephemeral row restarts after every job it finishes.
     const byCount = r.failures5m >= t.crashRestarts;
-    if (byStatus || byCount) {
-      out.push({ ...f('crash-loop', 'crit', r.name, `${r.unit}: ${byStatus ? `exit status ${r.execStatus}` : `${r.failures5m} failed exits in 5 min`}`, byStatus ? `exit status ${r.execStatus}` : 'failed exits'), failures: r.failures5m, status: byStatus ? Number(r.execStatus) : null });
+    const empty = r.empty5m ?? 0;
+    const byEmpty = empty >= t.emptyRuns;
+    if (byStatus || byCount || byEmpty) {
+      out.push({ ...f('crash-loop', 'crit', r.name, `${r.unit}: ${byStatus ? `exit status ${r.execStatus}` : `${[r.failures5m && `${r.failures5m} failed exits`, empty && `${empty} runs that took no job`].filter(Boolean).join(' and ')} in 5 min`}`, byStatus ? `exit status ${r.execStatus}` : byCount ? 'failed exits' : 'empty runs'), failures: r.failures5m + empty, status: byStatus ? Number(r.execStatus) : null });
     }
   }
   return out;
@@ -134,6 +145,21 @@ export function registrationLost(s, t = THRESHOLDS) {
 export function versionDrift(s) {
   return s.rows.filter((r) => r.diskVersion && s.pinned && r.diskVersion !== s.pinned)
     .map((r) => f('version-drift', 'warn', r.name, `${r.name} has runner ${r.diskVersion}, pin is ${s.pinned}`));
+}
+
+/**
+ * GitHub's own day for the pinned runner version (versionEnds): from then on it gives that version no
+ * job, on any row. A warning from the moment GitHub names a day, critical in the last week and after it.
+ * Reported once for the host. No heal: a new pin is a change someone reads first.
+ */
+export function versionEnding(s, t = THRESHOLDS) {
+  if (!s.pinned || !Number.isFinite(s.versionEnds)) return [];
+  const left = s.versionEnds - s.now;
+  const when = new Date(s.versionEnds).toISOString().replace('.000Z', 'Z');
+  // The upgrade reads the pin on the host, not the one in a checkout.
+  const fix = 'put a current release and its sha256 in the installed pin, /etc/askalf/gha-runner-version (a host deploy writes it from runners/RUNNER_VERSION), then run gha-runners-apply.sh upgrade --restart-idle';
+  if (left <= 0) return [f('version-ending', 'crit', null, `GitHub gives runner ${s.pinned} no jobs since ${when}: ${fix}`, 'ended')];
+  return [f('version-ending', left <= t.versionCritMs ? 'crit' : 'warn', null, `GitHub stops giving runner ${s.pinned} jobs at ${when}, in ${Math.ceil(left / 86400000)} day(s): ${fix}`, when)];
 }
 
 export function diskPressure(s, t = THRESHOLDS) {
@@ -229,6 +255,20 @@ export function notEnabled(s, t = THRESHOLDS) {
 }
 
 /**
+ * Jobs have stopped: one a row here could take has waited stoppedMs, and in that time no job ran on this
+ * host. Reported once for the host, whatever the cause: the rows can look healthy one by
+ * one while GitHub refuses them all. A job that waits while others run is queueWait's, not this.
+ */
+export function jobsStopped(s, t = THRESHOLDS) {
+  const waiting = [...(s.waiting ?? [])].sort((a, b) => a.since - b.since);
+  if (!waiting.length || s.now - waiting[0].since < t.stoppedMs) return [];
+  if (Number.isFinite(s.servedAt) && s.now - s.servedAt < t.stoppedMs) return [];
+  const min = (ms) => `${Math.round((s.now - ms) / 60000)} min`;
+  const last = Number.isFinite(s.servedAt) ? `the last job ran ${min(s.servedAt)} ago` : 'no job ran here in the last day';
+  return [f('jobs-stopped', 'crit', null, `${waiting.length} job(s) wait for a runner and none is served: the oldest, in ${waiting[0].repo}, for ${min(waiting[0].since)}; ${last}`, 'stopped')];
+}
+
+/**
  * Each row's configured CPU window (systemctl show CPUAffinity) must be the one runners.cpu gives it
  * (cpuWindows): a line added or taken out moves the windows of the rows after it, and nothing else
  * writes them. One finding for the host, naming up to five rows. A row with cpuWant null (no list
@@ -242,7 +282,7 @@ export function cpuDrift(s) {
   return [f('cpu-drift', 'warn', null, `${off.length} row(s) are configured for other CPUs than runners.cpu gives them (${named}${off.length > 5 ? '; and more' : ''}); run gha-runners-apply.sh apply-cpu`)];
 }
 
-export const DETECTORS = [crashLoop, down, failedAtRest, dispatcherStopped, stuckJob, staleRegistration, registrationLost, unclaimedQueue, notEnabled, versionDrift, diskPressure, queueWait, runnerSuspect, slicePressure, isolationDrift, cpuDrift];
+export const DETECTORS = [crashLoop, down, failedAtRest, dispatcherStopped, stuckJob, staleRegistration, registrationLost, unclaimedQueue, notEnabled, jobsStopped, versionDrift, versionEnding, diskPressure, queueWait, runnerSuspect, slicePressure, isolationDrift, cpuDrift];
 
 /** Every finding for a snapshot, most severe first. A detector that throws becomes its own finding rather than hiding the others. */
 export function detect(s, t = THRESHOLDS) {
@@ -334,4 +374,42 @@ export function joinQueue(rows, queued, seen, now) {
     r.waitingJob = job.id;
   }
   return rows;
+}
+
+/**
+ * The queued jobs a row of this host could take, each with when it was first seen waiting, kept across
+ * ticks in `waiting` (job id -> { repo, since }). `doc` is dispatcher.json, parsed, or null. A job leaves
+ * once a listing of its repository no longer names it, or once `done` (the ids in this host's own start
+ * and outcome records) has it. A repository the dispatcher could not list (`github.failed`), a document
+ * its failed tick wrote (`error`) and one older than queueFreshMs say nothing of their jobs: those stay
+ * and their clock runs on, since an outage is when the listings fail. A job no enabled row could take (a
+ * row of its repository whose labels cover it, or, when the dispatcher routed it to the pool, a pool row
+ * of its owner) is not waiting for this host and is left out.
+ */
+export function joinWaiting(rows, doc, waiting, done, now, t = THRESHOLDS) {
+  if (doc && !doc.error && Array.isArray(doc.queued) && Number.isFinite(doc.at) && now - doc.at <= t.queueFreshMs) {
+    const unread = new Set(Array.isArray(doc.github?.failed) ? doc.github.failed : []);
+    const covers = (r, j) => (j.pool === true ? r.pool === j.repo.split('/')[0] : r.repo === j.repo && j.labels.every((l) => (r.labels ?? []).some((x) => x.toLowerCase() === String(l).toLowerCase())));
+    const listed = new Map(doc.queued
+      .filter((j) => j && Number.isSafeInteger(j.id) && typeof j.repo === 'string' && Array.isArray(j.labels) && j.labels.every((l) => typeof l === 'string'))
+      .filter((j) => rows.some((r) => r.enabled && covers(r, j)))
+      .map((j) => [j.id, j.repo]));
+    for (const [id, w] of waiting) if (!listed.has(id) && !unread.has(w.repo)) waiting.delete(id);
+    for (const [id, repo] of listed) if (!waiting.has(id)) waiting.set(id, { repo, since: now });
+  }
+  for (const id of waiting.keys()) if (done.has(id)) waiting.delete(id);
+  return [...waiting.values()];
+}
+
+/**
+ * When a job last ran on this host, in ms: now while a worker is alive, else the last start in the
+ * queue-wait record or the last end in the outcome record; null when they name none. A job cancelled before a runner took it, and a skipped one, name no runner and count for nothing.
+ */
+export function lastServed(waits, outcomes, rows, now) {
+  if (rows.some((r) => r.workerMs !== null && r.workerMs !== undefined)) return now;
+  let at = null;
+  const take = (ms) => { if (Number.isFinite(ms) && ms <= now && (at === null || ms > at)) at = ms; };
+  for (const w of waits) take(w.at);
+  for (const o of outcomes) take(o.at);
+  return at;
 }

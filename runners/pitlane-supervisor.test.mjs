@@ -1,8 +1,9 @@
 // node --test runners/pitlane-supervisor.test.mjs
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { cpuWindows, hostNumbers, journalLine, metricsText, parseAffinity, parseHeldMark, parseIsolated, parsePinned, parseRowPinned, parseShow, parseStat, pauseMs, failuresByUnit, scopeToken, supervisedRows, showEnv, journalChanges } from './pitlane-supervisor.mjs';
-import { queueWait, slicePressure, down, diskPressure, runnerSuspect } from './pitlane-supervisor-detect.mjs';
+import { askVersion, cpuWindows, emptyRuns, emptyRunsByUnit, hostNumbers, journalLine, journalWindow, metricsText, parseAffinity, parseHeldMark, parseIsolated, parsePinned, parseRowPinned, parseShow, parseStat, pauseMs, readWindow, failuresByUnit, scopeToken, supervisedRows, showEnv, journalChanges, DENIED_MS, deniedNow, refusal, spentChanges, startArgs, versionEnd, waitingFrom } from './pitlane-supervisor.mjs';
+import { queueWait, slicePressure, down, diskPressure, jobsStopped, joinWaiting, runnerSuspect } from './pitlane-supervisor-detect.mjs';
 import { hostRowNames, ofHost, readReportRowNames, reportRowNames } from './pitlane-waits.mjs';
 
 test('ticks start a cadence apart whatever the tick took; a tick past the cadence gets a short breath, not the next tick at once', () => {
@@ -125,6 +126,118 @@ test('only failed exits are counted: a row that finishes a job and restarts is n
   assert.deepEqual(failuresByUnit(''), {});
 });
 
+test('a run is empty when it came up at the pinned version, took no job and ended by itself', () => {
+  const A = 'gha-ephemeral-redline@dario-redline-e1.service';
+  let n = 0;
+  // One run as the journal has it: systemd's lines carry UNIT and INVOCATION_ID, the runner's their _SYSTEMD_ twins.
+  const run = (unit, version, { job = false, stop = false, ends = true } = {}) => {
+    const id = `run${n += 1}`;
+    const systemd = (MESSAGE) => ({ _PID: '1', UNIT: unit, INVOCATION_ID: id, MESSAGE });
+    const runner = (MESSAGE) => ({ _PID: '77', _SYSTEMD_UNIT: unit, _SYSTEMD_INVOCATION_ID: id, MESSAGE });
+    return [
+      systemd(`Started ${unit} - GitHub Actions ephemeral runner.`), runner(`Current runner version: '${version}'`), runner('2026-12-25 19:08:49Z: Listening for Jobs'),
+      ...(job ? [runner('2026-12-25 19:09:25Z: Running job: sync'), runner('2026-12-25 19:09:37Z: Job sync completed with result: Succeeded')] : []),
+      ...(!job && !stop ? [runner(`An error occurred: Runner version v${version} is deprecated and cannot receive messages.`)] : []),
+      ...(stop ? [systemd(`Stopping ${unit} - GitHub Actions ephemeral runner...`)] : []),
+      ...(ends ? [systemd(`${unit}: Deactivated successfully.`)] : []),
+    ];
+  };
+  const text = (...runs) => runs.flat().map((e) => JSON.stringify(e)).join('\n');
+  const count = (pin, ...runs) => emptyRunsByUnit(text(...runs), pin);
+  assert.deepEqual(count('2.337.0', ...Array.from({ length: 6 }, () => run(A, '2.337.0'))), { [A]: 6 }, 'GitHub turns the version away: six runs, six empty');
+  assert.deepEqual(count('2.337.0', run(A, '2.337.0', { job: true }), run(A, '2.337.0', { stop: true }), run(A, '2.337.0', { ends: false })), {}, 'a job, a park and a listener still up are not empty');
+  assert.deepEqual(count('2.337.0', run(A, '2.337.0', { job: true }), run(A, '2.337.0')), { [A]: 1 }, 'the job of one run says nothing for another');
+  // The upgrade: ten runs of the old version are in the window when the row comes up at the new one.
+  assert.deepEqual(count('2.339.1', ...Array.from({ length: 10 }, () => run(A, '2.337.0')), run(A, '2.339.1', { ends: false })), {});
+  // A line that only looks like the runner's or systemd's: the unit, the run and the process are the journal's fields.
+  const forged = [{ _PID: '900', UNIT: A, INVOCATION_ID: 'x', MESSAGE: `${A}: Deactivated successfully.` }, { _PID: '900', SYSLOG_IDENTIFIER: 'gha-ephemeral-run.sh', MESSAGE: "Current runner version: '2.337.0'" }];
+  assert.deepEqual(emptyRunsByUnit([...forged.map((e) => JSON.stringify(e)), 'not json', ''].join('\n'), '2.337.0'), {});
+});
+
+test('both counts of a tick read the same five minutes, whenever each read runs', () => {
+  const now = Date.parse('2026-12-25T21:14:30.750Z');
+  assert.deepEqual(journalWindow(now), ['--since', `@${now / 1000 - 0.75 - 300}`, '--until', `@${now / 1000 - 0.75}`]);
+  const asked = [];
+  const run = (cmd, args) => { asked.push([cmd, ...args].join(' ')); return ''; };
+  readWindow(journalWindow(now), ['_PID=1', '-o', 'cat'], run);
+  readWindow(journalWindow(now), ['-u', 'a.service'], run);
+  const bounds = `--since @${now / 1000 - 300.75} --until @${now / 1000 - 0.75} --no-pager`;
+  assert.deepEqual(asked, [`journalctl _PID=1 -o cat ${bounds}`, `journalctl -u a.service ${bounds}`]);
+});
+
+test('only a unit that ended often is read, by itself, and one that cannot be read hides no other', () => {
+  const unit = (n) => `gha-ephemeral-first-party@${n}.service`;
+  const refused = (u, n) => Array.from({ length: n }, (_, i) => [{ _PID: '77', _SYSTEMD_UNIT: u, _SYSTEMD_INVOCATION_ID: `${u}${i}`, MESSAGE: "Current runner version: '2.337.0'" }, { _PID: '1', UNIT: u, INVOCATION_ID: `${u}${i}`, MESSAGE: `${u}: Deactivated successfully.` }]).flat().map((e) => JSON.stringify(e)).join('\n');
+  const systemd = [['noisy', 9], ['refused', 7], ['quiet', 4], ['other', 9]].flatMap(([n, times]) => Array(times).fill(`${unit(n)}: Deactivated successfully.`)).join('\n');
+  const read = [];
+  const lines = (u) => { read.push(u); if (u === unit('noisy')) throw new Error('stdout maxBuffer length exceeded'); return refused(u, 7); };
+  const at = { least: 5, hold: 10, failed: {} };
+  const at2337 = (...units) => Object.fromEntries(units.map((u) => [u, '2.337.0']));
+  assert.deepEqual(emptyRuns(systemd, at2337(unit('noisy'), unit('refused'), unit('quiet')), at, lines), { [unit('refused')]: 7 });
+  assert.deepEqual(read, [unit('noisy'), unit('refused')], 'a unit below the count, and one the manifest does not name, is not read');
+  assert.deepEqual(emptyRuns(systemd, { [unit('refused')]: '2.339.1', [unit('noisy')]: null }, at, lines), { [unit('refused')]: 0 }, 'runs of a version the row no longer has');
+  assert.deepEqual(emptyRuns(null, at2337(unit('refused')), at, lines), {}, 'no systemd lines, nothing to judge');
+  // Seven failed exits and three empty runs are ten together, and the heal holds a row at ten.
+  const mixed = Array(3).fill(`${unit('mixed')}: Deactivated successfully.`).join('\n');
+  const three = (u) => refused(u, 3);
+  assert.deepEqual(emptyRuns(mixed, at2337(unit('mixed')), { ...at, failed: { [unit('mixed')]: 7 } }, three), { [unit('mixed')]: 3 });
+  assert.deepEqual(emptyRuns(mixed, at2337(unit('mixed')), { ...at, failed: { [unit('mixed')]: 6 } }, three), {}, 'nine together is not looked at');
+});
+
+test('the version is asked with any scope\'s token: a refused one is followed by the mint step\'s file, then the next scope', async () => {
+  const asked = [];
+  const get = (ok) => async (path, tok) => { asked.push(`${path.split('/').slice(0, path.startsWith('orgs') ? 2 : 3).join('/')} ${tok}`); if (!ok(path, tok)) throw new Error('GitHub 403'); return { runner_version: '2.338.0' }; };
+  // An org with no App and no GITHUB_TOKEN: the mint step registers its rows with the token in its own file.
+  assert.deepEqual(await askVersion('2.338.0', ['pool:acme', 'org:acme'], { get: get(() => true), tokens: [async () => '', () => 'file'] }), { runner_version: '2.338.0' });
+  assert.deepEqual(asked.splice(0), ['orgs/acme file']);
+  await askVersion('2.338.0', ['org:acme'], { get: get((_, tok) => tok === 'file'), tokens: [async () => 'listing', () => 'file'] });
+  assert.deepEqual(asked.splice(0), ['orgs/acme listing', 'orgs/acme file'], 'the listing token may not ask this');
+  await askVersion('2.338.0', ['acme/a', 'acme/b', 'acme/c', 'acme/d'], { get: get((p) => p.includes('/d/')), tokens: [async () => 'app', () => 'app'] });
+  assert.deepEqual(asked.splice(0), ['repos/acme/a app', 'repos/acme/b app', 'repos/acme/c app', 'repos/acme/d app'], 'every scope is reached, and one token is not sent twice');
+  const unreadable = (scope) => { if (scope === 'acme/a') throw new Error('EIO'); return 'file'; };
+  await askVersion('2.338.0', ['acme/a', 'acme/b'], { get: get(() => true), tokens: [async () => '', unreadable] });
+  assert.deepEqual(asked.splice(0), ['repos/acme/b file'], 'a token file that cannot be read ends nothing');
+  await assert.rejects(askVersion('2.338.0', ['acme/a'], { get: get(() => false), tokens: [async () => 'app'] }), /GitHub 403/);
+  await assert.rejects(askVersion('2.338.0', ['acme/a'], { get: get(() => true), tokens: [async () => ''] }), /no scope in the manifest has a token/);
+});
+
+test('the end of the pinned version is asked once an hour, at once for a new pin, and kept through an hour with no answer', async () => {
+  const H = 3600000, seen = {}, asked = [], said = [];
+  let doc = { runner_version: '2.338.0', registration_deprecates_at: null, runtime_deprecates_at: '2027-01-04T16:53:28Z' };
+  const ask = async (v) => { asked.push(v); if (doc instanceof Error) throw doc; return doc; };
+  // A tick does not wait: it has the last answer, and the one it asked for is there for the next.
+  const at = async (pin, now) => { const before = versionEnd(pin, seen, now, ask, (m) => said.push(m)); await seen.asking; return [before, seen.endsAt]; };
+  const day = Date.parse('2027-01-04T16:53:28Z');
+  assert.deepEqual(await at('2.338.0', 0), [null, day]);
+  assert.deepEqual(await at('2.338.0', H - 1), [day, day]);
+  assert.equal(asked.length, 1);
+  doc = new Error('GitHub 403');
+  assert.deepEqual(await at('2.338.0', H), [day, day], 'the day given before stands');
+  assert.deepEqual(await at('2.338.0', 2 * H), [day, day]);
+  assert.deepEqual([asked.length, said.length], [3, 1], 'said once');
+  doc = { runner_version: '2.339.1', registration_deprecates_at: null, runtime_deprecates_at: null };
+  assert.deepEqual(await at('2.339.1', 2 * H + 1), [null, null], 'a new pin is asked at once, and the old day goes');
+  assert.deepEqual(asked.at(-1), '2.339.1');
+  assert.equal(versionEnd(null, seen, 9 * H, ask), null);
+  // The pin goes A, B, A while the first question is still out: its late answer, or its failure, changes nothing.
+  for (const late of [(q) => q.resolve({ runtime_deprecates_at: '2020-01-01T00:00:00Z' }), (q) => q.reject(new Error('late'))]) {
+    const out = [], s = {}, heard = [];
+    const slow = () => new Promise((resolve, reject) => out.push({ resolve, reject }));
+    const go = (pin) => { versionEnd(pin, s, 0, slow, (m) => heard.push(m)); return s.asking; };
+    const first = go('A'); go('B'); const last = go('A');
+    out[2].resolve({ runtime_deprecates_at: '2027-01-04T16:53:28Z' }); await last;
+    late(out[0]); await first;
+    assert.deepEqual([s.endsAt, s.failing, heard], [day, false, []]);
+    // And when the pin goes for a while and comes back.
+    const t = {}; out.length = 0;
+    versionEnd('A', t, 0, slow, (m) => heard.push(m)); const was = t.asking;
+    versionEnd(null, t, 1, slow); versionEnd('A', t, 2, slow, (m) => heard.push(m));
+    late(out[0]); await was;
+    assert.deepEqual([out.length, t.endsAt, t.failing, heard], [2, null, false, []]);
+  }
+  assert.equal(asked.length, 4, 'no pin, nothing asked');
+});
+
 test('metrics text counts findings by class', () => {
   const t = metricsText({ at: 5000, rows: 54, ghCalls: 14, findings: [{ class: 'down' }, { class: 'down' }, { class: 'crash-loop' }] });
   assert.match(t, /pitlane_rows 54\n/);
@@ -195,10 +308,11 @@ test('the metrics carry the heal counter', () => {
 });
 
 test('a held mark: the heal\'s gives its time and why; one written by hand has no time, so it never lapses by itself', () => {
-  assert.deepEqual(parseHeldMark('2026-10-29T20:00:00.000Z\nexit status 226; last journal line: x\n'), { at: Date.parse('2026-10-29T20:00:00Z'), why: 'exit status 226; last journal line: x' });
-  assert.deepEqual(parseHeldMark(''), { at: null, why: '' });
-  assert.deepEqual(parseHeldMark('waiting on a disk fix\n'), { at: null, why: 'waiting on a disk fix' });
-  assert.deepEqual(parseHeldMark('2026-13-99T00:00:00Z\nx\n'), { at: null, why: '2026-13-99T00:00:00Z' });
+  assert.deepEqual(parseHeldMark('2026-10-29T20:00:00.000Z\nexit status 226; last journal line: x\n'), { at: Date.parse('2026-10-29T20:00:00Z'), why: 'exit status 226; last journal line: x', version: null });
+  assert.deepEqual(parseHeldMark('2026-10-29T20:00:00.000Z\nx\nrunner 2.337.0\n'), { at: Date.parse('2026-10-29T20:00:00Z'), why: 'x', version: '2.337.0' });
+  assert.deepEqual(parseHeldMark(''), { at: null, why: '', version: null });
+  assert.deepEqual(parseHeldMark('waiting on a disk fix\n'), { at: null, why: 'waiting on a disk fix', version: null });
+  assert.deepEqual(parseHeldMark('2026-13-99T00:00:00Z\nx\n'), { at: null, why: '2026-13-99T00:00:00Z', version: null });
 });
 
 test('the journal line a hold carries: the unit\'s own last word over systemd\'s chatter, one line, tokens masked, bounded', () => {
@@ -285,6 +399,10 @@ test('hostNumbers: a job another self-hosted pool took is in none of the publish
   const mine = hostNumbers(waits, [...outcomes, { id: 5, at, repo: 'example/app', runner: 'pool-e1', conclusion: 'failure', class: 'runner-lost-suspect', waitMs: 3000, runMs: 5000 }], rows, now);
   assert.equal(mine.published.runnerSuspect, 1);
   assert.equal(mine.published.finished, 3);
+  // The record's days are published as the tick read them; a tick that could not read them publishes none.
+  assert.equal('days' in published, false);
+  const days = [{ day: '2026-11-02', jobs: 2, p50: 2000, p90: 4000, runP50: 10000, runnerSuspect: 0 }];
+  assert.deepEqual(hostNumbers(waits, outcomes, rows, now, days).published.days, days);
 });
 
 test('hostNumbers with reportRowNames: a retired row keeps its jobs in the windows, a row of another host stays out', () => {
@@ -381,4 +499,53 @@ test('a scope\'s registrations are read with the runner App\'s token, the mint s
   let read = 0;
   await scopeToken('askalf/ci', { app, file: () => { read += 1; return 'file'; } });
   assert.equal(read, 0, 'the token file is not read when the App answered');
+});
+
+test('a 403 for a spent hour is told apart from one for the token\'s scope, which alone stops the scope\'s checks', () => {
+  const res = (status, left) => ({ status, headers: new Headers(left === null ? {} : { 'x-ratelimit-remaining': left }) });
+  const scope = /GitHub 403 /;
+  for (const [status, left] of [[403, '0'], [429, '0']]) {
+    const e = refusal(res(status, left), 'repos/acme/a/actions/runners');
+    assert.deepEqual([e.spent, scope.test(e.message)], [true, false], `${status} ${left}`);
+  }
+  for (const left of ['4000', null]) {
+    const e = refusal(res(403, left), 'repos/acme/a/actions/runners');
+    assert.deepEqual([e.spent, scope.test(e.message)], [false, true], String(left));
+  }
+  assert.equal(refusal(res(502, '0'), 'x').message, 'GitHub 502 on x');
+});
+
+test('each owner\'s spent hour is said once when it begins and once when a listing of it is answered', () => {
+  const was = new Set();
+  const say = (spent, read) => spentChanges(was, new Set(spent), new Set(read)).map((l) => l.replace(/;.*/, ''));
+  assert.deepEqual(say(['a', 'b'], ['c']), ['GitHub\'s hourly requests are spent for a', 'GitHub\'s hourly requests are spent for b']);
+  assert.deepEqual(say(['a', 'b'], []), []);
+  assert.deepEqual(say(['b'], ['a']), ['GitHub answers for a again'], 'b is not said again');
+  assert.deepEqual(say([], []), [], 'no refusal and no answer either: a network fault says nothing of b');
+  assert.deepEqual(say([], ['b']), ['GitHub answers for b again']);
+});
+
+test('no heal waits for a row to start: its mint step can take minutes', () => {
+  assert.deepEqual(startArgs('start', 'a.service'), ['start', '--no-block', 'a.service']);
+  const code = readFileSync(new URL('./pitlane-supervisor.mjs', import.meta.url), 'utf8');
+  const waits = [...code.matchAll(/execFileSync\('systemctl', \['(start|restart)'[^\n]*/g)].map((m) => m[0]);
+  assert.equal(waits.length, 1, waits.join('\n'));
+  const branch = code.indexOf("if (h.class === 'dispatcher-stopped')"), next = code.indexOf('if (h.class ===', branch + 1), at = code.indexOf(waits[0]);
+  assert.ok(branch > 0 && at > branch && at < next, 'only the dispatcher\'s own restart, which has no mint step');
+});
+
+test('a scope that answered 403 is left alone for a while and then asked again, never for good', () => {
+  const denied = new Map([['org:acme', 1000]]);
+  assert.deepEqual([deniedNow(denied, 'org:acme', 1000 + DENIED_MS - 1), deniedNow(denied, 'org:acme', 1000 + DENIED_MS), deniedNow(denied, 'acme/a', 2000)], [true, false, false]);
+});
+
+test('a restart keeps the waiting jobs\' clocks from the last status, and takes nothing that is not one', () => {
+  const doc = JSON.parse(JSON.stringify({ waiting: [{ id: 7, repo: 'acme/a', since: 1000 }, { id: 'x', repo: 'acme/a', since: 1 }, { id: 8, since: 1 }, { id: 9, repo: 'acme/a', since: null }, null] }));
+  assert.deepEqual([...waitingFrom(doc)], [[7, { repo: 'acme/a', since: 1000 }]]);
+  for (const none of [null, {}, { waiting: 'x' }]) assert.equal(waitingFrom(none).size, 0);
+  // Twenty minutes in, the service restarts: the finding still stands on its first tick.
+  const now = 1000 + 20 * 60000, rows = [{ name: 'a', repo: 'acme/a', pool: null, enabled: true, labels: ['self-hosted'], workerMs: null }];
+  const listed = { at: now, queued: [{ id: 7, repo: 'acme/a', labels: ['self-hosted'], pool: false }], github: { failed: [] } };
+  assert.equal(jobsStopped({ now, servedAt: null, waiting: joinWaiting(rows, listed, waitingFrom(doc), new Set(), now) }).length, 1);
+  assert.equal(joinWaiting(rows, { ...listed, queued: [] }, waitingFrom(doc), new Set(), now).length, 0, 'and one that is listed no more is gone');
 });

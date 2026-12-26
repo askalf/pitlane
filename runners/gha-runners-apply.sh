@@ -1072,6 +1072,12 @@ require_slices() {
 }
 
 # ── plan / apply ────────────────────────────────────────────────────────────
+lock_dir() {  # makes $APPLY_LOCK_DIR and checks it: this account's own, 0700, so no other account can open a lock in it to hold it
+  # Two runs that both find it missing: the one whose mkdir loses takes the winner's directory.
+  { [ -d "$APPLY_LOCK_DIR" ] || mkdir -m 0700 -- "$APPLY_LOCK_DIR" 2>/dev/null || [ -d "$APPLY_LOCK_DIR" ]; } && [ ! -L "$APPLY_LOCK_DIR" ] \
+    && [ "$(stat -c '%u %a' -- "$APPLY_LOCK_DIR")" = "$EUID 700" ] \
+    || die "$APPLY_LOCK_DIR is not a directory of this account's own with mode 0700; nothing was changed"
+}
 reconcile() {  # reconcile <plan|apply> [--restart-idle]
   local mode=$1 restart=${2:-} changed=0 unit dir path want have failed=0 seen=' '
   # to_restart: the units this run restarts when they have no job; kept: the ones whose restart waits
@@ -1080,12 +1086,8 @@ reconcile() {  # reconcile <plan|apply> [--restart-idle]
   require_slices
   # One reconcile at a time: two that overlap could undo each other's revocation (an older one's list
   # taking a newer one's revoked mark back). The lock is taken before the list is read and holds
-  # until this process ends. Its directory is this account's own, 0700, so no other account can open
-  # the lock file to hold it.
-  # Two applies that both find it missing: the one whose mkdir loses takes the winner's directory.
-  { [ -d "$APPLY_LOCK_DIR" ] || mkdir -m 0700 -- "$APPLY_LOCK_DIR" 2>/dev/null || [ -d "$APPLY_LOCK_DIR" ]; } && [ ! -L "$APPLY_LOCK_DIR" ] \
-    && [ "$(stat -c '%u %a' -- "$APPLY_LOCK_DIR")" = "$EUID 700" ] \
-    || die "$APPLY_LOCK_DIR is not a directory of this account's own with mode 0700; nothing was changed"
+  # until this process ends.
+  lock_dir
   exec 9>"$APPLY_LOCK_DIR/lock" && flock -w "$APPLY_LOCK_WAIT" 9 || die "another apply holds $APPLY_LOCK_DIR/lock; nothing was changed"
   # The manifest, read once and whole under the lock: a row that cannot be read (a bad line after
   # good ones included) changes nothing at all, and the rules' sweep and the rows' loop below read
@@ -1376,25 +1378,38 @@ pinned() {  # -> "<version> <sha256>"
 }
 
 install_pinned() {  # installs $INSTALL_ROOT/<version> if absent, repoints current
-  local ver sha tmp tarball
+  local ver sha
   read -r ver sha < <(pinned)
   [ -n "$ver" ] && [ -n "$sha" ] || die "version file has no '<version> <sha256>' row"
+  mkdir -p "$INSTALL_ROOT"
   if [ -x "$INSTALL_ROOT/$ver/bin/Runner.Listener" ]; then
     log "  ok      runner $ver installed"
   else
-    log "  INSTALL runner $ver"
-    tmp=$(mktemp -d); tarball="$tmp/actions-runner-linux-x64-$ver.tar.gz"
-    curl -fsSL -o "$tarball" "https://github.com/actions/runner/releases/download/v$ver/actions-runner-linux-x64-$ver.tar.gz"
-    printf '%s  %s\n' "$sha" "$tarball" | sha256sum -c --quiet - || die "sha256 mismatch for runner $ver"
-    mkdir -p "$INSTALL_ROOT/$ver"
-    tar -xzf "$tarball" -C "$INSTALL_ROOT/$ver"
-    rm -rf "$tmp"
-    chown -R root:root "$INSTALL_ROOT/$ver"
+    # One install at a time: a second one waits here, and finds the version the first put in place. Nothing
+    # follows the subshell on its line: with an || there a command that fails inside would not end it.
+    lock_dir
+    ( flock -w "$APPLY_LOCK_WAIT" 8 || die "another install holds $APPLY_LOCK_DIR/install; nothing was changed"; unpack_pinned "$ver" "$sha" ) 8>"$APPLY_LOCK_DIR/install"
   fi
   if [ "$(readlink -f "$INSTALL_ROOT/current" 2>/dev/null)" != "$INSTALL_ROOT/$ver" ]; then
     ln -sfn "$INSTALL_ROOT/$ver" "$INSTALL_ROOT/current"
     log "  LINK    $INSTALL_ROOT/current -> $ver"
   fi
+}
+
+unpack_pinned() {  # unpack_pinned <version> <sha256>: the version's directory, whole; the caller holds the install lock
+  # Unpacked beside its place and moved in with one rename: a mint step copies the pinned version whenever
+  # it finds one, and one that ran during the unpack kept a copy with half the files and closed modes.
+  local ver=$1 sha=$2 tmp tarball new
+  if [ -x "$INSTALL_ROOT/$ver/bin/Runner.Listener" ]; then log "  ok      runner $ver installed by another run"; return 0; fi
+  log "  INSTALL runner $ver"
+  tmp=$(mktemp -d); tarball="$tmp/actions-runner-linux-x64-$ver.tar.gz"
+  curl -fsSL -o "$tarball" "https://github.com/actions/runner/releases/download/v$ver/actions-runner-linux-x64-$ver.tar.gz"
+  printf '%s  %s\n' "$sha" "$tarball" | sha256sum -c --quiet - || die "sha256 mismatch for runner $ver"
+  new=$(mktemp -d "$INSTALL_ROOT/.new.XXXXXX")
+  { tar -xzf "$tarball" -C "$new" && [ -x "$new/bin/Runner.Listener" ] && chown -R root:root "$new" && chmod 755 "$new"; } \
+    || { rm -rf -- "$new" "$tmp"; die "runner $ver could not be unpacked; nothing changed"; }
+  rm -rf -- "$tmp" "${INSTALL_ROOT:?}/$ver"   # what is there has no listener: an unpack that was cut short
+  mv -T -- "$new" "$INSTALL_ROOT/$ver"
 }
 
 layout_pool() {  # every ephemeral instance: bin/ and externals/ as hard links to the pinned install
@@ -1490,7 +1505,8 @@ upgrade() {
       [ "$rmode" = ephemeral ] || continue
       unit=$(unit_for "$name" "$scope" "$rmode" "$user")
       systemctl is-active --quiet "$unit" || continue
-      if busy "$dir"; then log "  defer   $unit: job running"; else systemctl restart "$unit" && log "  restart $unit (picks up current)"; fi
+      # Not waited for: each start runs its mint step, which can wait minutes for GitHub, one after another here.
+      if busy "$dir"; then log "  defer   $unit: job running"; else systemctl restart --no-block "$unit" && log "  restart $unit (picks up current)"; fi
     done < <(rows)
   else
     log "  note: ephemeral units pick up $INSTALL_ROOT/current on their next cycle; adopted runners self-update on GitHub's schedule"
